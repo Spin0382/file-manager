@@ -10,6 +10,7 @@ pub enum ThemeMode {
 pub struct Palette {
     pub bg: u32,
     pub bg_content: u32,
+    pub bg_tab_active: u32,
     pub bg_sidebar: u32,
     pub bg_hover: u32,
     pub bg_selected: u32,
@@ -21,12 +22,14 @@ pub struct Palette {
     pub text_secondary: u32,
     pub text_disabled: u32,
     pub accent: u32,
+    pub accent_text: u32,
     pub icon: u32,
     pub icon_muted: u32,
     pub danger: u32,
     pub close_hover: u32,
     pub folder_back: u32,
     pub folder_front: u32,
+    pub scrollbar: u32,
 }
 
 impl Palette {
@@ -35,6 +38,7 @@ impl Palette {
             ThemeMode::Light => Self {
                 bg: 0xF3F3F3,
                 bg_content: 0xFFFFFF,
+                bg_tab_active: 0xFFFFFF,
                 bg_sidebar: 0xF3F3F3,
                 bg_hover: 0xE9E9E9,
                 bg_selected: 0xCCE8FF,
@@ -46,16 +50,19 @@ impl Palette {
                 text_secondary: 0x5D5D5D,
                 text_disabled: 0xA0A0A0,
                 accent: 0x0078D4,
+                accent_text: 0xFFFFFF,
                 icon: 0x1A1A1A,
                 icon_muted: 0x5D5D5D,
                 danger: 0xC42B1C,
                 close_hover: 0xC42B1C,
                 folder_back: 0xD99A2B,
                 folder_front: 0xFFC83D,
+                scrollbar: 0x9A9A9A,
             },
             ThemeMode::Dark => Self {
                 bg: 0x202020,
-                bg_content: 0x272727,
+                bg_content: 0x202020,
+                bg_tab_active: 0x2D2D2D,
                 bg_sidebar: 0x202020,
                 bg_hover: 0x2F2F2F,
                 bg_selected: 0x1F3A5F,
@@ -67,12 +74,14 @@ impl Palette {
                 text_secondary: 0xC5C5C5,
                 text_disabled: 0x7A7A7A,
                 accent: 0x60CDFF,
+                accent_text: 0x000000,
                 icon: 0xFFFFFF,
                 icon_muted: 0xC5C5C5,
                 danger: 0xFF99A4,
                 close_hover: 0xC42B1C,
                 folder_back: 0xC98A1E,
                 folder_front: 0xF2B33D,
+                scrollbar: 0x5A5A5A,
             },
         }
     }

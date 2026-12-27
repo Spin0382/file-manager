@@ -48,6 +48,87 @@ pub fn new_folder(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub fn new_text_file(dir: &Path) -> Result<PathBuf, String> {
+    let name = unique_name(dir, "Nuevo documento de texto.txt");
+    let path = dir.join(name);
+    fs::write(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
+    Ok(path)
+}
+
+pub fn compress_zip(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
+    if sources.is_empty() {
+        return Err("No hay nada que comprimir".into());
+    }
+    let base = if sources.len() == 1 {
+        sources[0]
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("archivo")
+            .to_string()
+    } else {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("archivo")
+            .to_string()
+    };
+    let name = unique_name(dir, &format!("{base}.zip"));
+    let target = dir.join(&name);
+    let mut command = Command::new("zip");
+    command.arg("-r").arg("-q").arg(&target).arg("--");
+    for source in sources {
+        command.arg(source.strip_prefix(dir).unwrap_or(source));
+    }
+    let output = command
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("zip: {e}"))?;
+    if output.status.success() {
+        Ok(target)
+    } else {
+        let _ = fs::remove_file(&target);
+        Err("No se pudo comprimir en ZIP".into())
+    }
+}
+
+pub fn extract_zip(archive: &Path) -> Result<PathBuf, String> {
+    let parent = archive
+        .parent()
+        .ok_or_else(|| "La ruta no tiene carpeta padre".to_string())?;
+    let stem = archive
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("archivo");
+    let name = unique_name(parent, stem);
+    let dest = parent.join(name);
+    fs::create_dir(&dest).map_err(|e| format!("No se pudo crear la carpeta: {e}"))?;
+    let output = Command::new("unzip")
+        .arg("-q")
+        .arg("-o")
+        .arg(archive)
+        .arg("-d")
+        .arg(&dest)
+        .output()
+        .map_err(|e| format!("unzip: {e}"))?;
+    if output.status.success() {
+        Ok(dest)
+    } else {
+        let _ = fs::remove_dir_all(&dest);
+        Err("No se pudo extraer el archivo ZIP".into())
+    }
+}
+
+pub fn empty_trash() -> Result<(), String> {
+    let status = Command::new("gio")
+        .args(["trash", "--empty"])
+        .status()
+        .map_err(|e| format!("gio: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("No se pudo vaciar la papelera".into())
+    }
+}
+
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
@@ -232,6 +313,26 @@ mod tests {
         assert!(moved.join("a.txt").exists());
         remove_path(&moved).unwrap();
         assert!(!moved.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_text_file_and_zip_roundtrip() {
+        let dir = temp_dir("zip");
+        let file = new_text_file(&dir).unwrap();
+        assert_eq!(file.file_name().unwrap(), "Nuevo documento de texto.txt");
+        assert!(file.exists());
+        if Command::new("zip").arg("-v").output().is_err()
+            || Command::new("unzip").arg("-v").output().is_err()
+        {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::write(&file, b"hola").unwrap();
+        let archive = compress_zip(&dir, std::slice::from_ref(&file)).unwrap();
+        assert!(archive.exists());
+        let extracted = extract_zip(&archive).unwrap();
+        assert!(extracted.join("Nuevo documento de texto.txt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

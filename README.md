@@ -7,8 +7,9 @@ A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https
 - Windows 11 Explorer shell: tab bar, address bar with breadcrumbs and search, command bar, navigation pane, details list, status bar and context menu.
 - Spanish labels, Selawik font (OFL) and Fluent UI System Icons (MIT).
 - Light and dark palettes that follow the XFCE theme, with the Windows 11 blue accent.
-- Core file operations: open, rename, new folder, copy, cut, paste, move and trash via `gio trash`.
-- Tabs, history, sorting, incremental filtering, hidden files toggle and keyboard shortcuts.
+- Core file operations: open, rename, new folder, new text document, copy, cut, paste, move, trash via `gio trash`, permanent delete, compress to ZIP and extract ZIP.
+- Properties dialog, copy path, empty trash, hidden files and file extensions toggles.
+- Tabs, history, sorting, incremental filtering and keyboard shortcuts.
 
 ## Builds
 
@@ -35,6 +36,10 @@ chmod +x file-manager-linux-x86_64
 | `Alt+Up` | Parent folder |
 | `F2` | Rename |
 | `Delete` | Move to trash |
+| `Shift+Delete` | Delete permanently |
+| `Ctrl+Shift+N` | New folder |
+| `Alt+Enter` | Properties |
+| `PageUp`, `PageDown` | Move selection by a page |
 | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy, cut, paste |
 | `Ctrl+A` | Select all |
 | `Ctrl+L` | Edit path |

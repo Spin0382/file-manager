@@ -188,10 +188,14 @@ pub fn format_date(time: SystemTime) -> String {
 }
 
 pub fn type_label(entry: &Entry) -> &'static str {
-    if entry.is_dir() {
+    type_label_for(entry.is_dir(), &entry.ext)
+}
+
+pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
+    if is_dir {
         return "Carpeta de archivos";
     }
-    match entry.ext.as_str() {
+    match ext {
         "pdf" => "Archivo PDF",
         "txt" | "md" | "log" | "rst" => "Documento de texto",
         "doc" | "docx" | "odt" => "Documento de Word",

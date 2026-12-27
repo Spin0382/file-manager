@@ -1,4 +1,4 @@
-use crate::app::{FileManagerApp, Menu, PathEdit, Tab};
+use crate::app::{FileManagerApp, Menu, PathEdit, PropertiesState, ROW_HEIGHT, Tab};
 use crate::fs::{self, Entry, SortKey};
 use crate::places;
 use crate::theme::Palette;
@@ -66,6 +66,7 @@ fn cmd_button(
     id: &'static str,
     label: &'static str,
     icon_name: &'static str,
+    chevron: bool,
     enabled: bool,
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -86,6 +87,9 @@ fn cmd_button(
         ));
     if !label.is_empty() {
         el = el.child(label);
+    }
+    if chevron {
+        el = el.child(icon("chevron_down", 10., p.icon_muted));
     }
     if enabled {
         el = el
@@ -123,6 +127,13 @@ fn nav_button(
             .on_mouse_down(MouseButton::Left, on_down);
     }
     el
+}
+
+fn display_name(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => stem.to_string(),
+        _ => name.to_string(),
+    }
 }
 
 fn tab_title(path: &Path) -> String {
@@ -208,10 +219,11 @@ impl FileManagerApp {
             .gap_2()
             .h(px(32.))
             .w(px(200.))
+            .mx_1()
             .flex_none()
             .px_2()
-            .rounded_t(px(8.))
-            .when(active, |el| el.bg(rgb(p.bg_content)))
+            .rounded(px(8.))
+            .when(active, |el| el.bg(rgb(p.bg_tab_active)))
             .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_hover))))
             .cursor_pointer()
             .on_mouse_down(
@@ -583,7 +595,10 @@ impl FileManagerApp {
                 "Nuevo",
                 "folder_add",
                 true,
-                cx.listener(|this, _, _, cx| this.new_folder(cx)),
+                true,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.open_new_menu(event.position, cx)
+                }),
             ))
             .child(divider(p))
             .child(cmd_button(
@@ -591,6 +606,7 @@ impl FileManagerApp {
                 "cmd-cut",
                 "Cortar",
                 "cut",
+                false,
                 has_sel,
                 cx.listener(|this, _, _, cx| this.copy_selection(true, cx)),
             ))
@@ -599,6 +615,7 @@ impl FileManagerApp {
                 "cmd-copy",
                 "Copiar",
                 "copy",
+                false,
                 has_sel,
                 cx.listener(|this, _, _, cx| this.copy_selection(false, cx)),
             ))
@@ -607,6 +624,7 @@ impl FileManagerApp {
                 "cmd-paste",
                 "Pegar",
                 "clipboard_paste",
+                false,
                 has_clip,
                 cx.listener(|this, _, _, cx| this.paste(cx)),
             ))
@@ -615,6 +633,7 @@ impl FileManagerApp {
                 "cmd-rename",
                 "Renombrar",
                 "rename",
+                false,
                 has_sel,
                 cx.listener(|this, _, _, cx| this.begin_rename(cx)),
             ))
@@ -623,6 +642,7 @@ impl FileManagerApp {
                 "cmd-share",
                 "Compartir",
                 "share",
+                false,
                 has_sel,
                 cx.listener(|this, _, _, cx| this.share_selection(cx)),
             ))
@@ -631,6 +651,7 @@ impl FileManagerApp {
                 "cmd-delete",
                 "Eliminar",
                 "delete",
+                false,
                 has_sel,
                 cx.listener(|this, _, _, cx| this.delete_selection(cx)),
             ))
@@ -640,6 +661,7 @@ impl FileManagerApp {
                 "cmd-sort",
                 "Ordenar",
                 "arrow_sort",
+                true,
                 true,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.open_sort_menu(event.position, cx)
@@ -651,6 +673,7 @@ impl FileManagerApp {
                 "Ver",
                 "eye",
                 true,
+                true,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.open_view_menu(event.position, cx)
                 }),
@@ -660,6 +683,7 @@ impl FileManagerApp {
                 "cmd-more",
                 "",
                 "more_horizontal",
+                false,
                 true,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.open_more_menu(event.position, cx)
@@ -724,14 +748,54 @@ impl FileManagerApp {
             }))
     }
 
-    fn render_content(&self, cx: &mut Context<Self>) -> Div {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        let tab = self.tab();
-        let empty = tab.visible.is_empty() && !tab.loading && tab.error.is_none();
-        let empty_text = if tab.filter.is_empty() {
-            "Esta carpeta está vacía."
+        let viewport_h = (f32::from(window.viewport_size().height) - 176.0).max(32.0);
+        let (len, loading, error, empty, empty_text, offset, scroll) = {
+            let tab = self.tab();
+            let empty = tab.visible.is_empty() && !tab.loading && tab.error.is_none();
+            let empty_text = if tab.filter.is_empty() {
+                "Esta carpeta está vacía."
+            } else {
+                "No hay resultados."
+            };
+            (
+                tab.visible.len(),
+                tab.loading,
+                tab.error.clone(),
+                empty,
+                empty_text,
+                -f32::from(tab.scroll.offset().y),
+                tab.scroll.clone(),
+            )
+        };
+        let content_h = len as f32 * ROW_HEIGHT;
+        let max_offset = (content_h - viewport_h).max(0.0);
+        let offset = offset.clamp(0.0, max_offset);
+        let first = if len == 0 {
+            0
         } else {
-            "No hay resultados."
+            ((offset / ROW_HEIGHT).floor() as usize).min(len - 1)
+        };
+        let visible_count = (viewport_h / ROW_HEIGHT).ceil() as usize + 2;
+        let end = (first + visible_count).min(len);
+        let top = first as f32 * ROW_HEIGHT;
+        let bottom = (len - end) as f32 * ROW_HEIGHT;
+        let rows: Vec<AnyElement> = (first..end)
+            .map(|ix| self.render_row(ix, cx).into_any_element())
+            .collect();
+        let show_scrollbar = content_h > viewport_h + 1.0;
+        let thumb_h = if content_h > 0.0 {
+            (viewport_h * viewport_h / content_h)
+                .max(24.0)
+                .min(viewport_h)
+        } else {
+            0.0
+        };
+        let thumb_top = if max_offset > 0.0 {
+            (offset / max_offset) * (viewport_h - thumb_h)
+        } else {
+            0.0
         };
         div()
             .flex()
@@ -747,19 +811,36 @@ impl FileManagerApp {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.click_empty(event, cx)
-                        }),
+                    .child(
+                        div()
+                            .id("file-list")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.click_empty(event, cx)
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    this.click_empty(event, cx)
+                                }),
+                            )
+                            .when(top > 0.0, |el| {
+                                el.child(div().h(px(top)).w_full().flex_none())
+                            })
+                            .children(rows)
+                            .when(bottom > 0.0, |el| {
+                                el.child(div().h(px(bottom)).w_full().flex_none())
+                            }),
                     )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.click_empty(event, cx)
-                        }),
-                    )
-                    .when(tab.loading, |el| {
+                    .when(loading, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -773,7 +854,7 @@ impl FileManagerApp {
                                 .child("Cargando…"),
                         )
                     })
-                    .when_some(tab.error.as_ref(), |el, error| {
+                    .when_some(error, |el, error| {
                         el.child(
                             div()
                                 .absolute()
@@ -784,7 +865,7 @@ impl FileManagerApp {
                                 .items_center()
                                 .justify_center()
                                 .text_color(rgb(p.danger))
-                                .child(error.clone()),
+                                .child(error),
                         )
                     })
                     .when(empty, |el| {
@@ -801,26 +882,39 @@ impl FileManagerApp {
                                 .child(empty_text),
                         )
                     })
-                    .when(!tab.visible.is_empty(), |el| {
+                    .when(show_scrollbar, |el| {
                         el.child(
-                            uniform_list(
-                                "file-list",
-                                tab.visible.len(),
-                                cx.processor(
-                                    |this: &mut FileManagerApp,
-                                     range: std::ops::Range<usize>,
-                                     window: &mut Window,
-                                     cx: &mut Context<FileManagerApp>| {
-                                        let mut rows = Vec::with_capacity(range.len());
-                                        for ix in range {
-                                            rows.push(this.render_row(ix, window, cx));
-                                        }
-                                        rows
-                                    },
+                            div()
+                                .id("list-scrollbar")
+                                .absolute()
+                                .right(px(2.))
+                                .top(px(2.))
+                                .w(px(8.))
+                                .h(px(viewport_h - 4.0))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        let rel = (f32::from(event.position.y) - 148.0)
+                                            .clamp(0.0, viewport_h);
+                                        let ratio = rel / viewport_h;
+                                        let target = (ratio * content_h - viewport_h / 2.0)
+                                            .clamp(0.0, max_offset);
+                                        this.tab().scroll.set_offset(point(px(0.), px(-target)));
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(1.))
+                                        .top(px(thumb_top))
+                                        .w(px(6.))
+                                        .h(px(thumb_h))
+                                        .rounded(px(3.))
+                                        .bg(rgb(p.scrollbar)),
                                 ),
-                            )
-                            .track_scroll(&tab.scroll)
-                            .h_full(),
                         )
                     }),
             )
@@ -897,12 +991,7 @@ impl FileManagerApp {
         el
     }
 
-    fn render_row(
-        &mut self,
-        visible_ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_row(&self, visible_ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("row", visible_ix));
@@ -910,7 +999,11 @@ impl FileManagerApp {
         let entry = &self.tab().entries[entry_ix];
         let selected = self.tab().selected.contains(&entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
-        let name = entry.name.clone();
+        let name = if !self.tab().show_extensions && !entry.is_dir() {
+            display_name(&entry.name)
+        } else {
+            entry.name.clone()
+        };
         let modified = entry.modified.map(fs::format_date).unwrap_or_default();
         let type_label = fs::type_label(entry);
         let size = if entry.is_dir() {
@@ -1052,6 +1145,133 @@ impl FileManagerApp {
             })
     }
 
+    fn render_properties(&self, props: &PropertiesState, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap_3()
+                .py_1()
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
+                        .text_color(rgb(p.text_secondary))
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let size = props
+            .size
+            .map(fs::format_size)
+            .unwrap_or_else(|| "—".to_string());
+        let modified = props
+            .modified
+            .map(fs::format_date)
+            .unwrap_or_else(|| "—".to_string());
+        div()
+            .id("props-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.properties = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("props-dialog")
+                    .flex()
+                    .flex_col()
+                    .w(px(440.))
+                    .rounded(px(8.))
+                    .bg(rgb(p.bg_menu))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_md()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(40.))
+                            .px_3()
+                            .border_b_1()
+                            .border_color(rgb(p.border))
+                            .child("Propiedades")
+                            .child(
+                                div()
+                                    .id("props-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(p.bg_hover)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.properties = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(icon("dismiss", 12., p.icon_muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .px_3()
+                            .py_2()
+                            .child(row("Nombre", props.name.clone()))
+                            .child(row("Tipo", props.kind.to_string()))
+                            .child(row("Ubicación", props.location.clone()))
+                            .child(row("Tamaño", size))
+                            .child(row("Modificado", modified)),
+                    )
+                    .child(
+                        div().flex().justify_end().px_3().pb_3().child(
+                            div()
+                                .id("props-ok")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(30.))
+                                .px_4()
+                                .rounded(px(4.))
+                                .bg(rgb(p.accent))
+                                .text_color(rgb(p.accent_text))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.properties = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Aceptar"),
+                        ),
+                    ),
+            )
+    }
+
     fn render_menu(&self, menu: &Menu, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let mut children: Vec<AnyElement> = Vec::new();
@@ -1168,9 +1388,12 @@ impl Render for FileManagerApp {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_content(cx)),
+                    .child(self.render_content(window, cx)),
             )
             .child(self.render_statusbar())
+            .when_some(self.properties.as_ref(), |el, props| {
+                el.child(self.render_properties(props, cx))
+            })
             .when_some(self.menu.as_ref(), |el, menu| {
                 el.child(
                     div()
