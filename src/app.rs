@@ -120,7 +120,6 @@ pub struct FileManagerApp {
 }
 
 fn compositor_running() -> bool {
-    use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt;
     let Ok((conn, screen_num)) = x11rb::connect(None) else {
         return false;
