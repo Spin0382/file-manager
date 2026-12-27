@@ -1145,7 +1145,7 @@ impl FileManagerApp {
             })
     }
 
-    fn render_properties(&self, props: &PropertiesState, cx: &mut Context<Self>) -> Div {
+    fn render_properties(&self, props: &PropertiesState, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let row = |label: &'static str, value: String| {
             div()
