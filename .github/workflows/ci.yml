@@ -29,9 +29,8 @@ jobs:
             libvulkan1 libx11-xcb-dev libxcb1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Rust version
+        run: rustc --version && cargo --version
 
       - uses: Swatinem/rust-cache@v2
         with:
