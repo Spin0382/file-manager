@@ -157,7 +157,6 @@ pub struct FileManagerApp {
     pub focus_handle: FocusHandle,
     pub places: Vec<Place>,
     next_request: u64,
-    trimmed: bool,
 }
 
 fn compositor_running() -> bool {
@@ -243,7 +242,6 @@ impl FileManagerApp {
             focus_handle,
             places: places::places(),
             next_request: 0,
-            trimmed: false,
         };
         app.load_tab(0, cx);
         app
@@ -304,11 +302,8 @@ impl FileManagerApp {
                         tab.error = Some(error);
                     }
                 }
-                if !app.trimmed {
-                    app.trimmed = true;
-                    unsafe {
-                        libc::malloc_trim(0);
-                    }
+                unsafe {
+                    libc::malloc_trim(0);
                 }
                 cx.notify();
             })

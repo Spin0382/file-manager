@@ -21,7 +21,7 @@ fn main() {
 
 fn tune_memory() {
     unsafe {
-        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_ARENA_MAX, 1);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
     }
     limit_vulkan_drivers();
