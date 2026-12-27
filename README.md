@@ -21,6 +21,20 @@ chmod +x file-manager-linux-x86_64
 ./file-manager-linux-x86_64
 ```
 
+## Rendimiento
+
+Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núcleos) con el binario generado por CI:
+
+| Métrica | En reposo |
+| --- | --- |
+| RssAnon | 19,2 MB |
+| PSS | 44,8 MB |
+| VmRSS | 86,8 MB |
+| CPU | 0,4 % |
+| Hilos | 13 |
+
+`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB). El proceso carga solo el driver Vulkan de la GPU de arranque.
+
 ## Requirements
 
 - Linux with X11 and a compositor (Xfwm4 compositing is enough) for client-side decorations and rounded corners. Without a compositor the window falls back to server-side decorations and square corners.
