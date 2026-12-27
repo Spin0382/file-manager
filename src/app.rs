@@ -120,11 +120,22 @@ pub struct FileManagerApp {
 }
 
 fn compositor_running() -> bool {
-    std::process::Command::new("xprop")
-        .args(["-root", "_NET_WM_CM_S0"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("window id"))
-        .unwrap_or(false)
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return false;
+    };
+    let atom_name = format!("_NET_WM_CM_S{screen_num}");
+    let Ok(cookie) = conn.intern_atom(false, atom_name.as_bytes()) else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    let Ok(owner) = conn.get_selection_owner(reply.atom).map(|c| c.reply()) else {
+        return false;
+    };
+    owner.map(|r| r.owner != x11rb::NONE).unwrap_or(false)
 }
 
 pub fn init(cx: &mut App) {
