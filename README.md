@@ -1,0 +1,50 @@
+# File Manager
+
+A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https://github.com/longbridge/gpui-fast).
+
+## Features
+
+- Windows 11 Explorer shell: tab bar, address bar with breadcrumbs and search, command bar, navigation pane, details list, status bar and context menu.
+- Spanish labels, Selawik font (OFL) and Fluent UI System Icons (MIT).
+- Light and dark palettes that follow the XFCE theme, with the Windows 11 blue accent.
+- Core file operations: open, rename, new folder, copy, cut, paste, move and trash via `gio trash`.
+- Tabs, history, sorting, incremental filtering, hidden files toggle and keyboard shortcuts.
+
+## Builds
+
+Every build runs in GitHub Actions. The workflow runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo build --release`, then uploads the binary as the `file-manager-linux-x86_64` artifact.
+
+```sh
+gh run download --name file-manager-linux-x86_64
+chmod +x file-manager-linux-x86_64
+./file-manager-linux-x86_64
+```
+
+## Requirements
+
+- Linux with X11 and a compositor (Xfwm4 compositing is enough) for client-side decorations and rounded corners. Without a compositor the window falls back to server-side decorations and square corners.
+- `xdg-open` to open files, `gio` to move files to the trash, and `xfconf-query` to detect the XFCE theme.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Enter` | Open selection |
+| `Backspace`, `Alt+Left` | Back |
+| `Alt+Right` | Forward |
+| `Alt+Up` | Parent folder |
+| `F2` | Rename |
+| `Delete` | Move to trash |
+| `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy, cut, paste |
+| `Ctrl+A` | Select all |
+| `Ctrl+L` | Edit path |
+| `Ctrl+F` | Search in current folder |
+| `Ctrl+T`, `Ctrl+W` | New tab, close tab |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next tab, previous tab |
+| `Ctrl+R`, `F5` | Refresh |
+| `Escape` | Clear selection or close menu |
+
+## Licenses
+
+- Selawik font: SIL Open Font License 1.1, see `assets/fonts/OFL.txt`.
+- Fluent UI System Icons: MIT, from `microsoft/fluentui-system-icons`.
