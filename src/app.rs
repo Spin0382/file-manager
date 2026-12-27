@@ -209,10 +209,10 @@ impl FileManagerApp {
             return;
         };
         tab.visible = fs::visible_indices(&tab.entries, &tab.filter, tab.show_hidden);
-        if let Some(anchor) = tab.anchor {
-            if anchor >= tab.visible.len() {
-                tab.anchor = None;
-            }
+        if let Some(anchor) = tab.anchor
+            && anchor >= tab.visible.len()
+        {
+            tab.anchor = None;
         }
     }
 
@@ -1275,17 +1275,18 @@ impl FileManagerApp {
                 tab.anchor = None;
             }
             _ => {
-                if !mods.shift && !mods.platform && !mods.function {
-                    if let Some(ch) = Self::text_char(ks) {
-                        if ch.chars().count() == 1 {
-                            self.search_active = true;
-                            let tab = self.tab_mut();
-                            tab.filter.clear();
-                            tab.filter.push_str(ch);
-                            let active = self.active;
-                            self.rebuild_visible(active);
-                        }
-                    }
+                if !mods.shift
+                    && !mods.platform
+                    && !mods.function
+                    && let Some(ch) = Self::text_char(ks)
+                    && ch.chars().count() == 1
+                {
+                    self.search_active = true;
+                    let tab = self.tab_mut();
+                    tab.filter.clear();
+                    tab.filter.push_str(ch);
+                    let active = self.active;
+                    self.rebuild_visible(active);
                 }
             }
         }

@@ -91,23 +91,22 @@ fn mode_from_theme_name(name: &str) -> Option<ThemeMode> {
 }
 
 pub fn detect_mode() -> ThemeMode {
-    if let Ok(value) = std::env::var("FILE_MANAGER_THEME") {
-        if let Some(mode) = mode_from_theme_name(&value) {
-            return mode;
-        }
+    if let Ok(value) = std::env::var("FILE_MANAGER_THEME")
+        && let Some(mode) = mode_from_theme_name(&value)
+    {
+        return mode;
     }
     if let Ok(output) = Command::new("xfconf-query")
         .args(["-c", "xsettings", "-p", "/Net/ThemeName"])
         .output()
+        && let Some(mode) = mode_from_theme_name(&String::from_utf8_lossy(&output.stdout))
     {
-        if let Some(mode) = mode_from_theme_name(&String::from_utf8_lossy(&output.stdout)) {
-            return mode;
-        }
+        return mode;
     }
-    if let Ok(theme) = std::env::var("GTK_THEME") {
-        if let Some(mode) = mode_from_theme_name(&theme) {
-            return mode;
-        }
+    if let Ok(theme) = std::env::var("GTK_THEME")
+        && let Some(mode) = mode_from_theme_name(&theme)
+    {
+        return mode;
     }
     ThemeMode::Light
 }

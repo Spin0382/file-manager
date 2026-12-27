@@ -243,12 +243,12 @@ mod tests {
         let dest = dir.join("dest");
         fs::create_dir_all(&dest).unwrap();
         fs::write(dest.join("a.txt"), b"dos").unwrap();
-        copy_into(&[a.clone()], &dest, false).unwrap();
+        copy_into(std::slice::from_ref(&a), &dest, false).unwrap();
         assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"dos");
         assert_eq!(fs::read(dest.join("a - Copia.txt")).unwrap(), b"uno");
         let folder = dir.join("folder");
         fs::create_dir_all(&folder).unwrap();
-        assert!(copy_into(&[folder.clone()], &folder, false).is_err());
+        assert!(copy_into(std::slice::from_ref(&folder), &folder, false).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

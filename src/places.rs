@@ -1,22 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlaceKind {
-    Home,
-    Desktop,
-    Downloads,
-    Documents,
-    Pictures,
-    Music,
-    Videos,
-    Trash,
-    Mount,
-}
-
 #[derive(Clone, Debug)]
 pub struct Place {
-    pub kind: PlaceKind,
     pub label: String,
     pub path: PathBuf,
     pub icon: &'static str,
@@ -43,49 +29,41 @@ pub fn places() -> Vec<Place> {
     };
     let mut out = vec![
         Place {
-            kind: PlaceKind::Home,
             label: "Inicio".into(),
             path: home.clone(),
             icon: "home",
         },
         Place {
-            kind: PlaceKind::Desktop,
             label: "Escritorio".into(),
             path: get("XDG_DESKTOP_DIR", "Escritorio"),
             icon: "desktop",
         },
         Place {
-            kind: PlaceKind::Downloads,
             label: "Descargas".into(),
             path: get("XDG_DOWNLOAD_DIR", "Descargas"),
             icon: "arrow_download",
         },
         Place {
-            kind: PlaceKind::Documents,
             label: "Documentos".into(),
             path: get("XDG_DOCUMENTS_DIR", "Documentos"),
             icon: "document",
         },
         Place {
-            kind: PlaceKind::Pictures,
             label: "Imágenes".into(),
             path: get("XDG_PICTURES_DIR", "Imágenes"),
             icon: "image",
         },
         Place {
-            kind: PlaceKind::Music,
             label: "Música".into(),
             path: get("XDG_MUSIC_DIR", "Música"),
             icon: "music_note_2",
         },
         Place {
-            kind: PlaceKind::Videos,
             label: "Vídeos".into(),
             path: get("XDG_VIDEOS_DIR", "Vídeos"),
             icon: "video",
         },
         Place {
-            kind: PlaceKind::Trash,
             label: "Papelera".into(),
             path: trash_dir(),
             icon: "delete",
@@ -93,7 +71,6 @@ pub fn places() -> Vec<Place> {
     ];
     for (label, path) in mounts(&home) {
         out.push(Place {
-            kind: PlaceKind::Mount,
             label,
             path,
             icon: "hard_drive",
