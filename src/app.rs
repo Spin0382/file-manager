@@ -160,7 +160,7 @@ impl Drop for Tab {
     }
 }
 
-pub const ROW_HEIGHT: f32 = 32.0;
+pub const ROW_HEIGHT: f32 = 28.0;
 
 fn scroll_to_index(tab: &mut Tab, index: usize) {
     let viewport_width = f32::from(tab.scroll.bounds().size.width);
@@ -922,6 +922,18 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub anchor: Option<MenuAnchor>,
     pub side: bool,
+    pub highlight: Option<usize>,
+}
+
+pub(crate) fn is_quick_action(action: &MenuAction) -> bool {
+    matches!(
+        action,
+        MenuAction::Cut
+            | MenuAction::Copy
+            | MenuAction::Rename
+            | MenuAction::Share
+            | MenuAction::Delete
+    )
 }
 
 impl Menu {
@@ -1244,7 +1256,7 @@ pub fn init_with_path_and_pending(
         eprintln!("no se pudieron cargar las fuentes: {error}");
     }
     let composited = compositor_running();
-    let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+    let bounds = Bounds::centered(None, size(px(1200.), px(720.)), cx);
     let (dir, select) = match path {
         Some(path) if path.is_dir() => (path, None),
         Some(path) => {
@@ -3603,6 +3615,7 @@ impl FileManagerApp {
             items,
             anchor: Some(anchor),
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4452,6 +4465,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4474,6 +4488,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4496,6 +4511,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4518,6 +4534,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4719,6 +4736,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4771,6 +4789,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4939,6 +4958,7 @@ impl FileManagerApp {
             items,
             anchor,
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -4998,6 +5018,7 @@ impl FileManagerApp {
             items,
             anchor: Some(anchor),
             side: false,
+            highlight: None,
         });
         cx.notify();
     }
@@ -5704,6 +5725,52 @@ impl FileManagerApp {
         let key = ks.key.as_str();
         let mods = ks.modifiers;
 
+        if self.menu.is_some() {
+            match key {
+                "escape" => {
+                    self.menu = None;
+                }
+                "down" | "up" => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        let len = menu.items.len();
+                        let quick = menu.items.iter().any(|it| is_quick_action(&it.action));
+                        let step: isize = if key == "down" { 1 } else { -1 };
+                        let mut ix = match menu.highlight {
+                            Some(cur) => cur as isize,
+                            None if step > 0 => -1,
+                            None => len as isize,
+                        };
+                        if len > 0 {
+                            for _ in 0..len {
+                                ix = (ix + step).rem_euclid(len as isize);
+                                let item = &menu.items[ix as usize];
+                                if item.enabled
+                                    && item.submenu.is_none()
+                                    && !(quick && is_quick_action(&item.action))
+                                {
+                                    menu.highlight = Some(ix as usize);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                "enter" => {
+                    if let Some(menu) = self.menu.take()
+                        && let Some(ix) = menu.highlight
+                        && let Some(item) = menu.items.get(ix)
+                        && item.enabled
+                    {
+                        let action = item.action.clone();
+                        self.perform_action(action, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
         if self.open_with.is_some() {
             if matches!(key, "escape" | "enter") {
                 self.open_with = None;
@@ -5935,6 +6002,7 @@ mod tests {
             items: Vec::new(),
             anchor: Some(anchor),
             side: false,
+            highlight: None,
         };
         let pos = menu.resolved_position(viewport, menu_size);
         assert_eq!(f32::from(pos.x), 100.0);
@@ -5949,6 +6017,7 @@ mod tests {
             items: Vec::new(),
             anchor: Some(right_anchor),
             side: false,
+            highlight: None,
         };
         let pos = menu.resolved_position(viewport, menu_size);
         assert_eq!(f32::from(pos.x), 760.0);
@@ -5962,6 +6031,7 @@ mod tests {
             items: Vec::new(),
             anchor: Some(bottom_anchor),
             side: false,
+            highlight: None,
         };
         let pos = menu.resolved_position(viewport, menu_size);
         assert_eq!(f32::from(pos.y), 326.0);
@@ -5971,6 +6041,7 @@ mod tests {
             items: Vec::new(),
             anchor: None,
             side: false,
+            highlight: None,
         };
         let pos = free_menu.resolved_position(viewport, menu_size);
         assert_eq!(f32::from(pos.x), 776.0);
@@ -5987,6 +6058,7 @@ mod tests {
             items: Vec::new(),
             anchor: Some(side_anchor),
             side: true,
+            highlight: None,
         };
         let pos = side_menu.resolved_position(viewport, menu_size);
         assert_eq!(f32::from(pos.x), 500.0);
@@ -6002,6 +6074,7 @@ mod tests {
                 align_right: false,
             }),
             side: true,
+            highlight: None,
         };
         let pos = flipped_side.resolved_position(viewport, menu_size);
         assert_eq!(f32::from(pos.x), 676.0);
