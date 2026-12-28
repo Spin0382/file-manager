@@ -1,4 +1,4 @@
-name: Profile experiment 2
+name: Profile experiment 3
 
 on:
   push:
@@ -11,18 +11,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: fat-16
-            lto: fat
-            cgu: "16"
-          - name: thin-16
-            lto: thin
-            cgu: "16"
-          - name: thin-1
+          - name: thin1-lld
             lto: thin
             cgu: "1"
-          - name: off-16
+            flags: "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-z,pack-relative-relocs"
+          - name: thin1-lld-all
+            lto: thin
+            cgu: "1"
+            flags: "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all -C link-arg=-Wl,-z,pack-relative-relocs"
+          - name: thin16-lld
+            lto: thin
+            cgu: "16"
+            flags: "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-z,pack-relative-relocs"
+          - name: off16-lld
             lto: "off"
             cgu: "16"
+            flags: "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe -C link-arg=-Wl,-z,pack-relative-relocs"
+          - name: nonpie-thin1
+            lto: thin
+            cgu: "1"
+            flags: "-C relocation-model=static -C link-arg=-Wl,-z,pack-relative-relocs"
+          - name: nonpie-off16
+            lto: "off"
+            cgu: "16"
+            flags: "-C relocation-model=static -C link-arg=-Wl,-z,pack-relative-relocs"
     steps:
       - uses: actions/checkout@v4
 
@@ -30,31 +42,32 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Languages=none
           sudo apt-get install -y --no-upgrade --no-install-recommends \
-            build-essential pkg-config \
+            build-essential pkg-config lld \
             libfontconfig-dev libfreetype-dev libssl-dev \
             libvulkan1 libx11-xcb-dev libxcb1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: exp2-${{ matrix.name }}
+          key: exp3-${{ matrix.name }}
 
       - name: Build ${{ matrix.name }}
         env:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: s
           CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.cgu }}
-          RUSTFLAGS: -C link-arg=-Wl,-z,pack-relative-relocs
+          RUSTFLAGS: ${{ matrix.flags }}
         run: |
           start=$(date +%s.%N)
           cargo build --release
           end=$(date +%s.%N)
           echo "build_seconds=$(echo "$end - $start" | bc)"
           ls -l target/release/file-manager
+          file target/release/file-manager
           cp target/release/file-manager dist-file-manager
           chmod +x dist-file-manager
 
       - uses: actions/upload-artifact@v4
         with:
-          name: exp2-${{ matrix.name }}
+          name: exp3-${{ matrix.name }}
           path: dist-file-manager
