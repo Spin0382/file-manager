@@ -1113,7 +1113,9 @@ impl FileManagerApp {
                     },
                     true,
                     None,
-                    cx.listener(move |this, _, _, cx| this.extract_selection(zip.clone(), false, cx)),
+                    cx.listener(move |this, _, _, cx| {
+                        this.extract_selection(zip.clone(), false, cx)
+                    }),
                 ))
             })
             .child(vsep(p))
