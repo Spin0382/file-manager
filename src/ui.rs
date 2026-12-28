@@ -202,12 +202,16 @@ fn cmd_icon_button(
     el
 }
 
+struct CmdLabel {
+    label: &'static str,
+    icon: &'static str,
+    chevron: bool,
+}
+
 fn cmd_labeled_button(
     p: Palette,
     id: &'static str,
-    label: &'static str,
-    icon_name: &'static str,
-    chevron: bool,
+    spec: CmdLabel,
     enabled: bool,
     bounds: Option<BoundsCell>,
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -229,12 +233,12 @@ fn cmd_labeled_button(
                 .h_full()
                 .px(px(8.))
                 .child(icon(
-                    icon_name,
+                    spec.icon,
                     16.,
                     if enabled { p.icon } else { p.text_disabled },
                 ))
-                .child(div().whitespace_nowrap().child(label))
-                .when(chevron, |el| {
+                .child(div().whitespace_nowrap().child(spec.label))
+                .when(spec.chevron, |el| {
                     el.child(icon(
                         "chevron_down",
                         10.,
@@ -515,7 +519,6 @@ impl FileManagerApp {
     }
 
     fn render_window_controls(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
-        let p = self.palette;
         div()
             .flex()
             .items_center()
@@ -596,6 +599,7 @@ impl FileManagerApp {
         let can_up = tab.path.parent().is_some();
         let editing = self.path_edit.is_some();
         let mut address = div()
+            .id("address-bar")
             .relative()
             .flex()
             .items_center()
@@ -608,6 +612,7 @@ impl FileManagerApp {
             .border_1()
             .border_color(rgb(if editing { p.accent } else { p.border_input }))
             .cursor_text()
+            .when(!editing, |el| el.hover(|s| s.bg(rgb(p.bg_input_hover))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -793,6 +798,7 @@ impl FileManagerApp {
             .border_1()
             .border_color(rgb(if active { p.accent } else { p.border_input }))
             .cursor_text()
+            .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_input_hover))))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -888,9 +894,11 @@ impl FileManagerApp {
             .child(cmd_labeled_button(
                 p,
                 "cmd-new",
-                "Nuevo",
-                "add_circle",
-                true,
+                CmdLabel {
+                    label: "Nuevo",
+                    icon: "add_circle",
+                    chevron: true,
+                },
                 true,
                 Some(new_bounds),
                 cx.listener(move |this, _, _, cx| {
@@ -951,9 +959,11 @@ impl FileManagerApp {
             .child(cmd_labeled_button(
                 p,
                 "cmd-sort",
-                "Ordenar",
-                "arrow_sort",
-                true,
+                CmdLabel {
+                    label: "Ordenar",
+                    icon: "arrow_sort",
+                    chevron: true,
+                },
                 true,
                 Some(sort_bounds),
                 cx.listener(move |this, _, _, cx| {
@@ -964,9 +974,11 @@ impl FileManagerApp {
             .child(cmd_labeled_button(
                 p,
                 "cmd-view",
-                "Ver",
-                "view_list",
-                true,
+                CmdLabel {
+                    label: "Ver",
+                    icon: "view_list",
+                    chevron: true,
+                },
                 true,
                 Some(view_bounds),
                 cx.listener(move |this, _, _, cx| {
@@ -989,9 +1001,11 @@ impl FileManagerApp {
             .child(cmd_labeled_button(
                 p,
                 "cmd-details",
-                "Detalles",
-                "panel_right",
-                false,
+                CmdLabel {
+                    label: "Detalles",
+                    icon: "panel_right",
+                    chevron: false,
+                },
                 true,
                 None,
                 cx.listener(|this, _, _, cx| {
@@ -1240,13 +1254,15 @@ impl FileManagerApp {
                                 )
                                 .child(
                                     div()
+                                        .id("list-scrollbar-thumb")
                                         .absolute()
                                         .left(px(1.))
                                         .top(px(thumb_top))
                                         .w(px(6.))
                                         .h(px(thumb_h))
                                         .rounded(px(3.))
-                                        .bg(rgb(p.scrollbar)),
+                                        .bg(rgb(p.scrollbar))
+                                        .hover(|s| s.bg(rgb(p.scrollbar_hover))),
                                 ),
                         )
                     }),
@@ -1381,6 +1397,7 @@ impl FileManagerApp {
             .when(selected, |el| {
                 el.child(
                     div()
+                        .id(("row-selection", visible_ix))
                         .absolute()
                         .left(px(4.))
                         .right(px(4.))
@@ -1389,7 +1406,8 @@ impl FileManagerApp {
                         .rounded(px(4.))
                         .bg(rgb(p.bg_selected))
                         .border_1()
-                        .border_color(rgb(p.border_selected)),
+                        .border_color(rgb(p.border_selected))
+                        .hover(|s| s.bg(rgb(p.bg_selected_hover))),
                 )
             })
             .on_mouse_down(
