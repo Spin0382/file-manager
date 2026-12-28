@@ -17,7 +17,7 @@ A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https
 
 ## Builds
 
-Every build runs in GitHub Actions. The workflow runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo build --release`, then uploads the binary as the `file-manager-linux-x86_64` artifact.
+Every build runs in GitHub Actions. Two jobs run in parallel: `check` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; `release` runs `cargo build --release` (opt-level `s`, thin LTO, one codegen unit, RELR relocations) and uploads the binary as the `file-manager-linux-x86_64` artifact.
 
 ```sh
 gh run download --name file-manager-linux-x86_64
@@ -33,13 +33,14 @@ Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núc
 
 | Métrica | En reposo |
 | --- | --- |
-| RssAnon | 19,2 MB |
-| PSS | 44,8 MB |
-| VmRSS | 86,8 MB |
-| CPU | 0,4 % |
-| Hilos | 13 |
+| RssAnon | 19,1 MB |
+| PSS | 38,5 MB |
+| VmRSS | 80,6 MB |
+| CPU | 0,5–0,7 % |
+| Hilos | 14 |
+| Binario | 17,7 MB |
 
-`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB). El proceso carga solo el driver Vulkan de la GPU de arranque.
+`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB). El proceso carga solo el driver Vulkan de la GPU de arranque, descarta la capa `VK_LAYER_MESA_device_select` y recorta el heap cada 30 s. Para medir el uso activo (entrada sintética en un Xephyr propio, nunca en el escritorio real) está `scripts/bench.sh`.
 
 Para repetir la medición con la app abierta:
 
