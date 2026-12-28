@@ -1922,14 +1922,6 @@ fn entries_equal(a: &[Entry], b: &[Entry]) -> bool {
     })
 }
 
-fn lru_touch(order: &mut VecDeque<PathBuf>, path: &Path) {
-    if let Some(pos) = order.iter().position(|item| item == path)
-        && let Some(item) = order.remove(pos)
-    {
-        order.push_back(item);
-    }
-}
-
 fn lru_insert(order: &mut VecDeque<PathBuf>, path: &Path, limit: usize) -> Option<PathBuf> {
     if let Some(pos) = order.iter().position(|item| item == path) {
         if let Some(item) = order.remove(pos) {
@@ -6296,6 +6288,7 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn mount_place(&mut self, place_ix: usize, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         self.menus.clear();
@@ -7844,7 +7837,7 @@ mod tests {
         assert_eq!(lru_insert(&mut order, &a, 3), None);
         assert_eq!(lru_insert(&mut order, &b, 3), None);
         assert_eq!(lru_insert(&mut order, &c, 3), None);
-        lru_touch(&mut order, &a);
+        assert_eq!(lru_insert(&mut order, &a, 3), None);
         assert_eq!(order, VecDeque::from(vec![b.clone(), c.clone(), a.clone()]));
         assert_eq!(lru_insert(&mut order, &d, 3), Some(b));
         assert_eq!(order, VecDeque::from(vec![c, a.clone(), d]));
