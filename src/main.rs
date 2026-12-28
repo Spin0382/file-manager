@@ -12,15 +12,90 @@ mod ui;
 
 use gpui::App;
 use gpui_platform::application;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "Uso: file-manager [ruta]\n\nAbre el Explorador de archivos en la ruta indicada (o en Inicio).\nSi ya hay una instancia abierta, abre una pestaña nueva en ella."
+        );
+        return;
+    }
+    let initial = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(|arg| resolve_cli_path(arg));
+    let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    if let Some(path) = socket_path() {
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            let line = initial
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            let _ = writeln!(stream, "{line}");
+            let _ = stream.flush();
+            return;
+        }
+        let _ = std::fs::remove_file(&path);
+        if let Ok(listener) = UnixListener::bind(&path) {
+            let pending_bg = pending.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        let text = line.trim();
+                        let path = if text.is_empty() {
+                            places::home_dir()
+                        } else {
+                            PathBuf::from(text)
+                        };
+                        if let Ok(mut guard) = pending_bg.lock() {
+                            guard.push(path);
+                        }
+                    }
+                }
+            });
+        }
+    }
     tune_memory();
     application()
         .with_assets(assets::Assets)
-        .run(|cx: &mut App| {
-            app::init(cx);
+        .run(move |cx: &mut App| {
+            app::init_with_path_and_pending(cx, initial.clone(), Some(pending.clone()));
         });
+}
+
+fn resolve_cli_path(arg: &str) -> PathBuf {
+    let home = places::home_dir();
+    let expanded = if arg == "~" {
+        home
+    } else if let Some(rest) = arg.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(arg)
+    };
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&expanded))
+            .unwrap_or(expanded)
+    };
+    std::fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+fn socket_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    Some(base.join(format!("file-manager-{user}.sock")))
 }
 
 fn tune_memory() {

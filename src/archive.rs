@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArchiveFormat {
     Zip,
+    SevenZ,
+    Rar,
     Tar,
     TarGz,
     TarXz,
@@ -18,6 +20,10 @@ impl ArchiveFormat {
         let name = path.file_name()?.to_str()?.to_ascii_lowercase();
         if name.ends_with(".zip") {
             Some(Self::Zip)
+        } else if name.ends_with(".7z") {
+            Some(Self::SevenZ)
+        } else if name.ends_with(".rar") {
+            Some(Self::Rar)
         } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
             Some(Self::TarGz)
         } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
@@ -34,6 +40,8 @@ impl ArchiveFormat {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Zip => "zip",
+            Self::SevenZ => "7z",
+            Self::Rar => "rar",
             Self::Tar => "tar",
             Self::TarGz => "tar.gz",
             Self::TarXz => "tar.xz",
@@ -43,11 +51,15 @@ impl ArchiveFormat {
 
     fn tar_flags(self) -> &'static [&'static str] {
         match self {
-            Self::Zip | Self::Tar => &[],
+            Self::Zip | Self::SevenZ | Self::Rar | Self::Tar => &[],
             Self::TarGz => &["-z"],
             Self::TarXz => &["-J"],
             Self::TarBz2 => &["-j"],
         }
+    }
+
+    pub fn can_compress(self) -> bool {
+        !matches!(self, Self::Rar)
     }
 }
 
@@ -201,6 +213,8 @@ pub fn compress(
         .collect();
     let result = match format {
         ArchiveFormat::Zip => compress_zip_cli(&dir, &target, &rel_sources, progress, total),
+        ArchiveFormat::SevenZ => compress_7z_cli(&dir, &target, &rel_sources, progress, total),
+        ArchiveFormat::Rar => Err("No se puede crear un archivo RAR".into()),
         _ => compress_tar_cli(&dir, &target, &rel_sources, format, progress, total),
     };
     match result {
@@ -270,6 +284,38 @@ fn compress_zip_7z(
     }
 }
 
+fn compress_7z_cli(
+    dir: &Path,
+    target: &Path,
+    sources: &[PathBuf],
+    progress: &ProgressHandle,
+    total: u64,
+) -> Result<(), String> {
+    let mut command = Command::new("7z");
+    command
+        .current_dir(dir)
+        .arg("a")
+        .arg("-t7z")
+        .arg("-y")
+        .arg(target)
+        .arg("--");
+    for source in sources {
+        command.arg(source);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("No se encontró «7z»: {error}"))?;
+    if output.status.success() {
+        set_progress(progress, total, total, "");
+        Ok(())
+    } else {
+        Err(command_error(
+            "No se pudo comprimir en 7z",
+            &String::from_utf8_lossy(&output.stderr),
+        ))
+    }
+}
+
 fn compress_tar_cli(
     dir: &Path,
     target: &Path,
@@ -316,6 +362,9 @@ pub fn is_safe_entry_path(name: &str) -> bool {
 }
 
 fn list_entries(archive: &Path, format: ArchiveFormat) -> Result<Vec<String>, String> {
+    if matches!(format, ArchiveFormat::SevenZ | ArchiveFormat::Rar) {
+        return list_entries_7z(archive);
+    }
     let mut command = match format {
         ArchiveFormat::Zip => {
             let mut command = Command::new("unzip");
@@ -348,6 +397,40 @@ fn list_entries(archive: &Path, format: ArchiveFormat) -> Result<Vec<String>, St
         .collect())
 }
 
+fn list_entries_7z(archive: &Path) -> Result<Vec<String>, String> {
+    let output = Command::new("7z")
+        .arg("l")
+        .arg("-slt")
+        .arg(archive)
+        .output()
+        .map_err(|error| format!("No se encontró «7z»: {error}"))?;
+    if !output.status.success() {
+        return Err(command_error(
+            "No se pudo leer el archivo",
+            &String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut entries = Vec::new();
+    let mut in_entries = false;
+    for line in text.lines() {
+        if line.trim() == "----------" {
+            in_entries = true;
+            continue;
+        }
+        if !in_entries {
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("Path = ") {
+            let path = path.trim();
+            if !path.is_empty() {
+                entries.push(path.to_string());
+            }
+        }
+    }
+    Ok(entries)
+}
+
 pub fn extract(
     archive: &Path,
     dest: &Path,
@@ -371,6 +454,9 @@ pub fn extract(
         .map_err(|error| format!("No se pudo crear la carpeta de destino: {error}"))?;
     match format {
         ArchiveFormat::Zip => extract_zip_cli(&archive, &dest, overwrite, progress, total)?,
+        ArchiveFormat::SevenZ | ArchiveFormat::Rar => {
+            extract_7z_cli(&archive, &dest, overwrite, progress, total)?
+        }
         _ => extract_tar_cli(&archive, &dest, format, overwrite, progress, total)?,
     }
     Ok(entries)
@@ -380,7 +466,7 @@ fn single_root_dir(entries: &[String]) -> Option<String> {
     let mut root: Option<String> = None;
     for entry in entries {
         let normalized = entry.strip_prefix("./").unwrap_or(entry);
-        let (first, _) = normalized.split_once('/')?;
+        let first = normalized.split('/').next()?;
         if first.is_empty() || first == "." || first == ".." {
             return None;
         }
@@ -448,6 +534,33 @@ fn extract_zip_7z(
     } else {
         Err(command_error(
             "No se pudo extraer el archivo ZIP",
+            &String::from_utf8_lossy(&output.stderr),
+        ))
+    }
+}
+
+fn extract_7z_cli(
+    archive: &Path,
+    dest: &Path,
+    overwrite: bool,
+    progress: &ProgressHandle,
+    total: u64,
+) -> Result<(), String> {
+    let mut command = Command::new("7z");
+    command
+        .arg("x")
+        .arg(if overwrite { "-y" } else { "-aos" })
+        .arg(format!("-o{}", dest.display()))
+        .arg(archive);
+    let output = command
+        .output()
+        .map_err(|error| format!("No se encontró «7z»: {error}"))?;
+    if output.status.success() {
+        set_progress(progress, total, total, "");
+        Ok(())
+    } else {
+        Err(command_error(
+            "No se pudo extraer el archivo",
             &String::from_utf8_lossy(&output.stderr),
         ))
     }
@@ -530,7 +643,7 @@ pub fn extract_here(archive: &Path, progress: &ProgressHandle) -> Result<PathBuf
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    extract(archive, &parent, true, progress)?;
+    extract(archive, &parent, false, progress)?;
     Ok(parent)
 }
 
@@ -679,6 +792,37 @@ mod tests {
         let extracted = extract_all(&archive, &progress).unwrap();
         assert_eq!(extracted.file_name().unwrap(), "nota");
         assert_eq!(fs::read(extracted.join("nota.txt")).unwrap(), b"contenido");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seven_z_roundtrip_and_flat_root_entries() {
+        if !has_tool("7z") {
+            return;
+        }
+        let dir = temp_dir("sevenz");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.txt"), b"hola").unwrap();
+        fs::write(src.join("sub/b.txt"), b"mundo").unwrap();
+        let progress = progress_handle();
+        let archive = compress(
+            &dir,
+            std::slice::from_ref(&src),
+            ArchiveFormat::SevenZ,
+            &progress,
+        )
+        .unwrap();
+        assert_eq!(archive.file_name().unwrap(), "src.7z");
+        assert_eq!(
+            ArchiveFormat::from_path(&archive),
+            Some(ArchiveFormat::SevenZ)
+        );
+        fs::remove_dir_all(&src).unwrap();
+        let extracted = extract_all(&archive, &progress).unwrap();
+        assert_eq!(extracted.file_name().unwrap(), "src");
+        assert_eq!(fs::read(extracted.join("a.txt")).unwrap(), b"hola");
+        assert_eq!(fs::read(extracted.join("sub/b.txt")).unwrap(), b"mundo");
         let _ = fs::remove_dir_all(&dir);
     }
 

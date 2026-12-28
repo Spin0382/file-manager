@@ -11,6 +11,8 @@ pub enum PlaceKind {
     Trash,
     Root,
     Mount,
+    Pinned,
+    Favorite,
 }
 
 #[derive(Clone, Debug)]
@@ -47,7 +49,11 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn trash_dir() -> PathBuf {
-    home_dir().join(".local/share/Trash/files")
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".local/share"));
+    data.join("Trash/files")
 }
 
 pub fn free_space(path: &Path) -> Option<(u64, u64)> {
@@ -91,6 +97,22 @@ fn make_place(
         can_unmount,
         can_eject,
     }
+}
+
+pub fn custom_place(label: &str, path: PathBuf, icon: &'static str, kind: PlaceKind) -> Place {
+    make_place(label, path, icon, kind, None, false, false)
+}
+
+pub fn is_mount_point(path: &Path) -> bool {
+    let content = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    content.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let _device = fields.next();
+        let Some(mount_point) = fields.next() else {
+            return false;
+        };
+        Path::new(&unescape_mount_field(mount_point)) == path
+    })
 }
 
 pub fn places() -> Vec<Place> {
@@ -167,7 +189,7 @@ pub fn places() -> Vec<Place> {
             false,
         ),
         make_place(
-            "Papelera",
+            "Papelera de reciclaje",
             trash_dir(),
             "delete",
             PlaceKind::Trash,
@@ -176,7 +198,7 @@ pub fn places() -> Vec<Place> {
             false,
         ),
         make_place(
-            "Sistema",
+            "Este equipo",
             PathBuf::from("/"),
             "hard_drive",
             PlaceKind::Root,
@@ -210,6 +232,28 @@ fn user_dirs(home: &Path) -> HashMap<String, PathBuf> {
     parse_user_dirs(&content, home)
 }
 
+fn unescape_user_dir(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('$') => out.push('$'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn parse_user_dirs(content: &str, home: &Path) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     for line in content.lines() {
@@ -220,15 +264,22 @@ fn parse_user_dirs(content: &str, home: &Path) -> HashMap<String, PathBuf> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim().trim_matches('"');
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(value);
+        let value = unescape_user_dir(value);
         let path = if let Some(rest) = value.strip_prefix("$HOME/") {
             home.join(rest)
         } else if value == "$HOME" {
             home.to_path_buf()
         } else if value.starts_with('/') {
-            PathBuf::from(value)
-        } else {
+            PathBuf::from(&value)
+        } else if value.is_empty() {
             continue;
+        } else {
+            home.join(&value)
         };
         map.insert(key.trim().to_string(), path);
     }
@@ -318,7 +369,7 @@ fn parse_mount_entries(content: &str, home: &Path) -> Vec<MountInfo> {
             continue;
         }
         let label = if path == Path::new("/") {
-            "Sistema".to_string()
+            "Este equipo".to_string()
         } else {
             path.file_name()
                 .and_then(|n| n.to_str())
@@ -451,6 +502,29 @@ XDG_DOCUMENTS_DIR="/data/docs"
     }
 
     #[test]
+    fn user_dirs_handle_escapes_and_relative_paths() {
+        let home = Path::new("/home/spin");
+        let content = r#"
+XDG_DESKTOP_DIR="$HOME/Mis \"Cosas\""
+XDG_DOCUMENTS_DIR="Documentos"
+XDG_MUSIC_DIR="/mnt/música"
+"#;
+        let dirs = parse_user_dirs(content, home);
+        assert_eq!(
+            dirs.get("XDG_DESKTOP_DIR"),
+            Some(&home.join("Mis \"Cosas\""))
+        );
+        assert_eq!(
+            dirs.get("XDG_DOCUMENTS_DIR"),
+            Some(&home.join("Documentos"))
+        );
+        assert_eq!(
+            dirs.get("XDG_MUSIC_DIR"),
+            Some(&PathBuf::from("/mnt/música"))
+        );
+    }
+
+    #[test]
     fn parses_mounts_and_skips_noise() {
         let home = Path::new("/home/spin");
         let content = r#"
@@ -465,7 +539,7 @@ proc /proc proc rw 0 0
         assert_eq!(
             mounts,
             vec![
-                ("Sistema".to_string(), PathBuf::from("/")),
+                ("Este equipo".to_string(), PathBuf::from("/")),
                 ("USB".to_string(), PathBuf::from("/media/spin/USB")),
             ]
         );
@@ -482,7 +556,7 @@ proc /proc proc rw 0 0
 "#;
         let entries = parse_mount_entries(content, home);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].label, "Sistema");
+        assert_eq!(entries[0].label, "Este equipo");
         assert!(!entries[0].can_unmount);
         assert!(!entries[0].can_eject);
         assert_eq!(entries[1].path, PathBuf::from("/media/spin/My USB"));

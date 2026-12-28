@@ -85,6 +85,42 @@ pub fn new_csv_file(dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub fn new_markdown_file(dir: &Path) -> Result<PathBuf, String> {
+    let name = unique_name(dir, "Nuevo documento Markdown.md");
+    let path = dir.join(name);
+    fs::write(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
+    Ok(path)
+}
+
+pub fn new_json_file(dir: &Path) -> Result<PathBuf, String> {
+    let name = unique_name(dir, "Nuevo documento JSON.json");
+    let path = dir.join(name);
+    fs::write(&path, b"{}\n").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
+    Ok(path)
+}
+
+pub fn new_zip_file(dir: &Path) -> Result<PathBuf, String> {
+    let name = unique_name(dir, "Nueva carpeta comprimida.zip");
+    let path = dir.join(name);
+    let empty_zip: [u8; 22] = [
+        0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    fs::write(&path, empty_zip).map_err(|e| format!("No se pudo crear el archivo ZIP: {e}"))?;
+    Ok(path)
+}
+
+pub fn new_shortcut(dir: &Path) -> Result<PathBuf, String> {
+    let name = unique_name(dir, "Nuevo acceso directo.desktop");
+    let path = dir.join(name);
+    let home = crate::places::home_dir();
+    let content = format!(
+        "[Desktop Entry]\nType=Link\nName=Nuevo acceso directo\nURL=file://{}\nIcon=folder\n",
+        home.display()
+    );
+    fs::write(&path, content).map_err(|e| format!("No se pudo crear el acceso directo: {e}"))?;
+    Ok(path)
+}
+
 #[allow(dead_code)]
 pub fn compress_zip(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
     archive::compress(
@@ -101,6 +137,26 @@ pub fn compress_tar_gz(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, Strin
         dir,
         sources,
         ArchiveFormat::TarGz,
+        &archive::progress_handle(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn compress_tar(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
+    archive::compress(
+        dir,
+        sources,
+        ArchiveFormat::Tar,
+        &archive::progress_handle(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn compress_7z(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
+    archive::compress(
+        dir,
+        sources,
+        ArchiveFormat::SevenZ,
         &archive::progress_handle(),
     )
 }
@@ -155,7 +211,11 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if new_name.is_empty() {
         return Err("El nombre no puede estar vacío".into());
     }
-    if new_name.contains('/') || new_name.contains('\0') || new_name == "." || new_name == ".." {
+    if new_name.contains('/')
+        || new_name.chars().any(|c| c.is_control())
+        || new_name == "."
+        || new_name == ".."
+    {
         return Err("Nombre no válido".into());
     }
     let parent = path
@@ -172,6 +232,32 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+fn set_times(path: &Path, meta: &fs::Metadata) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let to_timespec = |time: std::io::Result<std::time::SystemTime>| -> libc::timespec {
+        let duration = time
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        match duration {
+            Some(d) => libc::timespec {
+                tv_sec: d.as_secs() as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            },
+            None => libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+        }
+    };
+    let times = [to_timespec(meta.accessed()), to_timespec(meta.modified())];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0);
+    }
+}
+
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
     if meta.is_dir() {
@@ -180,13 +266,19 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             let entry = entry.map_err(|e| e.to_string())?;
             copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
+        let _ = fs::set_permissions(dst, meta.permissions());
+        set_times(dst, &meta);
         Ok(())
     } else if meta.file_type().is_symlink() {
         let target = fs::read_link(src).map_err(|e| format!("{}: {e}", src.display()))?;
         std::os::unix::fs::symlink(&target, dst).map_err(|e| format!("{}: {e}", dst.display()))
-    } else {
+    } else if meta.file_type().is_file() {
         fs::copy(src, dst).map_err(|e| format!("{}: {e}", src.display()))?;
+        let _ = fs::set_permissions(dst, meta.permissions());
+        set_times(dst, &meta);
         Ok(())
+    } else {
+        Err(format!("{}: tipo de archivo no compatible", src.display()))
     }
 }
 
@@ -219,7 +311,23 @@ pub struct CopyReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConflictPolicy {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
 pub fn copy_into_report(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> CopyReport {
+    copy_into_with_policy(sources, dest_dir, cut, ConflictPolicy::KeepBoth)
+}
+
+pub fn copy_into_with_policy(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    cut: bool,
+    policy: ConflictPolicy,
+) -> CopyReport {
     let mut report = CopyReport::default();
     for src in sources {
         let Ok(meta) = fs::symlink_metadata(src) else {
@@ -244,16 +352,29 @@ pub fn copy_into_report(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Copy
             .unwrap_or("archivo")
             .to_string();
         let is_dir = meta.is_dir();
-        let target = if dest_dir.join(&name).exists() {
-            let new_name = if cut {
-                unique_file_name(dest_dir, &name, is_dir)
-            } else {
-                copy_name(dest_dir, &name, is_dir)
-            };
-            dest_dir.join(new_name)
-        } else {
-            dest_dir.join(&name)
-        };
+        let mut target = dest_dir.join(&name);
+        if target.exists() {
+            match policy {
+                ConflictPolicy::Skip => {
+                    report.skipped += 1;
+                    continue;
+                }
+                ConflictPolicy::Replace => {
+                    if let Err(error) = remove_path(&target) {
+                        report.errors.push(error);
+                        continue;
+                    }
+                }
+                ConflictPolicy::KeepBoth => {
+                    let new_name = if cut {
+                        unique_file_name(dest_dir, &name, is_dir)
+                    } else {
+                        copy_name(dest_dir, &name, is_dir)
+                    };
+                    target = dest_dir.join(new_name);
+                }
+            }
+        }
         let result = if cut {
             move_path(src, &target)
         } else {
@@ -574,6 +695,50 @@ pub fn undo_created(path: &Path) -> Result<(), String> {
     }
 }
 
+pub fn redo_rename(from: &Path, to: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(format!("Ya existe un elemento en {}", to.display()));
+    }
+    if fs::symlink_metadata(from).is_err() {
+        return Err(format!("El elemento ya no existe: {}", from.display()));
+    }
+    move_path(from, to)
+}
+
+pub fn redo_move(pairs: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut moved = Vec::new();
+    let mut errors = Vec::new();
+    for (original, current) in pairs {
+        if fs::symlink_metadata(current).is_ok() {
+            errors.push(format!("Ya existe un elemento en {}", current.display()));
+            continue;
+        }
+        if fs::symlink_metadata(original).is_err() {
+            errors.push(format!("El elemento ya no existe: {}", original.display()));
+            continue;
+        }
+        match move_path(original, current) {
+            Ok(()) => moved.push(current.clone()),
+            Err(error) => errors.push(error),
+        }
+    }
+    (moved, errors)
+}
+
+pub fn redo_created(path: &Path, is_dir: bool, content: &[u8]) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(format!("Ya existe un elemento en {}", path.display()));
+    }
+    if is_dir {
+        fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+    } else {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
 #[allow(dead_code)]
 pub fn open_with_default(path: &Path) -> Result<(), String> {
     crate::openwith::launch_default(path)
@@ -605,6 +770,10 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
 
 pub fn resolve_path_input(text: &str, home: &Path) -> PathBuf {
     let trimmed = text.trim().trim_matches('"').trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        return PathBuf::from(percent_decode(rest));
+    }
     if trimmed == "~" {
         return home.to_path_buf();
     }
@@ -844,6 +1013,81 @@ mod tests {
     }
 
     #[test]
+    fn new_types_conflict_policies_and_redo() {
+        let dir = temp_dir("types");
+        let md = new_markdown_file(&dir).unwrap();
+        assert_eq!(md.file_name().unwrap(), "Nuevo documento Markdown.md");
+        let json = new_json_file(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&json).unwrap(), "{}\n");
+        let zip = new_zip_file(&dir).unwrap();
+        assert_eq!(fs::read(&zip).unwrap().len(), 22);
+        let shortcut = new_shortcut(&dir).unwrap();
+        assert!(
+            fs::read_to_string(&shortcut)
+                .unwrap()
+                .contains("[Desktop Entry]")
+        );
+
+        let src = dir.join("a.txt");
+        fs::write(&src, b"uno").unwrap();
+        let dest = dir.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("a.txt"), b"viejo").unwrap();
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &dest,
+            false,
+            ConflictPolicy::Skip,
+        );
+        assert_eq!(report.skipped, 1);
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"viejo");
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &dest,
+            false,
+            ConflictPolicy::Replace,
+        );
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"uno");
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &dest,
+            false,
+            ConflictPolicy::KeepBoth,
+        );
+        assert_eq!(report.done, 1);
+        assert!(dest.join("a - Copia.txt").exists());
+
+        let renamed = rename(&src, "b.txt").unwrap();
+        undo_rename(&src, &renamed).unwrap();
+        assert!(src.exists());
+        redo_rename(&src, &renamed).unwrap();
+        assert!(renamed.exists());
+        assert!(!src.exists());
+
+        let mover = dir.join("mover.txt");
+        fs::write(&mover, b"x").unwrap();
+        let dest2 = dir.join("dest2");
+        fs::create_dir_all(&dest2).unwrap();
+        let report = copy_into_report(std::slice::from_ref(&mover), &dest2, true);
+        assert_eq!(report.done, 1);
+        let (restored, errors) = undo_move(&report.moved);
+        assert!(errors.is_empty());
+        assert_eq!(restored, vec![mover.clone()]);
+        let (moved, errors) = redo_move(&report.moved);
+        assert!(errors.is_empty());
+        assert_eq!(moved, vec![dest2.join("mover.txt")]);
+        assert!(!mover.exists());
+        let created = dir.join("nueva");
+        redo_created(&created, true, b"").unwrap();
+        assert!(created.is_dir());
+        let file = dir.join("nuevo.txt");
+        redo_created(&file, false, b"hola").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"hola");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn resolves_path_input_and_rename_selection() {
         let home = Path::new("/home/spin");
         assert_eq!(
@@ -856,6 +1100,10 @@ mod tests {
             PathBuf::from("/tmp/a b")
         );
         assert_eq!(resolve_path_input("/var", home), PathBuf::from("/var"));
+        assert_eq!(
+            resolve_path_input("file:///tmp/a%20b", home),
+            PathBuf::from("/tmp/a b")
+        );
 
         assert_eq!(rename_selection_range("foto.png", false), (0, 4));
         assert_eq!(rename_selection_range("sin_extension", false), (0, 13));
