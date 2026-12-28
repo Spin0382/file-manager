@@ -1431,7 +1431,7 @@ impl FileManagerApp {
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let current = self.tab().path.clone();
         let mut order: Vec<(usize, bool)> = Vec::new();
@@ -1733,6 +1733,7 @@ impl FileManagerApp {
                                     let delta = match event.delta {
                                         ScrollDelta::Pixels(p) => f32::from(p.y),
                                         ScrollDelta::Lines(p) => p.y,
+                                        ScrollDelta::Pages(p) => p.y,
                                     };
                                     if delta != 0.0 {
                                         this.cycle_view_mode(if delta > 0.0 { -1 } else { 1 }, cx);
