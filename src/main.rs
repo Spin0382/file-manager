@@ -8,6 +8,7 @@ mod places;
 mod props;
 mod search;
 mod theme;
+mod thumbs;
 mod ui;
 
 use gpui::App;
