@@ -95,6 +95,23 @@ fn tooltip(
     }
 }
 
+fn keyed_view<S: 'static>(
+    window: &mut Window,
+    cx: &mut App,
+    key: &'static str,
+    init: impl FnOnce() -> S,
+) -> Entity<S> {
+    window.with_global_id(ElementId::Name(key.into()), |global_id, window| {
+        window.with_element_state(global_id, |state: Option<Entity<S>>, _| match state {
+            Some(state) => (state.clone(), state),
+            None => {
+                let state = cx.new(|_| init());
+                (state.clone(), state)
+            }
+        })
+    })
+}
+
 fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
@@ -2613,7 +2630,7 @@ impl FileManagerApp {
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let app_weak = cx.entity().downgrade();
-        let list_view = window.use_keyed_state("file-list-view", cx, move |_window, _cx| {
+        let list_view = keyed_view(window, cx, "file-list-view", || {
             FileList::new(app_weak.clone())
         });
         let mut row = div().flex().flex_1().min_w_0().min_h_0().child(list_view);
@@ -4216,21 +4233,21 @@ impl Render for FileManagerApp {
         };
         self.request_preview(preview_target.as_deref(), cx);
         let app_weak = cx.entity().downgrade();
-        let titlebar_view = window.use_keyed_state("titlebar-view", cx, {
+        let titlebar_view = keyed_view(window, cx, "titlebar-view", {
             let weak = app_weak.clone();
-            move |_, _| TitlebarView { app: weak.clone() }
+            move || TitlebarView { app: weak }
         });
-        let addressbar_view = window.use_keyed_state("addressbar-view", cx, {
+        let addressbar_view = keyed_view(window, cx, "addressbar-view", {
             let weak = app_weak.clone();
-            move |_, _| AddressbarView { app: weak.clone() }
+            move || AddressbarView { app: weak }
         });
-        let sidebar_view = window.use_keyed_state("sidebar-view", cx, {
+        let sidebar_view = keyed_view(window, cx, "sidebar-view", {
             let weak = app_weak.clone();
-            move |_, _| SidebarView { app: weak.clone() }
+            move || SidebarView { app: weak }
         });
-        let statusbar_view = window.use_keyed_state("statusbar-view", cx, {
+        let statusbar_view = keyed_view(window, cx, "statusbar-view", {
             let weak = app_weak.clone();
-            move |_, _| StatusbarView { app: weak.clone() }
+            move || StatusbarView { app: weak }
         });
         let p = self.palette;
         let radius = if self.composited { px(8.) } else { px(0.) };
