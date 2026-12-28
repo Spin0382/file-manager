@@ -553,6 +553,44 @@ fn detail_row(label: &'static str, value: String, p: Palette) -> Div {
 }
 
 #[derive(Clone, Copy)]
+struct ColumnPlan {
+    location: bool,
+    modified: bool,
+    kind: bool,
+    size: bool,
+}
+
+fn column_plan(width: f32, searching: bool) -> ColumnPlan {
+    let mut plan = ColumnPlan {
+        location: searching,
+        modified: true,
+        kind: true,
+        size: true,
+    };
+    let fixed = |plan: &ColumnPlan| -> f32 {
+        (if plan.location { COL_LOCATION_W } else { 0.0 })
+            + (if plan.modified { COL_MODIFIED_W } else { 0.0 })
+            + (if plan.kind { COL_TYPE_W } else { 0.0 })
+            + (if plan.size { COL_SIZE_W } else { 0.0 })
+    };
+    let min_name = 160.0;
+    while fixed(&plan) + min_name > width {
+        if plan.kind {
+            plan.kind = false;
+        } else if plan.modified {
+            plan.modified = false;
+        } else if plan.size {
+            plan.size = false;
+        } else if plan.location {
+            plan.location = false;
+        } else {
+            break;
+        }
+    }
+    plan
+}
+
+#[derive(Clone, Copy)]
 enum DialogButtonKind {
     Primary,
     Secondary,
@@ -1684,7 +1722,7 @@ impl FileManagerApp {
                 .collect()
         } else {
             (first_row..end_row)
-                .map(|ix| self.render_row(ix, focused, cx).into_any_element())
+                .map(|ix| self.render_row(ix, focused, width, cx).into_any_element())
                 .collect()
         };
         let show_scrollbar = content_h > viewport_h + 1.0;
@@ -1702,7 +1740,7 @@ impl FileManagerApp {
         };
         let list_top = if list_top > 0.0 { list_top } else { LIST_TOP };
         let header = if view_mode == ViewMode::Details {
-            Some(self.render_list_header(cx))
+            Some(self.render_list_header(width, cx))
         } else {
             None
         };
@@ -2062,9 +2100,10 @@ impl FileManagerApp {
             .children(children)
     }
 
-    fn render_list_header(&self, cx: &mut Context<Self>) -> Div {
+    fn render_list_header(&self, list_w: f32, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let searching = self.tab().searching;
+        let plan = column_plan(list_w, searching);
         let mut el = div()
             .flex()
             .items_center()
@@ -2073,7 +2112,7 @@ impl FileManagerApp {
             .bg(rgb(p.bg_content))
             .text_color(rgb(p.text_secondary))
             .child(self.header_cell("Nombre", SortKey::Name, None, false, cx));
-        if searching {
+        if plan.location {
             el = el.child(self.header_cell(
                 "Ubicación",
                 SortKey::Name,
@@ -2082,15 +2121,22 @@ impl FileManagerApp {
                 cx,
             ));
         }
-        el.child(self.header_cell(
-            "Fecha de modificación",
-            SortKey::Modified,
-            Some(COL_MODIFIED_W),
-            false,
-            cx,
-        ))
-        .child(self.header_cell("Tipo", SortKey::Type, Some(COL_TYPE_W), false, cx))
-        .child(self.header_cell("Tamaño", SortKey::Size, Some(COL_SIZE_W), true, cx))
+        if plan.modified {
+            el = el.child(self.header_cell(
+                "Fecha de modificación",
+                SortKey::Modified,
+                Some(COL_MODIFIED_W),
+                false,
+                cx,
+            ));
+        }
+        if plan.kind {
+            el = el.child(self.header_cell("Tipo", SortKey::Type, Some(COL_TYPE_W), false, cx));
+        }
+        if plan.size {
+            el = el.child(self.header_cell("Tamaño", SortKey::Size, Some(COL_SIZE_W), true, cx));
+        }
+        el
     }
 
     fn header_cell(
@@ -2363,6 +2409,7 @@ impl FileManagerApp {
         &self,
         visible_ix: usize,
         focused: bool,
+        list_w: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = self.palette;
@@ -2374,6 +2421,7 @@ impl FileManagerApp {
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
         let cut = self.is_cut(&entry.path);
         let searching = self.tab().searching;
+        let plan = column_plan(list_w, searching);
         let name = if !self.tab().show_extensions && !entry.is_dir() {
             display_name(&entry.name)
         } else {
@@ -2455,7 +2503,7 @@ impl FileManagerApp {
                         el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
                     }),
             )
-            .when(searching, |el| {
+            .when(plan.location, |el| {
                 el.child(
                     div()
                         .w(px(COL_LOCATION_W))
@@ -2466,33 +2514,39 @@ impl FileManagerApp {
                         .child(location),
                 )
             })
-            .child(
-                div()
-                    .w(px(COL_MODIFIED_W))
-                    .flex_none()
-                    .px(px(6.))
-                    .truncate()
-                    .text_color(rgb(p.text_secondary))
-                    .child(modified),
-            )
-            .child(
-                div()
-                    .w(px(COL_TYPE_W))
-                    .flex_none()
-                    .px(px(6.))
-                    .truncate()
-                    .text_color(rgb(p.text_secondary))
-                    .child(type_label),
-            )
-            .child(
-                div()
-                    .w(px(COL_SIZE_W))
-                    .flex_none()
-                    .px(px(6.))
-                    .text_right()
-                    .text_color(rgb(p.text_secondary))
-                    .child(size),
-            )
+            .when(plan.modified, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_MODIFIED_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .truncate()
+                        .text_color(rgb(p.text_secondary))
+                        .child(modified),
+                )
+            })
+            .when(plan.kind, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_TYPE_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .truncate()
+                        .text_color(rgb(p.text_secondary))
+                        .child(type_label),
+                )
+            })
+            .when(plan.size, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_SIZE_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .text_right()
+                        .text_color(rgb(p.text_secondary))
+                        .child(size),
+                )
+            })
     }
 
     fn render_statusbar(&self, cx: &mut Context<Self>) -> Div {
@@ -3316,6 +3370,7 @@ impl FileManagerApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
                                 this.menu = None;
                                 this.perform_action(act.clone(), window, cx);
                             }),
@@ -3399,6 +3454,7 @@ impl FileManagerApp {
                     row = row.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
                             this.menu = None;
                             this.perform_action(action.clone(), window, cx);
                         }),
