@@ -63,10 +63,12 @@ impl ViewMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn row_height(self) -> f32 {
         self.cell_size().1
     }
 
+    #[allow(dead_code)]
     pub fn columns(self, viewport_width: f32) -> usize {
         if !self.is_icons() {
             return 1;

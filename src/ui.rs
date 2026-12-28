@@ -210,7 +210,12 @@ fn file_icon_sized(entry: &Entry, p: Palette, size: f32, cx: &App) -> AnyElement
     }
 }
 
-fn file_thumb(entry: &Entry, size: f32, thumbs: &HashMap<PathBuf, ThumbState>, previews: bool) -> Option<AnyElement> {
+fn file_thumb(
+    entry: &Entry,
+    size: f32,
+    thumbs: &HashMap<PathBuf, ThumbState>,
+    previews: bool,
+) -> Option<AnyElement> {
     if !previews || !thumbs::is_previewable(&entry.path) {
         return None;
     }
@@ -711,6 +716,7 @@ fn overlay(id: &'static str, p: Palette, child: impl IntoElement) -> Stateful<Di
         .items_center()
         .justify_center()
         .bg(rgba(p.scrim))
+        .occlude()
         .child(child)
 }
 
@@ -731,6 +737,7 @@ fn dialog_shell(
         .border_color(rgb(p.border_menu))
         .shadow(dialog_shadow(p))
         .overflow_hidden()
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(children)
 }
@@ -912,37 +919,39 @@ impl Render for RowView {
                     let columns = app.columns_for(view_mode, width).max(1);
                     let (_, cell_h) = app.cell_size_for(view_mode);
                     let cell_w = width / columns as f32;
-                    app.render_icon_cell(ix, cell_w, cell_h, focused, &row_cx, hovered, cx)
+                    app.render_icon_cell(ix, (cell_w, cell_h), focused, &row_cx, hovered, cx)
                 }
             }
         });
-        element.on_hover(cx.listener(|row, hovered: &bool, _, cx| {
-            if *hovered {
-                if row.hovered {
-                    return;
+        element
+            .on_hover(cx.listener(|row, hovered: &bool, _, cx| {
+                if *hovered {
+                    if row.hovered {
+                        return;
+                    }
+                    row.hover_gen = row.hover_gen.wrapping_add(1);
+                    let generation = row.hover_gen;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(25))
+                            .await;
+                        let _ = this.update(cx, |row, cx| {
+                            if row.hover_gen == generation && !row.hovered {
+                                row.hovered = true;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    row.hover_gen = row.hover_gen.wrapping_add(1);
+                    if row.hovered {
+                        row.hovered = false;
+                        cx.notify();
+                    }
                 }
-                row.hover_gen = row.hover_gen.wrapping_add(1);
-                let generation = row.hover_gen;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(25))
-                        .await;
-                    let _ = this.update(cx, |row, cx| {
-                        if row.hover_gen == generation && !row.hovered {
-                            row.hovered = true;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            } else {
-                row.hover_gen = row.hover_gen.wrapping_add(1);
-                if row.hovered {
-                    row.hovered = false;
-                    cx.notify();
-                }
-            }
-        }))
+            }))
+            .into_any_element()
     }
 }
 
@@ -1415,13 +1424,21 @@ impl Render for ListView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let _ = this.app.update(cx, |app, cx| app.click_empty(event, cx));
+                    let _ = this.app.update(cx, |app, cx| {
+                        app.cancel_path_edit(cx);
+                        app.blur_search(cx);
+                        app.click_empty(event, cx);
+                    });
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    let _ = this.app.update(cx, |app, cx| app.click_empty(event, cx));
+                    let _ = this.app.update(cx, |app, cx| {
+                        app.cancel_path_edit(cx);
+                        app.blur_search(cx);
+                        app.click_empty(event, cx);
+                    });
                 }),
             )
             .child(
@@ -1643,13 +1660,13 @@ impl FileManagerApp {
     fn render_icon_cell(
         &self,
         visible_ix: usize,
-        cell_w: f32,
-        cell_h: f32,
+        cell: (f32, f32),
         focused: bool,
         cx: &AppCx,
         hovered: bool,
         app: &App,
     ) -> Stateful<Div> {
+        let (cell_w, cell_h) = cell;
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("icon-cell", visible_ix));
@@ -1663,7 +1680,7 @@ impl FileManagerApp {
         } else {
             entry.name.clone()
         };
-        let glyph = app.icon_size_for(self.tab().view_mode);
+        let glyph = self.icon_size_for(self.tab().view_mode);
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
         let sel_bg = if focused {
@@ -1772,7 +1789,7 @@ impl FileManagerApp {
             .relative()
             .flex()
             .items_center()
-            .h(px(app.cell_size_for(self.tab().view_mode).1))
+            .h(px(self.cell_size_for(self.tab().view_mode).1))
             .w_full()
             .flex_none()
             .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
@@ -2258,7 +2275,7 @@ impl FileManagerApp {
             .bg(rgb(p.bg_input))
             .border_1()
             .border_color(rgb(if editing { p.accent } else { p.border_input }))
-            .cursor_text()
+            .when(editing, |el| el.cursor_text())
             .when(!editing, |el| {
                 el.hover(|s| s.border_color(rgb(p.border_input_hover)))
             })
@@ -2396,7 +2413,14 @@ impl FileManagerApp {
         let mut out: Vec<AnyElement> = Vec::new();
         for (i, (icon_name, label, crumb_path)) in crumbs.into_iter().enumerate() {
             if i > 0 {
-                out.push(icon("chevron_right", 12., p.text_secondary).into_any_element());
+                out.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(icon("chevron_right", 12., p.text_secondary))
+                        .into_any_element(),
+                );
             }
             let target = crumb_path.clone();
             let mut crumb = div()
@@ -2874,6 +2898,7 @@ impl FileManagerApp {
                 .map(|parent| parent.display().to_string())
                 .unwrap_or_default();
             let path = entry.path.clone();
+            let app: &App = cx;
             children.push(
                 div()
                     .flex()
@@ -2881,14 +2906,10 @@ impl FileManagerApp {
                     .gap(px(6.))
                     .p(px(12.))
                     .child(
-                        div()
-                            .flex()
-                            .justify_center()
-                            .py(px(8.))
-                            .child(
-                                file_thumb(entry, 48., &self.thumbs, self.settings.previews)
-                                    .unwrap_or_else(|| file_icon_sized(entry, p, 48., cx)),
-                            ),
+                        div().flex().justify_center().py(px(8.)).child(
+                            file_thumb(entry, 48., &self.thumbs, self.settings.previews)
+                                .unwrap_or_else(|| file_icon_sized(entry, p, 48., app)),
+                        ),
                     )
                     .child(
                         div()
@@ -3945,13 +3966,9 @@ impl FileManagerApp {
                             .map(|(_, top)| *top)
                     })
                     .unwrap_or(root.y);
-                let mut x = root.x + root.width;
-                if x + width > f32::from(viewport.width) - 4.0 && root.x - width - 4.0 >= 4.0 {
-                    x = root.x - width - 4.0;
-                }
                 let max_x = (f32::from(viewport.width) - width - 4.0).max(4.0);
                 let max_y = (f32::from(viewport.height) - eff_h - 4.0).max(4.0);
-                let x = x.clamp(4.0, max_x);
+                let x = (root.x + root.width).clamp(4.0, max_x);
                 let y = parent_top.clamp(4.0, max_y);
                 (point(px(x), px(y)), x, y)
             } else {
@@ -4180,6 +4197,7 @@ impl FileManagerApp {
                     .w(px(width))
                     .flex()
                     .flex_col()
+                    .occlude()
                     .py(px(MENU_PAD))
                     .bg(rgb(p.bg_menu))
                     .border_1()
@@ -4651,6 +4669,7 @@ impl Render for FileManagerApp {
                         .top_0()
                         .left_0()
                         .size_full()
+                        .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
