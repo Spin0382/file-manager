@@ -3624,7 +3624,14 @@ impl FileManagerApp {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.open_submenu(ix, anchor, cx);
+                                    let open = this.menus.len() > 1
+                                        && this.menus.last().and_then(|menu| menu.parent_ix)
+                                            == Some(ix);
+                                    if open {
+                                        this.close_submenu(cx);
+                                    } else {
+                                        this.open_submenu(ix, anchor, cx);
+                                    }
                                 }),
                             );
                         } else {
