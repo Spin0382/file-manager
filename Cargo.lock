@@ -1639,8 +1639,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.24"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7124dfc2d1ac20f672de5723b8bbe9d13e25e7c099854c80f9e8f9a86324c69"
+source = "git+https://github.com/Spin0382/gpui-fast-patched?rev=47d5b7b2fb441217ce019692e625ba94fe3c8efc#47d5b7b2fb441217ce019692e625ba94fe3c8efc"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -5402,7 +5401,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
