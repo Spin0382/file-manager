@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TITLEBAR_H: f32 = 40.0;
 const ADDRESSBAR_H: f32 = 48.0;
@@ -1508,6 +1508,8 @@ impl Render for ListView {
 
 struct ScrollbarDragState {
     grab_offset: f32,
+    last_notify: Instant,
+    pending: bool,
 }
 
 struct ScrollbarView {
@@ -1608,6 +1610,8 @@ impl Render for ScrollbarView {
                     if y >= thumb_top_window && y <= thumb_top_window + thumb_h {
                         *drag_down.borrow_mut() = Some(ScrollbarDragState {
                             grab_offset: y - thumb_top_window,
+                            last_notify: Instant::now() - Duration::from_millis(20),
+                            pending: false,
                         });
                         list.scrollbar_drag_started();
                     } else if travel > 0.0 && max_offset > 0.0 {
@@ -1643,11 +1647,58 @@ impl Render for ScrollbarView {
                     let ratio = ((y - grab_offset - track_top) / travel).clamp(0.0, 1.0);
                     let target = ratio * max_offset;
                     list.set_offset_from_scrollbar(point(px(0.), px(-target)));
-                    if let Some(sb) = sb.upgrade() {
-                        sb.update(cx, |_, cx| cx.notify());
-                    }
-                    if let Some(lv) = lv_move.upgrade() {
-                        lv.update(cx, |_, cx| cx.notify());
+                    let now = Instant::now();
+                    let should_notify = {
+                        let mut state = drag_move.borrow_mut();
+                        let Some(drag) = state.as_mut() else {
+                            return;
+                        };
+                        if now.duration_since(drag.last_notify) >= Duration::from_millis(14) {
+                            drag.last_notify = now;
+                            drag.pending = false;
+                            true
+                        } else {
+                            let schedule = !drag.pending;
+                            drag.pending = true;
+                            if schedule {
+                                let drag = drag_move.clone();
+                                let sb = sb.clone();
+                                let lv = lv_move.clone();
+                                cx.spawn(async move |cx: &mut AsyncApp| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        let mut state = drag.borrow_mut();
+                                        let Some(drag) = state.as_mut() else {
+                                            return;
+                                        };
+                                        if !drag.pending {
+                                            return;
+                                        }
+                                        drag.pending = false;
+                                        drag.last_notify = Instant::now();
+                                        drop(state);
+                                        if let Some(sb) = sb.upgrade() {
+                                            sb.update(cx, |_, cx| cx.notify());
+                                        }
+                                        if let Some(lv) = lv.upgrade() {
+                                            lv.update(cx, |_, cx| cx.notify());
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                            false
+                        }
+                    };
+                    if should_notify {
+                        if let Some(sb) = sb.upgrade() {
+                            sb.update(cx, |_, cx| cx.notify());
+                        }
+                        if let Some(lv) = lv_move.upgrade() {
+                            lv.update(cx, |_, cx| cx.notify());
+                        }
                     }
                 });
                 let list = list_for_canvas.clone();
