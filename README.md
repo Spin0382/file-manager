@@ -4,20 +4,22 @@ A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https
 
 ## Features
 
-- Windows 11 Explorer shell: tab bar, address bar with breadcrumbs and search, command bar, navigation pane, details list, status bar and context menu.
+- Windows 11 Explorer shell: tab bar, address bar with Thunar-style breadcrumbs (home icon + user name) and search, navigation pane, details list, status bar with Ordenar/Ver controls and view buttons, and context menu with a quick-action row and hover submenus.
 - Spanish labels, Selawik font (OFL) and Fluent UI System Icons (MIT).
-- Light and dark palettes that follow the XFCE theme, with the Windows 11 blue accent.
+- Light and dark palettes that follow the XFCE theme (or a fixed theme from Settings), with the Windows 11 blue accent.
 - Core file operations: open, open with (default app or chooser), open in new tab/window/terminal, rename (selects the name without extension), new folder, text, Markdown, CSV, JSON, ZIP and shortcut documents, copy, cut, paste with a conflict dialog (replace, skip or keep both), move, trash via `gio trash` (with manual fallback), restore from trash, empty trash with confirmation, permanent delete with confirmation, compress to ZIP/7z/TAR/TAR.GZ, extract all or extract here, and undo/redo (Ctrl+Z / Ctrl+Y) for rename, move, trash and new items.
 - Recursive search in the current folder and all subfolders (or only the current folder), with wildcard support (`*.txt`, `f?to`), multiple terms, result locations, loading state, cancellation, search options menu and Esc to clear.
-- View modes: large, medium and small icons, list and details, with status bar buttons, sorting and selection working in every mode.
+- View modes: large, medium and small icons, list and details, with status bar buttons, sorting and selection working in every mode. Icon views show cached thumbnails for images; the preview pane shows the selected image. Thumbnails are generated on demand in the background and cached on disk by path, mtime and size, with no polling.
+- Settings dialog (`Ctrl+,`): theme (Sistema/Claro/Oscuro), hidden files, file extensions, folders first, default view, sidebar width and collapsed state, and image thumbnails; changes apply immediately and persist in `$XDG_CONFIG_HOME/file-manager/settings.txt`.
 - Properties dialog with General and Details tabs, recursive folder size and item counts computed in the background, Unix permissions (rwx and octal), owner/group, location, type, drive capacity and modified/created/accessed dates.
-- Sidebar with home, XDG folders, pinned folders, favorites, trash, root and mounted drives with free space; unmount/eject via `udisksctl` when available.
-- Tabs with context menu (close, close others, close to the right, duplicate, open in new window) and reopen closed tab; history menu (F4); sorting by name, modified, created, accessed, type and size with folders-first toggle and Spanish collation; hidden files and file extensions toggles; cut state; copy path; details and preview panes.
-- Menus anchored to the button that opens them, clamped to the viewport, with side-opening submenus; Spanish number formatting (`3,78 MB`, `1.234,5 KB`); system clipboard integration; type-ahead selection; single instance with new-tab forwarding and optional CLI path.
+- Sidebar with home, XDG folders, pinned folders, favorites, trash, root and mounted drives; resizable (160–360 px) and collapsible to an icon rail; unmount/eject via `udisksctl` when available.
+- Tabs with context menu (close, close others, close to the right, duplicate, open in new window) and reopen closed tab; history menu (F4); back/forward skip folders that no longer exist; sorting by name, modified, created, accessed, type and size with folders-first toggle and Spanish collation; hidden files and file extensions toggles; cut state; copy path; details and preview panes.
+- Menus anchored to the button that opens them, clamped to the viewport, with hover submenus that keep the parent menu open and keyboard navigation (arrows, Enter, Esc); Spanish number formatting (`3,78 MB`, `1.234,5 KB`); system clipboard integration; type-ahead selection; single instance with new-tab forwarding and optional CLI path.
+- Hover and chrome are isolated in child views so moving the pointer over rows, sidebar or bars only redraws the affected view instead of the whole window.
 
 ## Builds
 
-Every build runs in GitHub Actions. Two jobs run in parallel: `check` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; `release` runs `cargo build --release` (opt-level `s`, thin LTO, one codegen unit, RELR relocations) and uploads the binary as the `file-manager-linux-x86_64` artifact.
+Every build runs in GitHub Actions. Two jobs run in parallel: `check` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; `release` runs `cargo build --release` (opt-level 3, thin LTO, one codegen unit, RELR relocations) and uploads the binary as the `file-manager-linux-x86_64` artifact.
 
 ```sh
 gh run download --name file-manager-linux-x86_64
@@ -33,14 +35,14 @@ Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núc
 
 | Métrica | En reposo |
 | --- | --- |
-| RssAnon | 19,1 MB |
-| PSS | 38,5 MB |
-| VmRSS | 80,6 MB |
-| CPU | 0,5–0,7 % |
+| RssAnon | 18,7 MB |
+| PSS | 44,8 MB |
+| VmRSS | 87,0 MB |
+| CPU | 0,8 % |
 | Hilos | 14 |
-| Binario | 17,7 MB |
+| Binario | 24,6 MB |
 
-`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB). El proceso carga solo el driver Vulkan de la GPU de arranque, descarta la capa `VK_LAYER_MESA_device_select` y recorta el heap cada 30 s. Para medir el uso activo (entrada sintética en un Xephyr propio, nunca en el escritorio real) está `scripts/bench.sh`.
+`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB) y el propio binario. El proceso carga solo el driver Vulkan de la GPU de arranque, descarta la capa `VK_LAYER_MESA_device_select` y recorta el heap cada 30 s. El perfil usa opt-level 3 porque baja el CPU de la interfaz; con opt-level `s` el binario queda en ~19,6 MB y el VmRSS en ~83 MB a cambio de ~15 % más de CPU. Para medir el uso activo (entrada sintética en un Xephyr propio, nunca en el escritorio real) están `scripts/bench.sh` y `scripts/hover.py`.
 
 Para repetir la medición con la app abierta:
 
@@ -86,6 +88,7 @@ python3 scripts/measure.py <pid> 10
 | `Ctrl+1`…`Ctrl+9` | Switch to tab 1…9 |
 | `Ctrl+Shift+1`…`5` | Large/medium/small icons, list, details |
 | `Alt+P`, `Alt+Shift+P` | Toggle preview pane, details pane |
+| `Ctrl+,` | Settings |
 | `Ctrl+R`, `F5` | Refresh |
 | `Shift+F10` | Context menu for the selection |
 | `Left`, `Right` | Move in icon views; parent folder / open folder in list and details |
