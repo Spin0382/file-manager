@@ -902,30 +902,19 @@ impl FileList {
     fn row_view(
         &mut self,
         cx: &mut Context<Self>,
-        kind: RowKind,
         visible_ix: usize,
-        focused: bool,
-        list_w: f32,
-        cell_w: f32,
-        cell_h: f32,
+        meta: RowMeta,
     ) -> Entity<RowView> {
-        let meta = RowMeta {
-            kind,
-            focused,
-            list_w,
-            cell_w,
-            cell_h,
-        };
         if let Some((old_meta, view)) = self.rows.get(&visible_ix).cloned() {
             if old_meta == meta {
                 return view;
             }
             view.update(cx, |row, cx| {
-                row.kind = kind;
-                row.focused = focused;
-                row.list_w = list_w;
-                row.cell_w = cell_w;
-                row.cell_h = cell_h;
+                row.kind = meta.kind;
+                row.focused = meta.focused;
+                row.list_w = meta.list_w;
+                row.cell_w = meta.cell_w;
+                row.cell_h = meta.cell_h;
                 cx.notify();
             });
             self.rows.insert(visible_ix, (meta, view.clone()));
@@ -934,12 +923,12 @@ impl FileList {
         let app = self.app.clone();
         let view = cx.new(|_| RowView {
             app,
-            kind,
+            kind: meta.kind,
             visible_ix,
-            focused,
-            list_w,
-            cell_w,
-            cell_h,
+            focused: meta.focused,
+            list_w: meta.list_w,
+            cell_w: meta.cell_w,
+            cell_h: meta.cell_h,
         });
         self.rows.insert(visible_ix, (meta, view.clone()));
         view
@@ -1183,10 +1172,14 @@ impl Render for FileList {
                 let end = (start + columns).min(len);
                 let mut cells: Vec<AnyElement> = Vec::new();
                 for ix in start..end {
-                    cells.push(
-                        self.row_view(cx, RowKind::Icon, ix, focused, 0.0, cell_w, cell_h)
-                            .into_any_element(),
-                    );
+                    let meta = RowMeta {
+                        kind: RowKind::Icon,
+                        focused,
+                        list_w: 0.0,
+                        cell_w,
+                        cell_h,
+                    };
+                    cells.push(self.row_view(cx, ix, meta).into_any_element());
                 }
                 rows.push(
                     div()
@@ -1199,18 +1192,26 @@ impl Render for FileList {
                 );
             }
         } else if view_mode == ViewMode::List {
+            let meta = RowMeta {
+                kind: RowKind::List,
+                focused,
+                list_w: 0.0,
+                cell_w: 0.0,
+                cell_h: 0.0,
+            };
             for ix in first_row..end_row {
-                rows.push(
-                    self.row_view(cx, RowKind::List, ix, focused, 0.0, 0.0, 0.0)
-                        .into_any_element(),
-                );
+                rows.push(self.row_view(cx, ix, meta).into_any_element());
             }
         } else {
+            let meta = RowMeta {
+                kind: RowKind::Details,
+                focused,
+                list_w: width,
+                cell_w: 0.0,
+                cell_h: 0.0,
+            };
             for ix in first_row..end_row {
-                rows.push(
-                    self.row_view(cx, RowKind::Details, ix, focused, width, 0.0, 0.0)
-                        .into_any_element(),
-                );
+                rows.push(self.row_view(cx, ix, meta).into_any_element());
             }
         }
         let (vis_start, vis_end) = if view_mode.is_icons() {
