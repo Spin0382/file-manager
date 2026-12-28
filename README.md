@@ -21,6 +21,8 @@ A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https
 
 Every build runs in GitHub Actions. Two jobs run in parallel: `check` runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`; `release` runs `cargo build --release` (opt-level 3, thin LTO, one codegen unit, RELR relocations) and uploads the binary as the `file-manager-linux-x86_64` artifact.
 
+`Cargo.toml` patches `gpui-fast` 0.1.24 with [Spin0382/gpui-fast-patched](https://github.com/Spin0382/gpui-fast-patched), which guards the dispatch tree and retained prepaint ranges against stale indices after a splice rollback (triggered by fast scrollbar drags).
+
 ```sh
 gh run download --name file-manager-linux-x86_64
 chmod +x file-manager-linux-x86_64
@@ -35,10 +37,10 @@ Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núc
 
 | Métrica | En reposo |
 | --- | --- |
-| RssAnon | 19,6 MB |
-| PSS | 49,0 MB |
-| VmRSS | 87,3 MB |
-| CPU | 0,78 % |
+| RssAnon | 20,1 MB |
+| PSS | 50,8 MB |
+| VmRSS | 90,0 MB |
+| CPU | 0,49 % |
 | Hilos | 14 |
 | Binario | 25,7 MB |
 
