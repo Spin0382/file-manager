@@ -4,18 +4,18 @@ A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https
 
 ## Features
 
-- Windows 11 Explorer shell: tab bar, address bar with Thunar-style breadcrumbs (home icon + user name) and search, navigation pane, details list, status bar with Ordenar/Ver controls and view buttons, and context menu with a quick-action row and hover submenus.
-- Spanish labels, Selawik font (OFL) and Fluent UI System Icons (MIT).
+- Windows 11 Explorer shell: tab bar, address bar with Thunar-style breadcrumbs (home icon + user name) and search, navigation pane, details list, Thunar-style status bar (folders, files with size and bytes, free space, and details of the selected item) with Ordenar/Ver controls and view buttons, and context menu with a quick-action row and hover submenus that always open to the right.
+- Spanish labels, Selawik font (OFL), Fluent UI System Icons (MIT) and colorful file-type icons for folders, archives, documents, code, media, PDF, ISO, AppImage and more.
 - Light and dark palettes that follow the XFCE theme (or a fixed theme from Settings), with the Windows 11 blue accent.
 - Core file operations: open, open with (default app or chooser), open in new tab/window/terminal, rename (selects the name without extension), new folder, text, Markdown, CSV, JSON, ZIP and shortcut documents, copy, cut, paste with a conflict dialog (replace, skip or keep both), move, trash via `gio trash` (with manual fallback), restore from trash, empty trash with confirmation, permanent delete with confirmation, compress to ZIP/7z/TAR/TAR.GZ, extract all or extract here, and undo/redo (Ctrl+Z / Ctrl+Y) for rename, move, trash and new items.
-- Recursive search in the current folder and all subfolders (or only the current folder), with wildcard support (`*.txt`, `f?to`), multiple terms, result locations, loading state, cancellation, search options menu and Esc to clear.
-- View modes: large, medium and small icons, list and details, with status bar buttons, sorting and selection working in every mode. Icon views show cached thumbnails for images; the preview pane shows the selected image. Thumbnails are generated on demand in the background and cached on disk by path, mtime and size, with no polling.
-- Settings dialog (`Ctrl+,`): theme (Sistema/Claro/Oscuro), hidden files, file extensions, folders first, default view, sidebar width and collapsed state, and image thumbnails; changes apply immediately and persist in `$XDG_CONFIG_HOME/file-manager/settings.txt`.
+- Search that starts in the current folder (switch to all subfolders from the search scope menu), with relevance ranking (prefix, word start, substring), wildcard support (`*.txt`, `f?to`), multiple terms (all must match), result locations, loading state, cancellation and Esc to clear.
+- View modes: large, medium and small icons, list and details, with status bar buttons, sorting and selection working in every mode. Icon, list and details views show cached thumbnails for images, PDFs and AppImages; the preview pane shows the selected image. Thumbnails are generated on demand in the background and cached on disk by path, mtime and size, with no polling.
+- Settings dialog (`Ctrl+,`): theme (Sistema/Claro/Oscuro), hidden files, file extensions, folders first, default view, icon size slider (48–160 px), sidebar width and collapsed state, and thumbnails; changes apply immediately and persist in `$XDG_CONFIG_HOME/file-manager/settings.txt`.
 - Properties dialog with General and Details tabs, recursive folder size and item counts computed in the background, Unix permissions (rwx and octal), owner/group, location, type, drive capacity and modified/created/accessed dates.
-- Sidebar with home, XDG folders, pinned folders, favorites, trash, root and mounted drives; resizable (160–360 px) and collapsible to an icon rail; unmount/eject via `udisksctl` when available.
-- Tabs with context menu (close, close others, close to the right, duplicate, open in new window) and reopen closed tab; history menu (F4); back/forward skip folders that no longer exist; sorting by name, modified, created, accessed, type and size with folders-first toggle and Spanish collation; hidden files and file extensions toggles; cut state; copy path; details and preview panes.
+- Sidebar with home, XDG folders, pinned folders, favorites, trash, root, a Dispositivos section with mounted and unmounted drives and MTP phones (Android), and network shares; resizable (160–360 px) and collapsible to an icon rail; mount and unmount/eject via `gio`/`udisksctl` when available.
+- Tabs with context menu (close, close others, close to the right, duplicate, open in new window) and reopen closed tab; history menu (F4); back/forward skip folders that no longer exist and restore the selection and scroll position without reloading; sorting by name, modified, created, accessed, type and size with folders-first toggle and Spanish collation; hidden files and file extensions toggles; cut state; copy path; details and preview panes.
 - Menus anchored to the button that opens them, clamped to the viewport, with hover submenus that keep the parent menu open and keyboard navigation (arrows, Enter, Esc); Spanish number formatting (`3,78 MB`, `1.234,5 KB`); system clipboard integration; type-ahead selection; single instance with new-tab forwarding and optional CLI path.
-- Hover and chrome are isolated in child views so moving the pointer over rows, sidebar or bars only redraws the affected view instead of the whole window.
+- Hover and chrome are isolated in child views so moving the pointer over rows, sidebar or bars only redraws the affected view instead of the whole window. The list is virtualized, hover highlights wait 25 ms and pending hover timers are cancelled on scroll, and open menus occlude the rows behind them.
 
 ## Builds
 
@@ -35,14 +35,14 @@ Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núc
 
 | Métrica | En reposo |
 | --- | --- |
-| RssAnon | 18,7 MB |
-| PSS | 44,8 MB |
-| VmRSS | 87,0 MB |
-| CPU | 0,8 % |
+| RssAnon | 19,6 MB |
+| PSS | 49,0 MB |
+| VmRSS | 87,3 MB |
+| CPU | 0,78 % |
 | Hilos | 14 |
-| Binario | 24,6 MB |
+| Binario | 25,7 MB |
 
-`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB) y el propio binario. El proceso carga solo el driver Vulkan de la GPU de arranque, descarta la capa `VK_LAYER_MESA_device_select` y recorta el heap cada 30 s. El perfil usa opt-level 3 porque baja el CPU de la interfaz; con opt-level `s` el binario queda en ~19,6 MB y el VmRSS en ~83 MB a cambio de ~15 % más de CPU. Para medir el uso activo (entrada sintética en un Xephyr propio, nunca en el escritorio real) están `scripts/bench.sh` y `scripts/hover.py`.
+`RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB) y el propio binario. El proceso carga solo el driver Vulkan de la GPU de arranque, descarta la capa `VK_LAYER_MESA_device_select` y recorta el heap cada 30 s. El perfil usa opt-level 3 porque baja el CPU de la interfaz; con opt-level `s` el binario queda en ~19,6 MB y el VmRSS en ~83 MB a cambio de ~15 % más de CPU. En pruebas con entrada sintética en un Xephyr propio (render por software con lavapipe), el CPU de la app durante scroll rápido bajó ~25–28 % y durante barridos rápidos del cursor sobre la lista ~67–85 % respecto a la versión anterior. Para medir el uso activo están `scripts/bench.sh` y `scripts/hover.py`.
 
 Para repetir la medición con la app abierta:
 
@@ -56,7 +56,7 @@ python3 scripts/measure.py <pid> 10
 - `xdg-open` (or `gio open`) to open files, `gio` to move files to the trash, and `xfconf-query` to detect the XFCE theme.
 - `zip`/`unzip` (fallback `7z`) for ZIP archives, `7z` for 7z and RAR archives, and `tar` for tar/tar.gz/tar.xz/tar.bz2 archives.
 - `xdg-mime`/`gio` to list applications for "Abrir con...".
-- `udisksctl` (fallback `umount`) to unmount or eject drives.
+- `gio` (with `gvfs`) to mount drives and MTP phones, and `udisksctl` (fallback `umount`) to unmount or eject drives.
 
 ## Keyboard shortcuts
 
@@ -81,7 +81,7 @@ python3 scripts/measure.py <pid> 10
 | `Ctrl+Home`, `Ctrl+End` | Select first/last item |
 | `Ctrl+L`, `Alt+D` | Edit path |
 | `F4` | Address history |
-| `Ctrl+F`, `Ctrl+E`, `F3` | Search in current folder and subfolders |
+| `Ctrl+F`, `Ctrl+E`, `F3` | Search in current folder (or subfolders from the scope menu) |
 | `Ctrl+T`, `Ctrl+W` | New tab, close tab |
 | `Ctrl+Shift+T` | Reopen closed tab |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next tab, previous tab |
