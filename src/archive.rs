@@ -57,10 +57,6 @@ impl ArchiveFormat {
             Self::TarBz2 => &["-j"],
         }
     }
-
-    pub fn can_compress(self) -> bool {
-        !matches!(self, Self::Rar)
-    }
 }
 
 pub fn archive_stem(path: &Path) -> String {

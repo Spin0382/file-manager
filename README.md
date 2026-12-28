@@ -7,12 +7,13 @@ A Windows 11 style file manager for Linux, built with Rust and [GPUI-FAST](https
 - Windows 11 Explorer shell: tab bar, address bar with breadcrumbs and search, command bar, navigation pane, details list, status bar and context menu.
 - Spanish labels, Selawik font (OFL) and Fluent UI System Icons (MIT).
 - Light and dark palettes that follow the XFCE theme, with the Windows 11 blue accent.
-- Core file operations: open, open with (default app or chooser), rename, new folder, new text document, new CSV document, copy, cut, paste, move, trash via `gio trash` (with manual fallback), restore from trash, empty trash, permanent delete, compress to ZIP or tar.gz, extract all or extract here, and undo (Ctrl+Z) for rename, move, trash and new items.
-- Recursive search in the current folder and all subfolders (or only the current folder), with wildcard support (`*.txt`, `f?to`), multiple terms, result locations, loading state, cancellation and Esc to clear.
-- View modes: large, medium and small icons, list and details, with sorting and selection working in every mode.
-- Properties dialog with recursive folder size and item counts computed in the background, Unix permissions (rwx and octal), owner/group, location, type and modified/created/accessed dates.
-- Sidebar with home, XDG folders, trash, root and mounted drives with free space; unmount/eject via `udisksctl` when available.
-- Tabs, history, sorting (folders first, natural order), hidden files and file extensions toggles, cut state, copy path, open in new tab and open in terminal.
+- Core file operations: open, open with (default app or chooser), open in new tab/window/terminal, rename (selects the name without extension), new folder, text, Markdown, CSV, JSON, ZIP and shortcut documents, copy, cut, paste with a conflict dialog (replace, skip or keep both), move, trash via `gio trash` (with manual fallback), restore from trash, empty trash with confirmation, permanent delete with confirmation, compress to ZIP/7z/TAR/TAR.GZ, extract all or extract here, and undo/redo (Ctrl+Z / Ctrl+Y) for rename, move, trash and new items.
+- Recursive search in the current folder and all subfolders (or only the current folder), with wildcard support (`*.txt`, `f?to`), multiple terms, result locations, loading state, cancellation, search options menu and Esc to clear.
+- View modes: large, medium and small icons, list and details, with status bar buttons, sorting and selection working in every mode.
+- Properties dialog with General and Details tabs, recursive folder size and item counts computed in the background, Unix permissions (rwx and octal), owner/group, location, type, drive capacity and modified/created/accessed dates.
+- Sidebar with home, XDG folders, pinned folders, favorites, trash, root and mounted drives with free space; unmount/eject via `udisksctl` when available.
+- Tabs with context menu (close, close others, close to the right, duplicate, open in new window) and reopen closed tab; history menu (F4); sorting by name, modified, created, accessed, type and size with folders-first toggle and Spanish collation; hidden files and file extensions toggles; cut state; copy path; details and preview panes.
+- Menus anchored to the button that opens them, clamped to the viewport, with side-opening submenus; Spanish number formatting (`3,78 MB`, `1.234,5 KB`); system clipboard integration; type-ahead selection; single instance with new-tab forwarding and optional CLI path.
 
 ## Builds
 
@@ -21,8 +22,10 @@ Every build runs in GitHub Actions. The workflow runs `cargo fmt --check`, `carg
 ```sh
 gh run download --name file-manager-linux-x86_64
 chmod +x file-manager-linux-x86_64
-./file-manager-linux-x86_64
+./file-manager-linux-x86_64 [ruta]
 ```
+
+If an instance is already running, the new process forwards the path to it and opens a new tab instead of starting a second window.
 
 ## Rendimiento
 
@@ -48,7 +51,7 @@ python3 scripts/measure.py <pid> 10
 
 - Linux with X11 and a compositor (Xfwm4 compositing is enough) for client-side decorations and rounded corners. Without a compositor the window falls back to server-side decorations and square corners.
 - `xdg-open` (or `gio open`) to open files, `gio` to move files to the trash, and `xfconf-query` to detect the XFCE theme.
-- `zip`/`unzip` (fallback `7z`) for ZIP archives and `tar` for tar/tar.gz/tar.xz/tar.bz2 archives.
+- `zip`/`unzip` (fallback `7z`) for ZIP archives, `7z` for 7z and RAR archives, and `tar` for tar/tar.gz/tar.xz/tar.bz2 archives.
 - `xdg-mime`/`gio` to list applications for "Abrir con...".
 - `udisksctl` (fallback `umount`) to unmount or eject drives.
 
@@ -67,20 +70,27 @@ python3 scripts/measure.py <pid> 10
 | `Alt+Enter` | Properties |
 | `PageUp`, `PageDown` | Move selection by a page |
 | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy, cut, paste |
+| `Ctrl+Shift+C` | Copy as path |
 | `Ctrl+Z` | Undo last rename, move, trash or new item |
+| `Ctrl+Y`, `Ctrl+Shift+Z` | Redo |
+| `Ctrl+D` | Move to trash (or delete permanently in the trash) |
 | `Ctrl+A` | Select all |
-| `Ctrl+L`, `Alt+D`, `F4` | Edit path |
+| `Ctrl+Home`, `Ctrl+End` | Select first/last item |
+| `Ctrl+L`, `Alt+D` | Edit path |
+| `F4` | Address history |
 | `Ctrl+F`, `Ctrl+E`, `F3` | Search in current folder and subfolders |
 | `Ctrl+T`, `Ctrl+W` | New tab, close tab |
+| `Ctrl+Shift+T` | Reopen closed tab |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | Next tab, previous tab |
 | `Ctrl+1`…`Ctrl+9` | Switch to tab 1…9 |
 | `Ctrl+Shift+1`…`5` | Large/medium/small icons, list, details |
+| `Alt+P`, `Alt+Shift+P` | Toggle preview pane, details pane |
 | `Ctrl+R`, `F5` | Refresh |
 | `Shift+F10` | Context menu for the selection |
 | `Left`, `Right` | Move in icon views; parent folder / open folder in list and details |
 | `Shift+Arrow` | Extend selection |
 | `Escape` | Clear search, selection or close menu/dialog |
-| Typing a letter | Start a search |
+| Typing a letter | Type-ahead selection (use `Ctrl+F` or the search box to search) |
 
 ## Licenses
 

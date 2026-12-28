@@ -81,6 +81,7 @@ fn divider(p: Palette) -> Div {
         .bg(rgb(p.border))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_button(
     p: Palette,
     id: &'static str,
@@ -2280,7 +2281,14 @@ impl FileManagerApp {
                     .unwrap_or_else(|| item.source.display().to_string())
             })
             .unwrap_or_default();
-        let dest = dialog.dest_dir.display().to_string();
+        let target = item
+            .map(|item| item.target.display().to_string())
+            .unwrap_or_else(|| dialog.dest_dir.display().to_string());
+        let kind = if item.is_some_and(|item| item.is_dir) {
+            "carpeta"
+        } else {
+            "archivo"
+        };
         let count = dialog.conflicts.len();
         let index = (dialog.index + 1).min(count);
         let button =
@@ -2359,15 +2367,14 @@ impl FileManagerApp {
                             .gap_2()
                             .px_3()
                             .py_3()
-                            .child(
-                                div()
-                                    .child(format!("Ya existe «{name}» en la carpeta de destino.")),
-                            )
+                            .child(div().child(format!(
+                                "Ya existe una {kind} llamada «{name}» en la carpeta de destino."
+                            )))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(p.text_secondary))
-                                    .child(dest),
+                                    .child(target),
                             ),
                     )
                     .child(
@@ -2679,8 +2686,7 @@ impl FileManagerApp {
 fn menu_size_estimate(menu: &Menu) -> (f32, f32) {
     let mut width = 220.0f32;
     let mut height = 8.0f32;
-    let mut count = 0;
-    for item in &menu.items {
+    for (ix, item) in menu.items.iter().enumerate() {
         let label_w = item.label.chars().count() as f32 * 7.2;
         let shortcut_w = item
             .shortcut
@@ -2695,11 +2701,10 @@ fn menu_size_estimate(menu: &Menu) -> (f32, f32) {
             + if item.submenu.is_some() { 16.0 } else { 0.0 }
             + 16.0;
         width = width.max(row_w);
-        if item.separator_before && count > 0 {
+        if item.separator_before && ix > 0 {
             height += 9.0;
         }
         height += 32.0;
-        count += 1;
     }
     (width.min(380.0), height)
 }

@@ -1230,14 +1230,6 @@ fn window_options(bounds: Bounds<Pixels>, composited: bool) -> WindowOptions {
     }
 }
 
-pub fn init(cx: &mut App) {
-    init_with_path(cx, None);
-}
-
-pub fn init_with_path(cx: &mut App, path: Option<PathBuf>) {
-    init_with_path_and_pending(cx, path, None);
-}
-
 pub fn init_with_path_and_pending(
     cx: &mut App,
     path: Option<PathBuf>,
@@ -1419,10 +1411,6 @@ fn anchor_fallback(anchor: MenuAnchor) -> Point<Pixels> {
 }
 
 impl FileManagerApp {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        Self::new_at(places::home_dir(), None, cx)
-    }
-
     pub fn new_at(path: PathBuf, select: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mode = theme::detect_mode();
         let palette = Palette::for_mode(mode);

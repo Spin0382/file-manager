@@ -20,8 +20,10 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
+    #[allow(dead_code)]
     pub permissions: u32,
     pub is_symlink: bool,
+    #[allow(dead_code)]
     pub target: Option<PathBuf>,
     pub ext: String,
     pub hidden: bool,
@@ -118,6 +120,7 @@ fn direction(ord: Ordering, ascending: bool) -> Ordering {
     if ascending { ord } else { ord.reverse() }
 }
 
+#[allow(dead_code)]
 pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
     sort_entries_with(entries, key, ascending, true);
 }
