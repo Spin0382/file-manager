@@ -550,6 +550,7 @@ pub enum MenuAction {
     CopyPath(PathBuf),
     NewTab,
     CloseTab,
+    #[allow(dead_code)]
     Noop,
 }
 
@@ -3948,7 +3949,7 @@ impl Focusable for FileManagerApp {
 mod tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn view_modes_expose_layout_metrics() {
         assert_eq!(ViewMode::ALL.len(), 5);
         assert_eq!(ViewMode::Details.label(), "Detalles");
@@ -3965,7 +3966,7 @@ mod tests {
         assert_eq!(ViewMode::SmallIcons.columns(128.0), 2);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn menu_position_anchors_clamps_and_flips() {
         let viewport = size(px(1000.), px(600.));
         let menu_size = size(px(220.), px(200.));
@@ -4016,7 +4017,7 @@ mod tests {
         assert_eq!(f32::from(pos.y), 396.0);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn rename_state_selects_stem_and_edits() {
         let mut state = RenameState::new(PathBuf::from("/tmp/foto.png"), "foto.png".into(), false);
         assert_eq!(state.selection, Some((0, 4)));
@@ -4061,7 +4062,7 @@ mod tests {
         assert_eq!(folder.selection, Some((0, 13)));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn undo_actions_restore_files() {
         let dir = std::env::temp_dir().join(format!("fm-app-undo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -13,6 +13,7 @@ pub struct DirStats {
     pub cancelled: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PropertyInfo {
     pub path: PathBuf,

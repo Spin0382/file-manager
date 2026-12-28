@@ -95,6 +95,7 @@ pub fn compress_zip(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> 
     )
 }
 
+#[allow(dead_code)]
 pub fn compress_tar_gz(dir: &Path, sources: &[PathBuf]) -> Result<PathBuf, String> {
     archive::compress(
         dir,
@@ -271,6 +272,7 @@ pub fn copy_into_report(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Copy
     report
 }
 
+#[allow(dead_code)]
 pub fn copy_into(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<usize, String> {
     let report = copy_into_report(sources, dest_dir, cut);
     if report.errors.is_empty() {
@@ -572,6 +574,7 @@ pub fn undo_created(path: &Path) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn open_with_default(path: &Path) -> Result<(), String> {
     crate::openwith::launch_default(path)
 }
