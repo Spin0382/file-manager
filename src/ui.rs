@@ -1412,6 +1412,18 @@ impl Render for ListView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let _ = this.app.update(cx, |app, cx| app.click_empty(event, cx));
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let _ = this.app.update(cx, |app, cx| app.click_empty(event, cx));
+                }),
+            )
             .child(
                 list(list_state, move |row_ix, _window, cx| {
                     let Some(app_entity) = app.upgrade() else {
@@ -1517,11 +1529,13 @@ impl Render for ScrollbarView {
         let list_for_canvas = list_state.clone();
         let canvas_el = canvas(
             |_, _, _| (),
-            move |bounds, _, window, cx| {
+            move |bounds, _, window, _cx| {
                 let left = f32::from(bounds.left()) + 3.0;
                 let right = f32::from(bounds.right()) - 3.0;
                 let list = list_for_canvas.clone();
-                let drag = drag.clone();
+                let drag_down = drag.clone();
+                let drag_move = drag.clone();
+                let drag_up = drag.clone();
                 let sb = sb_weak.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Bubble
@@ -1537,7 +1551,7 @@ impl Render for ScrollbarView {
                     }
                     let thumb_top_window = track_top + thumb_top;
                     if y >= thumb_top_window && y <= thumb_top_window + thumb_h {
-                        *drag.borrow_mut() = Some(ScrollbarDragState {
+                        *drag_down.borrow_mut() = Some(ScrollbarDragState {
                             grab_offset: y - thumb_top_window,
                         });
                         list.scrollbar_drag_started();
@@ -1554,13 +1568,13 @@ impl Render for ScrollbarView {
                     cx.stop_propagation();
                 });
                 let list = list_for_canvas.clone();
-                let drag = drag.clone();
                 let sb = sb_weak.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let Some(grab_offset) = drag.borrow().as_ref().map(|state| state.grab_offset)
+                    let Some(grab_offset) =
+                        drag_move.borrow().as_ref().map(|state| state.grab_offset)
                     else {
                         return;
                     };
@@ -1576,13 +1590,12 @@ impl Render for ScrollbarView {
                     }
                 });
                 let list = list_for_canvas.clone();
-                let drag = drag.clone();
                 let sb = sb_weak.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
                     }
-                    if drag.borrow_mut().take().is_none() {
+                    if drag_up.borrow_mut().take().is_none() {
                         return;
                     }
                     list.scrollbar_drag_ended();
