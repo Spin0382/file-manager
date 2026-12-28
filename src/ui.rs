@@ -1,5 +1,6 @@
 use crate::app::{
     FileManagerApp, Menu, MenuAction, MenuAnchor, PathEdit, PropertiesState, ROW_HEIGHT, Tab,
+    is_quick_action,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::places;
@@ -11,30 +12,66 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const TITLEBAR_H: f32 = 40.0;
-const ADDRESSBAR_H: f32 = 46.0;
-const COMMANDBAR_H: f32 = 50.0;
-const LIST_HEADER_H: f32 = 32.0;
+const ADDRESSBAR_H: f32 = 48.0;
+const COMMANDBAR_H: f32 = 48.0;
+const LIST_HEADER_H: f32 = 28.0;
 const STATUSBAR_H: f32 = 28.0;
 const LIST_TOP: f32 = TITLEBAR_H + ADDRESSBAR_H + COMMANDBAR_H + LIST_HEADER_H;
 const CHROME_H: f32 = LIST_TOP + STATUSBAR_H;
-const SIDEBAR_W: f32 = 220.0;
-const COL_MODIFIED_W: f32 = 170.0;
-const COL_TYPE_W: f32 = 140.0;
-const COL_SIZE_W: f32 = 90.0;
-const TAB_H: f32 = 32.0;
-const TAB_MAX_W: f32 = 200.0;
-const TAB_MIN_W: f32 = 80.0;
-const CONTROL_H: f32 = 30.0;
+const SIDEBAR_W: f32 = 240.0;
+const COL_MODIFIED_W: f32 = 150.0;
+const COL_TYPE_W: f32 = 120.0;
+const COL_SIZE_W: f32 = 80.0;
+const TAB_H: f32 = 30.0;
+const TAB_MAX_W: f32 = 240.0;
+const TAB_MIN_W: f32 = 140.0;
+const CONTROL_H: f32 = 28.0;
 const CMD_BTN_H: f32 = 36.0;
+const NAV_BTN: f32 = 40.0;
 const CAPTION_W: f32 = 46.0;
 const CAPTION_H: f32 = 32.0;
 const MENU_PAD: f32 = 4.0;
 const MENU_ITEM_H: f32 = 32.0;
 const MENU_SEP_H: f32 = 9.0;
 const MENU_TOP_ROW_H: f32 = 65.0;
-const MENU_QUICK_W: f32 = 60.0;
+const MENU_QUICK_W: f32 = 56.0;
+const MENU_MIN_W: f32 = 300.0;
+const MENU_DEFAULT_W: f32 = 310.0;
+const MENU_MAX_W: f32 = 380.0;
 
 type BoundsCell = Rc<Cell<Bounds<Pixels>>>;
+
+struct TooltipView {
+    text: SharedString,
+    palette: Palette,
+}
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(rgb(p.bg_menu))
+            .border_1()
+            .border_color(rgb(p.border_menu))
+            .font_family("Selawik")
+            .text_xs()
+            .text_color(rgb(p.text))
+            .child(self.text.clone())
+    }
+}
+
+fn tooltip(text: &'static str, p: Palette) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        cx.new(|_| TooltipView {
+            text: SharedString::from(text),
+            palette: p,
+        })
+        .into()
+    }
+}
 
 fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg()
@@ -101,6 +138,18 @@ fn vsep(p: Palette) -> Div {
         .bg(rgb(p.separator))
 }
 
+fn format_size_es(bytes: u64) -> String {
+    fs::format_size(bytes).replace('.', ",")
+}
+
+fn place_label(label: &str) -> String {
+    match label {
+        "Sistema" => "Este equipo".into(),
+        "Papelera" => "Papelera de reciclaje".into(),
+        other => other.to_string(),
+    }
+}
+
 fn place_icon_color(icon_name: &str, p: Palette) -> u32 {
     if p.dark {
         match icon_name {
@@ -131,22 +180,17 @@ fn place_icon_color(icon_name: &str, p: Palette) -> u32 {
     }
 }
 
-fn menu_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(8.), rgba(0x00000059).into()).blur_radius(px(24.)),
-        BoxShadow::new(px(0.), px(0.), rgba(0x00000026).into()).blur_radius(px(2.)),
-    ]
+fn menu_shadow(p: Palette) -> Vec<BoxShadow> {
+    let alpha = if p.dark { 0x42 } else { 0x24 };
+    vec![BoxShadow::new(px(0.), px(8.), rgba(alpha).into()).blur_radius(px(16.))]
 }
 
-fn dialog_shadow() -> Vec<BoxShadow> {
+fn dialog_shadow(p: Palette) -> Vec<BoxShadow> {
+    let alpha = if p.dark { 0x5E } else { 0x30 };
     vec![
-        BoxShadow::new(px(0.), px(16.), rgba(0x00000066).into()).blur_radius(px(40.)),
-        BoxShadow::new(px(0.), px(0.), rgba(0x00000033).into()).blur_radius(px(2.)),
+        BoxShadow::new(px(0.), px(32.), rgba(alpha).into()).blur_radius(px(64.)),
+        BoxShadow::new(px(0.), px(2.), rgba(alpha / 2).into()).blur_radius(px(21.)),
     ]
-}
-
-fn text_width(text: &str) -> f32 {
-    text.chars().count() as f32 * 6.6
 }
 
 fn bounds_probe(cell: BoundsCell) -> Canvas<()> {
@@ -171,6 +215,7 @@ fn cmd_icon_button(
     p: Palette,
     id: &'static str,
     icon_name: &'static str,
+    tip: &'static str,
     enabled: bool,
     bounds: Option<BoundsCell>,
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -184,6 +229,7 @@ fn cmd_icon_button(
         .size(px(CMD_BTN_H))
         .flex_none()
         .rounded(px(4.))
+        .tooltip(tooltip(tip, p))
         .child(icon(
             icon_name,
             16.,
@@ -195,8 +241,8 @@ fn cmd_icon_button(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.bg_hover)))
-            .active(|s| s.bg(rgb(p.bg_pressed)))
+            .hover(|s| s.bg(rgb(p.bg_button_hover)))
+            .active(|s| s.bg(rgb(p.bg_button_pressed)))
             .on_mouse_down(MouseButton::Left, on_down);
     }
     el
@@ -241,7 +287,7 @@ fn cmd_labeled_button(
                 .when(spec.chevron, |el| {
                     el.child(icon(
                         "chevron_down",
-                        10.,
+                        12.,
                         if enabled {
                             p.icon_muted
                         } else {
@@ -256,8 +302,8 @@ fn cmd_labeled_button(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.bg_hover)))
-            .active(|s| s.bg(rgb(p.bg_pressed)))
+            .hover(|s| s.bg(rgb(p.bg_button_hover)))
+            .active(|s| s.bg(rgb(p.bg_button_pressed)))
             .on_mouse_down(MouseButton::Left, on_down);
     }
     el
@@ -267,6 +313,7 @@ fn nav_button(
     p: Palette,
     id: &'static str,
     icon_name: &'static str,
+    tip: &'static str,
     enabled: bool,
     on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -275,9 +322,10 @@ fn nav_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.))
+        .size(px(NAV_BTN))
         .flex_none()
         .rounded(px(4.))
+        .tooltip(tooltip(tip, p))
         .child(icon(
             icon_name,
             16.,
@@ -286,8 +334,8 @@ fn nav_button(
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.bg_hover)))
-            .active(|s| s.bg(rgb(p.bg_pressed)))
+            .hover(|s| s.bg(rgb(p.bg_button_hover)))
+            .active(|s| s.bg(rgb(p.bg_button_pressed)))
             .on_mouse_down(MouseButton::Left, on_down);
     }
     el
@@ -305,23 +353,12 @@ fn tab_title(path: &Path) -> String {
         return "Inicio".into();
     }
     if path == Path::new("/") {
-        return "Sistema".into();
+        return "Este equipo".into();
     }
     path.file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| path.display().to_string())
-}
-
-fn is_quick_action(action: &MenuAction) -> bool {
-    matches!(
-        action,
-        MenuAction::Cut
-            | MenuAction::Copy
-            | MenuAction::Rename
-            | MenuAction::Share
-            | MenuAction::Delete
-    )
 }
 
 fn same_action(a: &MenuAction, b: &MenuAction) -> bool {
@@ -332,11 +369,15 @@ fn quick_action_meta(action: &MenuAction) -> Option<(&'static str, &'static str)
     match action {
         MenuAction::Cut => Some(("cut", "Cortar")),
         MenuAction::Copy => Some(("copy", "Copiar")),
-        MenuAction::Rename => Some(("rename", "Renombrar")),
+        MenuAction::Rename => Some(("rename", "Cambiar nombre")),
         MenuAction::Share => Some(("share", "Compartir")),
         MenuAction::Delete => Some(("delete", "Eliminar")),
         _ => None,
     }
+}
+
+fn quick_button_width(label: &str) -> f32 {
+    (label.chars().count() as f32 * 5.8 + 16.0).max(MENU_QUICK_W)
 }
 
 fn menu_has_top_row(menu: &Menu) -> bool {
@@ -346,9 +387,21 @@ fn menu_has_top_row(menu: &Menu) -> bool {
 fn menu_size(menu: &Menu) -> (f32, f32) {
     let top = menu_has_top_row(menu);
     let mut width: f32 = if top {
-        5.0 * MENU_QUICK_W + 16.0
+        let mut w = 8.0;
+        for action in [
+            MenuAction::Cut,
+            MenuAction::Copy,
+            MenuAction::Rename,
+            MenuAction::Share,
+            MenuAction::Delete,
+        ] {
+            if let Some((_, label)) = quick_action_meta(&action) {
+                w += quick_button_width(label);
+            }
+        }
+        w
     } else {
-        220.0
+        MENU_DEFAULT_W
     };
     let mut height = MENU_PAD * 2.0 + if top { MENU_TOP_ROW_H } else { 0.0 };
     let mut count = 0;
@@ -356,8 +409,11 @@ fn menu_size(menu: &Menu) -> (f32, f32) {
         if top && is_quick_action(&item.action) {
             continue;
         }
-        let label_w = text_width(&item.label);
-        let shortcut_w = item.shortcut.map(text_width).unwrap_or(0.0);
+        let label_w = item.label.chars().count() as f32 * 7.2;
+        let shortcut_w = item
+            .shortcut
+            .map(|s| s.chars().count() as f32 * 6.2)
+            .unwrap_or(0.0);
         let row_w = 8.0
             + 16.0
             + 10.0
@@ -376,7 +432,7 @@ fn menu_size(menu: &Menu) -> (f32, f32) {
         height += MENU_ITEM_H;
         count += 1;
     }
-    (width.clamp(220.0, 360.0), height)
+    (width.clamp(MENU_MIN_W, MENU_MAX_W), height)
 }
 
 impl FileManagerApp {
@@ -385,7 +441,7 @@ impl FileManagerApp {
         let maximized = window.is_maximized();
         let win_w = f32::from(window.viewport_size().width);
         let n = self.tabs.len().max(1) as f32;
-        let avail = (win_w - CAPTION_W * 3.0 - 8.0 - 36.0 - (n - 1.0) * 4.0).max(120.0);
+        let avail = (win_w - CAPTION_W * 3.0 - 8.0 - 36.0 - n * 2.0).max(140.0);
         let tab_w = (avail / n).clamp(TAB_MIN_W, TAB_MAX_W);
         div()
             .flex()
@@ -393,15 +449,16 @@ impl FileManagerApp {
             .h(px(TITLEBAR_H))
             .flex_none()
             .bg(rgb(p.bg))
+            .border_b_1()
+            .border_color(rgb(p.bottom_border_line))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .pl(px(4.))
+                    .pl(px(2.))
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -425,12 +482,15 @@ impl FileManagerApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(32.))
+                            .w(px(32.))
+                            .h(px(24.))
+                            .ml(px(4.))
                             .flex_none()
                             .rounded(px(4.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(p.bg_hover)))
-                            .active(|s| s.bg(rgb(p.bg_pressed)))
+                            .tooltip(tooltip("Nueva pestaña", p))
+                            .hover(|s| s.bg(rgb(p.bg_tab_hover)))
+                            .active(|s| s.bg(rgb(p.bg_tab_pressed)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -464,14 +524,17 @@ impl FileManagerApp {
             .gap(px(8.))
             .h(px(TAB_H))
             .w(px(width))
+            .my(px(4.))
+            .mr(px(2.))
             .flex_none()
-            .px(px(8.))
-            .rounded(px(8.))
-            .when(active, |el| {
-                el.bg(rgb(p.bg_tab_active))
-                    .when(!p.dark, |el| el.border_1().border_color(rgb(p.border)))
+            .pl(px(8.))
+            .pr(px(2.))
+            .rounded(px(6.))
+            .when(active, |el| el.bg(rgb(p.bg_tab_active)))
+            .when(!active, |el| {
+                el.hover(|s| s.bg(rgb(p.bg_tab_hover)))
+                    .active(|s| s.bg(rgb(p.bg_tab_pressed)))
             })
-            .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_hover))))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -490,6 +553,7 @@ impl FileManagerApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .text_color(rgb(if active { p.text } else { p.text_secondary }))
                     .child(title),
             )
@@ -499,11 +563,13 @@ impl FileManagerApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(20.))
+                    .w(px(32.))
+                    .h(px(24.))
+                    .ml(px(4.))
                     .flex_none()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.bg_pressed)))
+                    .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -512,7 +578,7 @@ impl FileManagerApp {
                         }),
                     )
                     .child(
-                        icon("dismiss", 12., p.icon_muted)
+                        icon("dismiss", 16., p.icon_muted)
                             .group_hover(group, |s| s.text_color(rgb(p.text))),
                     ),
             )
@@ -527,6 +593,7 @@ impl FileManagerApp {
             .child(self.caption_button(
                 "win-min",
                 "subtract",
+                "Minimizar",
                 false,
                 cx.listener(|_, _, window, cx| {
                     cx.stop_propagation();
@@ -540,6 +607,7 @@ impl FileManagerApp {
                 } else {
                     "maximize"
                 },
+                if maximized { "Restaurar" } else { "Maximizar" },
                 false,
                 cx.listener(|_, _, window, cx| {
                     cx.stop_propagation();
@@ -549,6 +617,7 @@ impl FileManagerApp {
             .child(self.caption_button(
                 "win-close",
                 "dismiss",
+                "Cerrar",
                 true,
                 cx.listener(|_, _, window, cx| {
                     cx.stop_propagation();
@@ -561,6 +630,7 @@ impl FileManagerApp {
         &self,
         id: &'static str,
         icon_name: &'static str,
+        tip: &'static str,
         close: bool,
         on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
@@ -576,6 +646,7 @@ impl FileManagerApp {
             .h(px(CAPTION_H))
             .flex_none()
             .cursor_pointer()
+            .tooltip(tooltip(tip, p))
             .on_mouse_down(MouseButton::Left, on_down);
         if close {
             el.hover(|s| s.bg(rgb(p.close_hover)))
@@ -585,19 +656,20 @@ impl FileManagerApp {
                         .group_hover(group, |s| s.text_color(rgb(0xFFFFFF))),
                 )
         } else {
-            el.hover(|s| s.bg(rgb(p.bg_hover)))
-                .active(|s| s.bg(rgb(p.bg_pressed)))
+            el.hover(|s| s.bg(rgb(p.bg_caption_hover)))
+                .active(|s| s.bg(rgb(p.bg_caption_pressed)))
                 .child(icon(icon_name, 12., p.icon))
         }
     }
 
-    fn render_addressbar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_addressbar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let tab = self.tab();
         let can_back = tab.history_pos > 0;
         let can_fwd = tab.history_pos + 1 < tab.history.len();
         let can_up = tab.path.parent().is_some();
         let editing = self.path_edit.is_some();
+        let search_w = (f32::from(window.viewport_size().width) * 0.22).clamp(180.0, 320.0);
         let mut address = div()
             .id("address-bar")
             .relative()
@@ -606,13 +678,15 @@ impl FileManagerApp {
             .flex_1()
             .min_w_0()
             .h(px(CONTROL_H))
-            .px(px(4.))
+            .px(px(8.))
             .rounded(px(6.))
             .bg(rgb(p.bg_input))
             .border_1()
             .border_color(rgb(if editing { p.accent } else { p.border_input }))
             .cursor_text()
-            .when(!editing, |el| el.hover(|s| s.bg(rgb(p.bg_input_hover))))
+            .when(!editing, |el| {
+                el.hover(|s| s.border_color(rgb(p.border_input_hover)))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -638,7 +712,7 @@ impl FileManagerApp {
                     .items_center()
                     .flex_1()
                     .min_w_0()
-                    .px(px(4.))
+                    .text_sm()
                     .child(text)
                     .child(cursor_div(p)),
             );
@@ -669,15 +743,16 @@ impl FileManagerApp {
         div()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(8.))
             .h(px(ADDRESSBAR_H))
             .flex_none()
             .px(px(8.))
-            .bg(rgb(p.bg))
+            .bg(rgb(p.bg_address_row))
             .child(nav_button(
                 p,
                 "nav-back",
                 "arrow_left",
+                "Atrás (Alt+Izquierda)",
                 can_back,
                 cx.listener(|this, _, _, cx| this.go_back(cx)),
             ))
@@ -685,6 +760,7 @@ impl FileManagerApp {
                 p,
                 "nav-fwd",
                 "arrow_right",
+                "Adelante (Alt+Derecha)",
                 can_fwd,
                 cx.listener(|this, _, _, cx| this.go_forward(cx)),
             ))
@@ -692,6 +768,7 @@ impl FileManagerApp {
                 p,
                 "nav-up",
                 "arrow_up",
+                "Subir (Alt+Arriba)",
                 can_up,
                 cx.listener(|this, _, _, cx| this.go_up(cx)),
             ))
@@ -699,11 +776,12 @@ impl FileManagerApp {
                 p,
                 "nav-refresh",
                 "arrow_clockwise",
+                "Actualizar (F5)",
                 true,
                 cx.listener(|this, _, _, cx| this.reload_active(cx)),
             ))
             .child(address)
-            .child(self.render_searchbox(cx))
+            .child(self.render_searchbox(search_w, cx))
     }
 
     fn breadcrumbs(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -727,7 +805,7 @@ impl FileManagerApp {
             }
         } else {
             crumbs.push((Some("hard_drive"), String::new(), PathBuf::from("/")));
-            crumbs.push((None, "Sistema".into(), PathBuf::from("/")));
+            crumbs.push((None, "Este equipo".into(), PathBuf::from("/")));
             let mut acc = PathBuf::from("/");
             for comp in path.components().skip(1) {
                 acc.push(comp.as_os_str());
@@ -738,14 +816,12 @@ impl FileManagerApp {
                 ));
             }
         }
-        let last_ix = crumbs.len().saturating_sub(1);
         let mut out: Vec<AnyElement> = Vec::new();
         for (i, (icon_name, label, crumb_path)) in crumbs.into_iter().enumerate() {
             if i > 0 {
-                out.push(icon("chevron_right", 12., p.text_tertiary).into_any_element());
+                out.push(icon("chevron_right", 12., p.text_secondary).into_any_element());
             }
             let target = crumb_path.clone();
-            let is_last = i == last_ix;
             let mut crumb = div()
                 .id(SharedString::from(format!(
                     "crumb-{i}-{}",
@@ -755,11 +831,11 @@ impl FileManagerApp {
                 .items_center()
                 .justify_center()
                 .h(px(24.))
-                .px(px(6.))
+                .px(px(8.))
                 .flex_none()
                 .rounded(px(4.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.bg_hover)))
+                .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -770,26 +846,25 @@ impl FileManagerApp {
             if let Some(icon_name) = icon_name {
                 crumb = crumb.child(icon(icon_name, 16., p.icon));
             } else {
-                crumb = crumb
-                    .when(is_last, |el| el.font_weight(FontWeight::MEDIUM))
-                    .child(div().whitespace_nowrap().child(label));
+                crumb = crumb.child(div().whitespace_nowrap().child(label));
             }
             out.push(crumb.into_any_element());
         }
         out
     }
 
-    fn render_searchbox(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_searchbox(&self, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let tab = self.tab();
         let active = self.search_active;
+        let placeholder = format!("Buscar en {}", tab_title(&tab.path));
         div()
             .id("search-box")
             .relative()
             .flex()
             .items_center()
             .gap(px(6.))
-            .w(px(220.))
+            .w(px(width))
             .flex_none()
             .h(px(CONTROL_H))
             .px(px(8.))
@@ -798,7 +873,9 @@ impl FileManagerApp {
             .border_1()
             .border_color(rgb(if active { p.accent } else { p.border_input }))
             .cursor_text()
-            .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_input_hover))))
+            .when(!active, |el| {
+                el.hover(|s| s.border_color(rgb(p.border_input_hover)))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -820,15 +897,15 @@ impl FileManagerApp {
                         .bg(rgb(p.accent)),
                 )
             })
-            .child(icon("search", 14., p.icon_muted))
             .when(tab.filter.is_empty(), |el| {
                 el.when(active, |el| el.child(cursor_div(p))).child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .text_sm()
                         .text_color(rgb(p.text_tertiary))
-                        .child("Buscar"),
+                        .child(placeholder),
                 )
             })
             .when(!tab.filter.is_empty(), |el| {
@@ -837,6 +914,7 @@ impl FileManagerApp {
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .text_sm()
                         .child(tab.filter.clone()),
                 )
                 .when(active, |el| el.child(cursor_div(p)))
@@ -852,7 +930,7 @@ impl FileManagerApp {
                         .flex_none()
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.bg_hover)))
+                        .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -863,15 +941,17 @@ impl FileManagerApp {
                                 cx.notify();
                             }),
                         )
-                        .child(icon("dismiss", 10., p.icon_muted)),
+                        .child(icon("dismiss", 12., p.icon_muted)),
                 )
             })
+            .child(icon("search", 16., p.icon_muted))
     }
 
     fn render_commandbar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let tab = self.tab();
         let has_sel = !tab.selected.is_empty();
+        let single_sel = tab.selected.len() == 1;
         let has_clip = self.clipboard.is_some();
 
         let new_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
@@ -891,6 +971,8 @@ impl FileManagerApp {
             .flex_none()
             .px(px(8.))
             .bg(rgb(p.bg_content))
+            .border_b_1()
+            .border_color(rgb(p.border_strong))
             .child(cmd_labeled_button(
                 p,
                 "cmd-new",
@@ -911,6 +993,7 @@ impl FileManagerApp {
                 p,
                 "cmd-cut",
                 "cut",
+                "Cortar (Ctrl+X)",
                 has_sel,
                 None,
                 cx.listener(|this, _, _, cx| this.copy_selection(true, cx)),
@@ -919,6 +1002,7 @@ impl FileManagerApp {
                 p,
                 "cmd-copy",
                 "copy",
+                "Copiar (Ctrl+C)",
                 has_sel,
                 None,
                 cx.listener(|this, _, _, cx| this.copy_selection(false, cx)),
@@ -927,6 +1011,7 @@ impl FileManagerApp {
                 p,
                 "cmd-paste",
                 "clipboard_paste",
+                "Pegar (Ctrl+V)",
                 has_clip,
                 None,
                 cx.listener(|this, _, _, cx| this.paste(cx)),
@@ -935,7 +1020,8 @@ impl FileManagerApp {
                 p,
                 "cmd-rename",
                 "rename",
-                has_sel,
+                "Cambiar nombre (F2)",
+                single_sel,
                 None,
                 cx.listener(|this, _, _, cx| this.begin_rename(cx)),
             ))
@@ -943,6 +1029,7 @@ impl FileManagerApp {
                 p,
                 "cmd-share",
                 "share",
+                "Compartir",
                 has_sel,
                 None,
                 cx.listener(|this, _, _, cx| this.share_selection(cx)),
@@ -951,6 +1038,7 @@ impl FileManagerApp {
                 p,
                 "cmd-delete",
                 "delete",
+                "Eliminar (Supr)",
                 has_sel,
                 None,
                 cx.listener(|this, _, _, cx| this.delete_selection(cx)),
@@ -990,6 +1078,7 @@ impl FileManagerApp {
                 p,
                 "cmd-more",
                 "more_horizontal",
+                "Más opciones",
                 true,
                 Some(more_bounds),
                 cx.listener(move |this, _, _, cx| {
@@ -997,6 +1086,7 @@ impl FileManagerApp {
                     this.open_more_menu(anchor, cx);
                 }),
             ))
+            .child(vsep(p))
             .child(div().flex_1())
             .child(cmd_labeled_button(
                 p,
@@ -1023,6 +1113,23 @@ impl FileManagerApp {
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let current = self.tab().path.clone();
+        let n = self.places.len();
+        let mut order: Vec<(usize, bool)> = Vec::new();
+        if n > 0 {
+            order.push((0, false));
+            for ix in 1..n.min(7) {
+                order.push((ix, ix == 1));
+            }
+            if n > 8 {
+                order.push((8, true));
+                for ix in 9..n {
+                    order.push((ix, false));
+                }
+            }
+            if n > 7 {
+                order.push((7, true));
+            }
+        }
         div()
             .flex()
             .flex_col()
@@ -1031,14 +1138,15 @@ impl FileManagerApp {
             .h_full()
             .bg(rgb(p.bg_sidebar))
             .border_r_1()
-            .border_color(rgb(p.separator))
+            .border_color(rgb(p.border_subtle))
             .py(px(4.))
             .overflow_y_hidden()
-            .children(self.places.iter().enumerate().flat_map(|(ix, place)| {
+            .children(order.into_iter().flat_map(|(ix, sep)| {
+                let place = &self.places[ix];
                 let active = current == place.path;
                 let path = place.path.clone();
                 let mut items: Vec<AnyElement> = Vec::new();
-                if ix == 1 || ix == 7 {
+                if sep {
                     items.push(
                         div()
                             .h(px(1.))
@@ -1053,7 +1161,6 @@ impl FileManagerApp {
                 items.push(
                     div()
                         .id(("place", ix))
-                        .relative()
                         .flex()
                         .items_center()
                         .gap(px(10.))
@@ -1062,32 +1169,24 @@ impl FileManagerApp {
                         .px(px(8.))
                         .flex_none()
                         .rounded(px(4.))
-                        .when(active, |el| el.bg(rgb(p.bg_sidebar_selected)))
-                        .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_hover))))
+                        .when(active, |el| {
+                            el.bg(rgb(p.bg_sidebar_selected))
+                                .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                        })
+                        .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
                         )
-                        .when(active, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .left(px(-4.))
-                                    .top(px(8.))
-                                    .w(px(3.))
-                                    .h(px(16.))
-                                    .rounded(px(2.))
-                                    .bg(rgb(p.accent)),
-                            )
-                        })
                         .child(icon(place.icon, 16., icon_color))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(place.label.clone()),
+                                .text_sm()
+                                .child(place_label(&place.label)),
                         )
                         .into_any_element(),
                 );
@@ -1098,6 +1197,7 @@ impl FileManagerApp {
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let viewport_h = (f32::from(window.viewport_size().height) - CHROME_H).max(32.0);
+        let focused = window.is_window_active();
         let (len, loading, error, empty, empty_text, offset, scroll) = {
             let tab = self.tab();
             let empty = tab.visible.is_empty() && !tab.loading && tab.error.is_none();
@@ -1129,12 +1229,12 @@ impl FileManagerApp {
         let top = first as f32 * ROW_HEIGHT;
         let bottom = (len - end) as f32 * ROW_HEIGHT;
         let rows: Vec<AnyElement> = (first..end)
-            .map(|ix| self.render_row(ix, cx).into_any_element())
+            .map(|ix| self.render_row(ix, focused, cx).into_any_element())
             .collect();
         let show_scrollbar = content_h > viewport_h + 1.0;
         let thumb_h = if content_h > 0.0 {
             (viewport_h * viewport_h / content_h)
-                .max(24.0)
+                .max(30.0)
                 .min(viewport_h)
         } else {
             0.0
@@ -1197,6 +1297,7 @@ impl FileManagerApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .text_sm()
                                 .text_color(rgb(p.text_secondary))
                                 .child("Cargando…"),
                         )
@@ -1211,6 +1312,7 @@ impl FileManagerApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .text_sm()
                                 .text_color(rgb(p.danger))
                                 .child(error),
                         )
@@ -1225,6 +1327,7 @@ impl FileManagerApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .text_sm()
                                 .text_color(rgb(p.text_secondary))
                                 .child(empty_text),
                         )
@@ -1319,10 +1422,10 @@ impl FileManagerApp {
         if let Some(width) = width {
             el = el.w(px(width));
         } else {
-            el = el.flex_1().min_w_0().pl(px(12.));
+            el = el.flex_1().min_w_0();
         }
         if right {
-            el = el.justify_end().pr(px(12.));
+            el = el.justify_end();
         }
         if active {
             el = el.child(
@@ -1350,16 +1453,21 @@ impl FileManagerApp {
                 div()
                     .absolute()
                     .right_0()
-                    .top(px(8.))
+                    .top(px(6.))
                     .w(px(1.))
                     .h(px(16.))
-                    .bg(rgb(p.separator)),
+                    .bg(rgb(p.border_subtle)),
             );
         }
         el
     }
 
-    fn render_row(&self, visible_ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_row(
+        &self,
+        visible_ix: usize,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("row", visible_ix));
@@ -1377,7 +1485,7 @@ impl FileManagerApp {
         let size = if entry.is_dir() {
             String::new()
         } else {
-            fs::format_size(entry.size)
+            format_size_es(entry.size)
         };
         let icon_element = file_icon_element(entry, p);
         let rename_text = self
@@ -1385,6 +1493,11 @@ impl FileManagerApp {
             .as_ref()
             .map(|r| r.text.clone())
             .unwrap_or_default();
+        let sel_bg = if focused {
+            p.bg_selected
+        } else {
+            p.bg_selected_inactive
+        };
         div()
             .id(("row", visible_ix))
             .relative()
@@ -1404,10 +1517,13 @@ impl FileManagerApp {
                         .top(px(1.))
                         .bottom(px(1.))
                         .rounded(px(4.))
-                        .bg(rgb(p.bg_selected))
+                        .bg(rgb(sel_bg))
                         .border_1()
-                        .border_color(rgb(p.border_selected))
-                        .hover(|s| s.bg(rgb(p.bg_selected_hover))),
+                        .border_color(rgb(if focused {
+                            p.border_selected
+                        } else {
+                            p.border_subtle
+                        })),
                 )
             })
             .on_mouse_down(
@@ -1426,10 +1542,10 @@ impl FileManagerApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .flex_1()
                     .min_w_0()
-                    .pl(px(12.))
+                    .pl(px(8.))
                     .pr(px(8.))
                     .child(icon_element)
                     .when(renaming, |el| {
@@ -1441,6 +1557,7 @@ impl FileManagerApp {
                                 .min_w_0()
                                 .h(px(24.))
                                 .px(px(4.))
+                                .text_sm()
                                 .bg(rgb(p.bg_input))
                                 .border_1()
                                 .border_color(rgb(p.accent))
@@ -1450,7 +1567,7 @@ impl FileManagerApp {
                         )
                     })
                     .when(!renaming, |el| {
-                        el.child(div().flex_1().min_w_0().truncate().child(name))
+                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
                     }),
             )
             .child(
@@ -1476,7 +1593,6 @@ impl FileManagerApp {
                     .w(px(COL_SIZE_W))
                     .flex_none()
                     .px(px(8.))
-                    .pr(px(12.))
                     .text_right()
                     .text_color(rgb(p.text_secondary))
                     .child(size),
@@ -1488,7 +1604,7 @@ impl FileManagerApp {
         let tab = self.tab();
         let total = tab.visible.len();
         let selected = tab.selected.len();
-        let mut text = if selected == 0 {
+        let text = if selected == 0 {
             format!(
                 "{total} {}",
                 if total == 1 { "elemento" } else { "elementos" }
@@ -1498,18 +1614,16 @@ impl FileManagerApp {
         } else {
             format!("{selected} elementos seleccionados")
         };
-        if selected > 0 {
-            let bytes: u64 = tab
-                .selected
+        let bytes: u64 = if selected > 0 {
+            tab.selected
                 .iter()
                 .filter_map(|path| tab.entries.iter().find(|e| &e.path == path))
                 .filter(|e| !e.is_dir())
                 .map(|e| e.size)
-                .sum();
-            if bytes > 0 {
-                text.push_str(&format!("  |  {}", fs::format_size(bytes)));
-            }
-        }
+                .sum()
+        } else {
+            0
+        };
         div()
             .flex()
             .items_center()
@@ -1517,7 +1631,9 @@ impl FileManagerApp {
             .h(px(STATUSBAR_H))
             .flex_none()
             .px(px(12.))
-            .bg(rgb(p.bg_content))
+            .bg(rgb(p.bg_statusbar))
+            .border_t_1()
+            .border_color(rgb(p.separator))
             .text_color(rgb(p.text_secondary))
             .child(
                 div()
@@ -1526,6 +1642,10 @@ impl FileManagerApp {
                     .gap(px(8.))
                     .min_w_0()
                     .child(div().truncate().child(text))
+                    .when(bytes > 0, |el| {
+                        el.child(div().w(px(1.)).h(px(12.)).flex_none().bg(rgb(p.separator)))
+                            .child(div().flex_none().child(format_size_es(bytes)))
+                    })
                     .when_some(self.status.as_ref(), |el, status| {
                         el.child(
                             div()
@@ -1549,10 +1669,9 @@ impl FileManagerApp {
                             .justify_center()
                             .size(px(24.))
                             .rounded(px(4.))
-                            .bg(rgb(p.bg_hover))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .child(icon("view_list", 14., p.icon)),
+                            .bg(rgb(p.bg_button_hover))
+                            .tooltip(tooltip("Detalles", p))
+                            .child(icon("view_list", 16., p.icon)),
                     )
                     .child(
                         div()
@@ -1563,7 +1682,8 @@ impl FileManagerApp {
                             .size(px(24.))
                             .rounded(px(4.))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(p.bg_hover)))
+                            .tooltip(tooltip("Iconos grandes", p))
+                            .hover(|s| s.bg(rgb(p.bg_button_hover)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1573,7 +1693,7 @@ impl FileManagerApp {
                                     cx.notify();
                                 }),
                             )
-                            .child(icon("grid", 14., p.icon_muted)),
+                            .child(icon("grid", 16., p.icon_muted)),
                     ),
             )
     }
@@ -1585,7 +1705,7 @@ impl FileManagerApp {
                 .flex()
                 .items_start()
                 .gap(px(12.))
-                .py(px(6.))
+                .py(px(5.))
                 .child(
                     div()
                         .w(px(110.))
@@ -1597,12 +1717,13 @@ impl FileManagerApp {
         };
         let size = props
             .size
-            .map(fs::format_size)
+            .map(format_size_es)
             .unwrap_or_else(|| "—".to_string());
         let modified = props
             .modified
             .map(fs::format_date)
             .unwrap_or_else(|| "—".to_string());
+        let is_dir = props.kind.contains("Carpeta");
         div()
             .id("props-overlay")
             .absolute()
@@ -1612,25 +1733,18 @@ impl FileManagerApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(if p.dark { 0x00000073 } else { 0x0000004D }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.properties = None;
-                    cx.notify();
-                }),
-            )
+            .bg(rgba(p.scrim))
             .child(
                 div()
                     .id("props-dialog")
                     .flex()
                     .flex_col()
-                    .w(px(440.))
+                    .w(px(460.))
                     .rounded(px(8.))
                     .bg(rgb(p.bg_menu))
                     .border_1()
-                    .border_color(rgb(p.border))
-                    .shadow(dialog_shadow())
+                    .border_color(rgb(p.border_menu))
+                    .shadow(dialog_shadow(p))
                     .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1641,11 +1755,11 @@ impl FileManagerApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .h(px(44.))
+                            .h(px(48.))
                             .px(px(16.))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Propiedades"),
                             )
@@ -1655,7 +1769,7 @@ impl FileManagerApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(28.))
+                                    .size(px(32.))
                                     .rounded(px(4.))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(p.bg_menu_hover)))
@@ -1667,7 +1781,29 @@ impl FileManagerApp {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(icon("dismiss", 12., p.icon_muted)),
+                                    .child(icon("dismiss", 16., p.icon_muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .px(px(16.))
+                            .pb(px(8.))
+                            .child(if is_dir {
+                                folder_icon(p).into_any_element()
+                            } else {
+                                icon("document", 16., p.icon_muted).into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(props.name.clone()),
                             ),
                     )
                     .child(
@@ -1692,6 +1828,31 @@ impl FileManagerApp {
                             .py(px(12.))
                             .child(
                                 div()
+                                    .id("props-ok")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(32.))
+                                    .px(px(16.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(p.accent_fill))
+                                    .text_color(rgb(p.accent_text))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(p.accent_fill_hover)))
+                                    .active(|s| s.bg(rgb(p.accent_fill_pressed)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.properties = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Aceptar"),
+                            )
+                            .child(
+                                div()
                                     .id("props-cancel")
                                     .flex()
                                     .items_center()
@@ -1702,8 +1863,9 @@ impl FileManagerApp {
                                     .bg(rgb(p.bg_input))
                                     .border_1()
                                     .border_color(rgb(p.border_strong))
+                                    .text_sm()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.bg_hover)))
+                                    .hover(|s| s.bg(rgb(p.bg_button_hover)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -1716,27 +1878,19 @@ impl FileManagerApp {
                             )
                             .child(
                                 div()
-                                    .id("props-ok")
+                                    .id("props-apply")
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .h(px(32.))
                                     .px(px(16.))
                                     .rounded(px(4.))
-                                    .bg(rgb(p.accent))
-                                    .text_color(rgb(p.accent_text))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.accent_hover)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.properties = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("Aceptar"),
+                                    .bg(rgb(p.bg_input))
+                                    .border_1()
+                                    .border_color(rgb(p.border_subtle))
+                                    .text_sm()
+                                    .text_color(rgb(p.text_disabled))
+                                    .child("Aplicar"),
                             ),
                     ),
             )
@@ -1811,21 +1965,22 @@ impl FileManagerApp {
                     .items_center()
                     .justify_center()
                     .gap(px(4.))
-                    .w(px(MENU_QUICK_W))
+                    .w(px(quick_button_width(label)))
                     .h(px(56.))
                     .flex_none()
                     .rounded(px(4.))
                     .text_color(rgb(if enabled { p.text } else { p.text_disabled }))
                     .child(icon(
                         icon_name,
-                        18.,
+                        20.,
                         if enabled { p.icon } else { p.text_disabled },
                     ))
-                    .child(div().text_size(px(11.)).whitespace_nowrap().child(label));
+                    .child(div().whitespace_nowrap().child(label));
                 if enabled && let Some(act) = act {
                     btn = btn
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                        .active(|s| s.bg(rgb(p.bg_menu_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -1843,7 +1998,7 @@ impl FileManagerApp {
                     .mx(px(8.))
                     .my(px(2.))
                     .flex_none()
-                    .bg(rgb(p.separator))
+                    .bg(rgb(p.border_menu))
                     .into_any_element(),
             );
         }
@@ -1859,13 +2014,14 @@ impl FileManagerApp {
                         .mx(px(8.))
                         .my(px(4.))
                         .flex_none()
-                        .bg(rgb(p.separator))
+                        .bg(rgb(p.border_menu))
                         .into_any_element(),
                 );
             }
             count += 1;
             let action = item.action.clone();
             let enabled = item.enabled;
+            let highlighted = menu.highlight == Some(ix) && enabled;
             let mut row = div()
                 .id(("menu-item", ix))
                 .flex()
@@ -1876,11 +2032,13 @@ impl FileManagerApp {
                 .px(px(8.))
                 .flex_none()
                 .rounded(px(4.))
+                .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
                 .text_color(rgb(if enabled { p.text } else { p.text_disabled }));
             if enabled {
                 row = row
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                    .active(|s| s.bg(rgb(p.bg_menu_pressed)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -1903,6 +2061,7 @@ impl FileManagerApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .text_sm()
                     .child(item.label.clone()),
             );
             if item.checked {
@@ -1912,7 +2071,7 @@ impl FileManagerApp {
                 row = row.child(
                     div()
                         .flex_none()
-                        .text_color(rgb(p.text_tertiary))
+                        .text_color(rgb(p.text_secondary))
                         .child(shortcut),
                 );
             }
@@ -1929,9 +2088,9 @@ impl FileManagerApp {
             .py(px(MENU_PAD))
             .bg(rgb(p.bg_menu))
             .border_1()
-            .border_color(rgb(p.border))
+            .border_color(rgb(p.border_menu))
             .rounded(px(8.))
-            .shadow(menu_shadow())
+            .shadow(menu_shadow(p))
             .children(children)
     }
 }
@@ -1957,7 +2116,7 @@ impl Render for FileManagerApp {
             .text_xs()
             .text_color(rgb(p.text))
             .child(self.render_titlebar(window, cx))
-            .child(self.render_addressbar(cx))
+            .child(self.render_addressbar(window, cx))
             .child(self.render_commandbar(cx))
             .child(
                 div()

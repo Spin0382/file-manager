@@ -55,7 +55,7 @@ impl Tab {
     }
 }
 
-pub const ROW_HEIGHT: f32 = 32.0;
+pub const ROW_HEIGHT: f32 = 28.0;
 
 fn scroll_to_row(tab: &mut Tab, ix: usize) {
     let viewport = f32::from(tab.scroll.bounds().size.height);
@@ -145,10 +145,22 @@ pub struct MenuAnchor {
     pub align_right: bool,
 }
 
+pub(crate) fn is_quick_action(action: &MenuAction) -> bool {
+    matches!(
+        action,
+        MenuAction::Cut
+            | MenuAction::Copy
+            | MenuAction::Rename
+            | MenuAction::Share
+            | MenuAction::Delete
+    )
+}
+
 pub struct Menu {
     pub pos: Point<Pixels>,
     pub anchor: Option<MenuAnchor>,
     pub items: Vec<MenuItem>,
+    pub highlight: Option<usize>,
 }
 
 pub struct FileManagerApp {
@@ -196,7 +208,7 @@ pub fn init(cx: &mut App) {
         eprintln!("no se pudieron cargar las fuentes: {error}");
     }
     let composited = compositor_running();
-    let bounds = Bounds::centered(None, size(px(1000.), px(640.)), cx);
+    let bounds = Bounds::centered(None, size(px(1200.), px(720.)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1091,7 +1103,7 @@ impl FileManagerApp {
             items.push(MenuItem {
                 label: "Abrir".into(),
                 icon: Some(if is_dir { "folder_open" } else { "document" }),
-                shortcut: Some("Entrar"),
+                shortcut: Some("Enter"),
                 action: MenuAction::Open(path.clone()),
                 enabled: true,
                 checked: false,
@@ -1116,7 +1128,7 @@ impl FileManagerApp {
                 separator_before: false,
             });
             items.push(MenuItem {
-                label: "Renombrar".into(),
+                label: "Cambiar nombre".into(),
                 icon: Some("rename"),
                 shortcut: Some("F2"),
                 action: MenuAction::Rename,
@@ -1163,7 +1175,7 @@ impl FileManagerApp {
                 });
             }
             items.push(MenuItem {
-                label: "Copiar ruta".into(),
+                label: "Copiar como ruta de acceso".into(),
                 icon: Some("copy"),
                 shortcut: None,
                 action: MenuAction::CopyPath(path.clone()),
@@ -1183,7 +1195,7 @@ impl FileManagerApp {
             items.push(MenuItem {
                 label: "Propiedades".into(),
                 icon: Some("info"),
-                shortcut: Some("Alt+Entrar"),
+                shortcut: Some("Alt+Enter"),
                 action: MenuAction::Properties(path),
                 enabled: true,
                 checked: false,
@@ -1268,6 +1280,7 @@ impl FileManagerApp {
             pos,
             anchor: None,
             items,
+            highlight: None,
         });
         cx.notify();
     }
@@ -1297,6 +1310,7 @@ impl FileManagerApp {
             pos: point(anchor.left, anchor.bottom),
             anchor: Some(anchor),
             items,
+            highlight: None,
         });
         cx.notify();
     }
@@ -1365,6 +1379,7 @@ impl FileManagerApp {
             pos: point(anchor.left, anchor.bottom),
             anchor: Some(anchor),
             items,
+            highlight: None,
         });
         cx.notify();
     }
@@ -1405,6 +1420,7 @@ impl FileManagerApp {
             pos: point(anchor.left, anchor.bottom),
             anchor: Some(anchor),
             items,
+            highlight: None,
         });
         cx.notify();
     }
@@ -1472,7 +1488,7 @@ impl FileManagerApp {
             items.push(MenuItem {
                 label: "Propiedades".into(),
                 icon: Some("info"),
-                shortcut: Some("Alt+Entrar"),
+                shortcut: Some("Alt+Enter"),
                 action: MenuAction::Properties(selected[0].clone()),
                 enabled: true,
                 checked: false,
@@ -1481,7 +1497,7 @@ impl FileManagerApp {
         }
         if in_trash {
             items.push(MenuItem {
-                label: "Vaciar papelera".into(),
+                label: "Vaciar Papelera de reciclaje".into(),
                 icon: Some("delete"),
                 shortcut: None,
                 action: MenuAction::EmptyTrash,
@@ -1494,6 +1510,7 @@ impl FileManagerApp {
             pos: point(anchor.left, anchor.bottom),
             anchor: Some(anchor),
             items,
+            highlight: None,
         });
         cx.notify();
     }
@@ -1560,6 +1577,49 @@ impl FileManagerApp {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let mods = ks.modifiers;
+
+        if self.menu.is_some() {
+            match key {
+                "escape" => {
+                    self.menu = None;
+                }
+                "down" | "up" => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        let len = menu.items.len();
+                        let quick = menu.items.iter().any(|it| is_quick_action(&it.action));
+                        let step: isize = if key == "down" { 1 } else { -1 };
+                        let mut ix = match menu.highlight {
+                            Some(cur) => cur as isize,
+                            None if step > 0 => -1,
+                            None => len as isize,
+                        };
+                        if len > 0 {
+                            for _ in 0..len {
+                                ix = (ix + step).rem_euclid(len as isize);
+                                let item = &menu.items[ix as usize];
+                                if item.enabled && !(quick && is_quick_action(&item.action)) {
+                                    menu.highlight = Some(ix as usize);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                "enter" => {
+                    if let Some(menu) = self.menu.take()
+                        && let Some(ix) = menu.highlight
+                        && let Some(item) = menu.items.get(ix)
+                        && item.enabled
+                    {
+                        let action = item.action.clone();
+                        self.perform_action(action, _window, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
 
         if self.properties.is_some() {
             if matches!(key, "escape" | "enter") {
