@@ -18,6 +18,7 @@ macro_rules! icons {
 
 icons!(
     "add",
+    "add_circle",
     "app_generic",
     "archive",
     "arrow_clockwise",
@@ -46,6 +47,7 @@ icons!(
     "folder",
     "folder_add",
     "folder_open",
+    "grid",
     "hard_drive",
     "home",
     "image",
@@ -53,6 +55,7 @@ icons!(
     "maximize",
     "more_horizontal",
     "music_note_2",
+    "panel_right",
     "rename",
     "search",
     "share",
@@ -62,6 +65,7 @@ icons!(
     "text_description",
     "text_font",
     "video",
+    "view_list",
     "warning",
 );
 

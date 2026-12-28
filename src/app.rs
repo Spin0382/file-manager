@@ -137,8 +137,17 @@ pub struct MenuItem {
     pub separator_before: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct MenuAnchor {
+    pub left: Pixels,
+    pub right: Pixels,
+    pub bottom: Pixels,
+    pub align_right: bool,
+}
+
 pub struct Menu {
     pub pos: Point<Pixels>,
+    pub anchor: Option<MenuAnchor>,
     pub items: Vec<MenuItem>,
 }
 
@@ -1255,11 +1264,15 @@ impl FileManagerApp {
                 separator_before: true,
             });
         }
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu {
+            pos,
+            anchor: None,
+            items,
+        });
         cx.notify();
     }
 
-    pub(crate) fn open_new_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         let items = vec![
             MenuItem {
                 label: "Carpeta".into(),
@@ -1280,11 +1293,15 @@ impl FileManagerApp {
                 separator_before: false,
             },
         ];
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu {
+            pos: point(anchor.left, anchor.bottom),
+            anchor: Some(anchor),
+            items,
+        });
         cx.notify();
     }
 
-    pub(crate) fn open_sort_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn open_sort_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         let tab = self.tab();
         let (key, asc) = (tab.sort_key, tab.sort_asc);
         let item = |label: &str,
@@ -1344,11 +1361,15 @@ impl FileManagerApp {
                 false,
             ),
         ];
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu {
+            pos: point(anchor.left, anchor.bottom),
+            anchor: Some(anchor),
+            items,
+        });
         cx.notify();
     }
 
-    pub(crate) fn open_view_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn open_view_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         let show_hidden = self.tab().show_hidden;
         let show_extensions = self.tab().show_extensions;
         let items = vec![
@@ -1380,11 +1401,15 @@ impl FileManagerApp {
                 separator_before: false,
             },
         ];
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu {
+            pos: point(anchor.left, anchor.bottom),
+            anchor: Some(anchor),
+            items,
+        });
         cx.notify();
     }
 
-    pub(crate) fn open_more_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn open_more_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         let selected = self.selected_paths();
         let in_trash = self.tab().path == places::trash_dir();
         let mut items = vec![
@@ -1465,7 +1490,11 @@ impl FileManagerApp {
                 separator_before: true,
             });
         }
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu {
+            pos: point(anchor.left, anchor.bottom),
+            anchor: Some(anchor),
+            items,
+        });
         cx.notify();
     }
 
