@@ -133,15 +133,15 @@ fn place_icon_color(icon_name: &str, p: Palette) -> u32 {
 
 fn menu_shadow() -> Vec<BoxShadow> {
     vec![
-        BoxShadow::new(px(0.), px(8.), rgba(0x00000059)).blur_radius(px(24.)),
-        BoxShadow::new(px(0.), px(0.), rgba(0x00000026)).blur_radius(px(2.)),
+        BoxShadow::new(px(0.), px(8.), rgba(0x00000059).into()).blur_radius(px(24.)),
+        BoxShadow::new(px(0.), px(0.), rgba(0x00000026).into()).blur_radius(px(2.)),
     ]
 }
 
 fn dialog_shadow() -> Vec<BoxShadow> {
     vec![
-        BoxShadow::new(px(0.), px(16.), rgba(0x00000066)).blur_radius(px(40.)),
-        BoxShadow::new(px(0.), px(0.), rgba(0x00000033)).blur_radius(px(2.)),
+        BoxShadow::new(px(0.), px(16.), rgba(0x00000066).into()).blur_radius(px(40.)),
+        BoxShadow::new(px(0.), px(0.), rgba(0x00000033).into()).blur_radius(px(2.)),
     ]
 }
 
