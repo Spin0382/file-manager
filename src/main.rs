@@ -34,12 +34,13 @@ fn tune_memory() {
 
 fn schedule_heap_trim(cx: &mut App) {
     let executor = cx.background_executor();
+    let timer_executor = executor.clone();
     executor
         .spawn(async move {
-            executor.timer(Duration::from_secs(3)).await;
+            timer_executor.timer(Duration::from_secs(3)).await;
             trim_heap();
             loop {
-                executor.timer(Duration::from_secs(30)).await;
+                timer_executor.timer(Duration::from_secs(30)).await;
                 trim_heap();
             }
         })
