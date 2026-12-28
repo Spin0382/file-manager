@@ -846,9 +846,11 @@ impl AppCx {
 
 struct HoverState {
     hovered: RefCell<Option<(usize, WeakEntity<RowView>)>>,
+    epoch: Cell<u64>,
 }
 
 fn clear_hover(hover: &HoverState, cx: &mut App) {
+    hover.epoch.set(hover.epoch.get().wrapping_add(1));
     if let Some((_, row)) = hover.hovered.borrow_mut().take() {
         let _ = row.update(cx, |_, cx| cx.notify());
     }
@@ -905,13 +907,14 @@ impl RowView {
             return;
         }
         let hover = self.hover.clone();
+        let epoch = hover.epoch.get();
         let row_weak = cx.entity().downgrade();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(25))
                 .await;
             let _ = this.update(cx, |row_state, cx| {
-                if row_state.hover_gen != generation {
+                if row_state.hover_gen != generation || hover.epoch.get() != epoch {
                     return;
                 }
                 let prev = hover.hovered.borrow().clone();
@@ -1096,6 +1099,7 @@ impl FileList {
             rows: Rc::new(RefCell::new(HashMap::new())),
             hover: Rc::new(HoverState {
                 hovered: RefCell::new(None),
+                epoch: Cell::new(0),
             }),
         }
     }
