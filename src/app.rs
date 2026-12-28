@@ -9,6 +9,7 @@ use crate::theme::{self, Palette, ThemeMode};
 use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -166,7 +167,8 @@ pub struct Tab {
     pub loading: bool,
     pub error: Option<String>,
     pub request: u64,
-    pub scroll: ScrollHandle,
+    pub list: ListState,
+    pub pending_reveal: Cell<Option<usize>>,
     pub search_scope: SearchScope,
     pub searching: bool,
     pub search_loading: bool,
@@ -198,7 +200,8 @@ impl Tab {
             loading: true,
             error: None,
             request: 0,
-            scroll: ScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            pending_reveal: Cell::new(None),
             search_scope: SearchScope::AllSubfolders,
             searching: false,
             search_loading: false,
@@ -243,25 +246,12 @@ fn to_bgra(mut rgba: image::RgbaImage) -> image::RgbaImage {
 pub const ROW_HEIGHT: f32 = 28.0;
 
 fn scroll_to_index(tab: &mut Tab, index: usize) {
-    let viewport_width = f32::from(tab.scroll.bounds().size.width);
-    let viewport_height = f32::from(tab.scroll.bounds().size.height);
-    if viewport_height <= 0.0 {
-        return;
-    }
-    let (_, cell_height) = tab.view_mode.cell_size();
-    let columns = tab.view_mode.columns(viewport_width);
-    let row = index / columns;
-    let top = row as f32 * cell_height;
-    let bottom = top + cell_height;
-    let offset = -f32::from(tab.scroll.offset().y);
-    let target = if top < offset {
-        top
-    } else if bottom > offset + viewport_height {
-        bottom - viewport_height
-    } else {
-        return;
-    };
-    tab.scroll.set_offset(point(px(0.), px(-target.max(0.0))));
+    tab.pending_reveal.set(Some(index));
+}
+
+fn reset_scroll(tab: &mut Tab) {
+    tab.pending_reveal.set(None);
+    tab.list.scroll_to(ListOffset::default());
 }
 
 fn apply_selection_move(tab: &mut Tab, next: usize, extend: bool) {
@@ -2454,7 +2444,7 @@ impl FileManagerApp {
         tab.focus = None;
         tab.pending_select = None;
         tab.error = None;
-        tab.scroll.set_offset(point(px(0.), px(0.)));
+        reset_scroll(tab);
         tab.history.truncate(tab.history_pos + 1);
         if tab.history.last() != Some(&path) {
             tab.history.push(path);
@@ -2494,7 +2484,7 @@ impl FileManagerApp {
             tab.focus = None;
             tab.pending_select = None;
             tab.error = None;
-            tab.scroll.set_offset(point(px(0.), px(0.)));
+            reset_scroll(tab);
         }
         self.search_active = false;
         self.search_fresh = false;
@@ -3608,7 +3598,7 @@ impl FileManagerApp {
         if let Some(ix) = tab.focus.or_else(|| tab.selected_visible_index()) {
             scroll_to_index(tab, ix);
         } else {
-            tab.scroll.set_offset(point(px(0.), px(0.)));
+            reset_scroll(tab);
         }
         cx.notify();
     }
@@ -4321,7 +4311,7 @@ impl FileManagerApp {
 
     fn page_rows(&self) -> isize {
         let tab = self.tab();
-        let viewport_height = f32::from(tab.scroll.bounds().size.height);
+        let viewport_height = f32::from(tab.list.viewport_bounds().size.height);
         let row_height = tab.view_mode.row_height();
         if viewport_height <= 0.0 || row_height <= 0.0 {
             return 10;
@@ -4335,7 +4325,7 @@ impl FileManagerApp {
         if n == 0 {
             return;
         }
-        let viewport_width = f32::from(tab.scroll.bounds().size.width);
+        let viewport_width = f32::from(tab.list.viewport_bounds().size.width);
         let columns = tab.view_mode.columns(viewport_width) as isize;
         let delta = rows * columns;
         let current = tab.focus.or_else(|| tab.selected_visible_index());
