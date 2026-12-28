@@ -20,7 +20,7 @@ const LIST_TOP: f32 = TITLEBAR_H + ADDRESSBAR_H + COMMANDBAR_H + LIST_HEADER_H;
 const CHROME_H: f32 = LIST_TOP + STATUSBAR_H;
 const SIDEBAR_W: f32 = 240.0;
 const COL_MODIFIED_W: f32 = 150.0;
-const COL_TYPE_W: f32 = 120.0;
+const COL_TYPE_W: f32 = 124.0;
 const COL_SIZE_W: f32 = 80.0;
 const TAB_H: f32 = 30.0;
 const TAB_MAX_W: f32 = 240.0;
@@ -953,6 +953,22 @@ impl FileManagerApp {
         let has_sel = !tab.selected.is_empty();
         let single_sel = tab.selected.len() == 1;
         let has_clip = self.clipboard.is_some();
+        let zip_selected: Option<PathBuf> = if single_sel {
+            tab.selected.iter().next().and_then(|path| {
+                tab.entries
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .and_then(|entry| {
+                        if !entry.is_dir() && entry.ext == "zip" {
+                            Some(entry.path.clone())
+                        } else {
+                            None
+                        }
+                    })
+            })
+        } else {
+            None
+        };
 
         let new_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let sort_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
@@ -1086,6 +1102,20 @@ impl FileManagerApp {
                     this.open_more_menu(anchor, cx);
                 }),
             ))
+            .when_some(zip_selected, |el, zip| {
+                el.child(vsep(p)).child(cmd_labeled_button(
+                    p,
+                    "cmd-extract",
+                    CmdLabel {
+                        label: "Extraer todo",
+                        icon: "archive",
+                        chevron: false,
+                    },
+                    true,
+                    None,
+                    cx.listener(move |this, _, _, cx| this.extract_selection(zip.clone(), cx)),
+                ))
+            })
             .child(vsep(p))
             .child(div().flex_1())
             .child(cmd_labeled_button(
@@ -1420,7 +1450,7 @@ impl FileManagerApp {
                 cx.listener(move |this, _, _, cx| this.sort_by(key, cx)),
             );
         if let Some(width) = width {
-            el = el.w(px(width));
+            el = el.w(px(width)).px(px(6.));
         } else {
             el = el.flex_1().min_w_0();
         }
@@ -1574,7 +1604,7 @@ impl FileManagerApp {
                 div()
                     .w(px(COL_MODIFIED_W))
                     .flex_none()
-                    .px(px(8.))
+                    .px(px(6.))
                     .truncate()
                     .text_color(rgb(p.text_secondary))
                     .child(modified),
@@ -1583,7 +1613,7 @@ impl FileManagerApp {
                 div()
                     .w(px(COL_TYPE_W))
                     .flex_none()
-                    .px(px(8.))
+                    .px(px(6.))
                     .truncate()
                     .text_color(rgb(p.text_secondary))
                     .child(type_label),
@@ -1592,7 +1622,7 @@ impl FileManagerApp {
                 div()
                     .w(px(COL_SIZE_W))
                     .flex_none()
-                    .px(px(8.))
+                    .px(px(6.))
                     .text_right()
                     .text_color(rgb(p.text_secondary))
                     .child(size),
