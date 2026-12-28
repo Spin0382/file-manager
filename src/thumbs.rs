@@ -1,5 +1,7 @@
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -9,7 +11,10 @@ pub const THUMB_SIZE: u32 = 128;
 pub const PREVIEW_SIZE: u32 = 640;
 
 const MAGIC: &[u8; 4] = b"FMTH";
+const SOURCE_MAGIC: &[u8; 4] = b"FMSR";
 const HEADER_LEN: usize = 4 + 8 + 4 + 8 + 4 + 4;
+const SOURCE_HEADER_LEN: usize = 4 + 8 + 4 + 8;
+const SQUASHFS_HEADER_LEN: usize = 96;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_image(path: &Path) -> bool {
@@ -20,6 +25,22 @@ pub fn is_image(path: &Path) -> bool {
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
     )
+}
+
+pub fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub fn is_appimage(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+}
+
+pub fn is_previewable(path: &Path) -> bool {
+    is_image(path) || is_pdf(path) || is_appimage(path)
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -41,6 +62,10 @@ fn hash_path(path: &Path) -> u64 {
 
 fn cache_file_name(path: &Path, max_side: u32) -> String {
     format!("{:016x}-{max_side}.bin", hash_path(path))
+}
+
+fn source_cache_file_name(path: &Path) -> String {
+    format!("{:016x}-source.bin", hash_path(path))
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +153,56 @@ fn write_cache(path: &Path, header: &Header, rgba: &RgbaImage) {
     }
 }
 
+fn encode_source_header(stamp: (i64, u32, u64)) -> [u8; SOURCE_HEADER_LEN] {
+    let mut out = [0u8; SOURCE_HEADER_LEN];
+    out[..4].copy_from_slice(SOURCE_MAGIC);
+    out[4..12].copy_from_slice(&stamp.0.to_le_bytes());
+    out[12..16].copy_from_slice(&stamp.1.to_le_bytes());
+    out[16..24].copy_from_slice(&stamp.2.to_le_bytes());
+    out
+}
+
+fn read_source_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() <= SOURCE_HEADER_LEN || &bytes[..4] != SOURCE_MAGIC {
+        return None;
+    }
+    let mtime_secs = i64::from_le_bytes(bytes[4..12].try_into().ok()?);
+    let mtime_nanos = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let size = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    if (mtime_secs, mtime_nanos, size) != stamp {
+        return None;
+    }
+    Some(bytes[SOURCE_HEADER_LEN..].to_vec())
+}
+
+fn write_source_cache(path: &Path, stamp: (i64, u32, u64), data: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let tmp = parent.join(format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut out = Vec::with_capacity(SOURCE_HEADER_LEN + data.len());
+    out.extend_from_slice(&encode_source_header(stamp));
+    out.extend_from_slice(data);
+    if fs::write(&tmp, &out).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn fit_dims(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     if width == 0 || height == 0 || max_side == 0 {
         return (width, height);
@@ -170,7 +245,15 @@ fn load_thumb_with_cache(path: &Path, max_side: u32, cache_root: &Path) -> Optio
     if let Some(image) = read_cache(&cache_path, stamp) {
         return Some(image);
     }
-    let decoded = image::open(path).ok()?.to_rgba8();
+    let decoded = if is_image(path) {
+        image::open(path).ok()?.to_rgba8()
+    } else if is_pdf(path) {
+        load_pdf_image(path, stamp, cache_root)?
+    } else if is_appimage(path) {
+        load_appimage_image(path, stamp, cache_root)?
+    } else {
+        return None;
+    };
     let resized = resize_rgba(decoded, max_side);
     let (width, height) = resized.dimensions();
     let header = Header {
@@ -185,6 +268,222 @@ fn load_thumb_with_cache(path: &Path, max_side: u32, cache_root: &Path) -> Optio
 }
 
 #[cfg(test)]
+fn tool_exists(name: &str) -> bool {
+    Command::new(name).arg("--version").output().is_ok()
+}
+
+fn read_rendered_png(path: &Path) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    if image::load_from_memory(&bytes).is_err() {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn render_pdf_png(path: &Path, cache_root: &Path) -> Option<Vec<u8>> {
+    fs::create_dir_all(cache_root).ok()?;
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = format!("fm-pdf-{}-{counter}", std::process::id());
+    let prefix = cache_root.join(&base);
+    let prefix_text = prefix.to_string_lossy().into_owned();
+    let path_text = path.to_string_lossy().into_owned();
+
+    let pdftoppm_out = cache_root.join(format!("{base}.png"));
+    let status = Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-f",
+            "1",
+            "-singlefile",
+            "-scale-to",
+            &PREVIEW_SIZE.to_string(),
+            &path_text,
+            &prefix_text,
+        ])
+        .output();
+    if let Ok(output) = status
+        && output.status.success()
+        && let Some(bytes) = read_rendered_png(&pdftoppm_out)
+    {
+        let _ = fs::remove_file(&pdftoppm_out);
+        return Some(bytes);
+    }
+    let _ = fs::remove_file(&pdftoppm_out);
+
+    let gs_out = cache_root.join(format!("{base}-gs.png"));
+    let gs_out_text = gs_out.to_string_lossy().into_owned();
+    let status = Command::new("gs")
+        .args([
+            "-q",
+            "-dNOPAUSE",
+            "-dBATCH",
+            "-sDEVICE=png16m",
+            "-dFirstPage=1",
+            "-dLastPage=1",
+            "-r72",
+            &format!("-sOutputFile={gs_out_text}"),
+            &path_text,
+        ])
+        .output();
+    if let Ok(output) = status
+        && output.status.success()
+        && let Some(bytes) = read_rendered_png(&gs_out)
+    {
+        let _ = fs::remove_file(&gs_out);
+        return Some(bytes);
+    }
+    let _ = fs::remove_file(&gs_out);
+
+    let convert_out = cache_root.join(format!("{base}-convert.png"));
+    let convert_out_text = convert_out.to_string_lossy().into_owned();
+    let mut source_arg = path.as_os_str().to_os_string();
+    source_arg.push("[0]");
+    let status = Command::new("convert")
+        .arg(&source_arg)
+        .args([
+            "-thumbnail",
+            &format!("{PREVIEW_SIZE}x{PREVIEW_SIZE}"),
+            &convert_out_text,
+        ])
+        .output();
+    if let Ok(output) = status
+        && output.status.success()
+        && let Some(bytes) = read_rendered_png(&convert_out)
+    {
+        let _ = fs::remove_file(&convert_out);
+        return Some(bytes);
+    }
+    let _ = fs::remove_file(&convert_out);
+    None
+}
+
+fn load_pdf_image(path: &Path, stamp: (i64, u32, u64), cache_root: &Path) -> Option<RgbaImage> {
+    let source_path = cache_root.join(source_cache_file_name(path));
+    if let Some(bytes) = read_source_cache(&source_path, stamp) {
+        return image::load_from_memory(&bytes)
+            .ok()
+            .map(|image| image.to_rgba8());
+    }
+    let bytes = render_pdf_png(path, cache_root)?;
+    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    write_source_cache(&source_path, stamp, &bytes);
+    Some(image)
+}
+
+fn valid_squashfs_header(header: &[u8], offset: u64, file_len: u64) -> bool {
+    if header.len() < SQUASHFS_HEADER_LEN || &header[..4] != b"hsqs" {
+        return false;
+    }
+    let block_size = u32::from_le_bytes(header[12..16].try_into().unwrap());
+    let block_log = u16::from_le_bytes(header[22..24].try_into().unwrap());
+    let major = u16::from_le_bytes(header[28..30].try_into().unwrap());
+    let minor = u16::from_le_bytes(header[30..32].try_into().unwrap());
+    let bytes_used = u64::from_le_bytes(header[40..48].try_into().unwrap());
+    if major != 4 || minor != 0 {
+        return false;
+    }
+    if !(4096..=1_048_576).contains(&block_size) || !block_size.is_power_of_two() {
+        return false;
+    }
+    if (1u32 << block_log) != block_size {
+        return false;
+    }
+    if bytes_used == 0 || offset.saturating_add(bytes_used) > file_len {
+        return false;
+    }
+    true
+}
+
+fn find_squashfs_offset(path: &Path) -> Option<u64> {
+    let file_len = fs::metadata(path).ok()?.len();
+    let mut file = fs::File::open(path).ok()?;
+    let mut probe = fs::File::open(path).ok()?;
+    let mut offset = 0u64;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        let mut data = Vec::with_capacity(carry.len() + read);
+        data.extend_from_slice(&carry);
+        data.extend_from_slice(&buf[..read]);
+        let base = offset - carry.len() as u64;
+        let mut search = 0usize;
+        while let Some(pos) = data[search..]
+            .windows(4)
+            .position(|window| window == b"hsqs")
+        {
+            let index = search + pos;
+            let absolute = base + index as u64;
+            let mut header = [0u8; SQUASHFS_HEADER_LEN];
+            if probe.seek(SeekFrom::Start(absolute)).is_ok()
+                && probe.read_exact(&mut header).is_ok()
+                && valid_squashfs_header(&header, absolute, file_len)
+            {
+                return Some(absolute);
+            }
+            search = index + 1;
+        }
+        let keep = data.len().min(3);
+        carry = data[data.len() - keep..].to_vec();
+        offset += read as u64;
+    }
+    None
+}
+
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head)
+        .trim_start()
+        .to_ascii_lowercase();
+    text.starts_with("<svg")
+        || text.starts_with("<?xml")
+        || text.starts_with("<!doctype svg")
+        || text.contains("<svg")
+}
+
+fn extract_appimage_icon(path: &Path, offset: u64) -> Option<Vec<u8>> {
+    let output = Command::new("unsquashfs")
+        .arg("-o")
+        .arg(offset.to_string())
+        .arg("-cat")
+        .arg(path)
+        .arg(".DirIcon")
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+fn load_appimage_image(
+    path: &Path,
+    stamp: (i64, u32, u64),
+    cache_root: &Path,
+) -> Option<RgbaImage> {
+    let source_path = cache_root.join(source_cache_file_name(path));
+    if let Some(bytes) = read_source_cache(&source_path, stamp) {
+        return image::load_from_memory(&bytes)
+            .ok()
+            .map(|image| image.to_rgba8());
+    }
+    let offset = find_squashfs_offset(path)?;
+    let bytes = extract_appimage_icon(path, offset)?;
+    if looks_like_svg(&bytes) {
+        return None;
+    }
+    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    write_source_cache(&source_path, stamp, &bytes);
+    Some(image)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgba;
@@ -196,6 +495,53 @@ mod tests {
         dir
     }
 
+    fn squashfs_header(
+        major: u16,
+        minor: u16,
+        block_size: u32,
+        block_log: u16,
+        bytes_used: u64,
+    ) -> [u8; SQUASHFS_HEADER_LEN] {
+        let mut header = [0u8; SQUASHFS_HEADER_LEN];
+        header[..4].copy_from_slice(b"hsqs");
+        header[12..16].copy_from_slice(&block_size.to_le_bytes());
+        header[22..24].copy_from_slice(&block_log.to_le_bytes());
+        header[28..30].copy_from_slice(&major.to_le_bytes());
+        header[30..32].copy_from_slice(&minor.to_le_bytes());
+        header[40..48].copy_from_slice(&bytes_used.to_le_bytes());
+        header
+    }
+
+    const MINIMAL_PDF: &[u8] = b"%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << >> >>
+endobj
+4 0 obj
+<< /Length 0 >>
+stream
+
+endstream
+endobj
+xref
+0 5
+0000000000 65535 f\x20
+0000000009 00000 n\x20
+0000000058 00000 n\x20
+0000000115 00000 n\x20
+0000000206 00000 n\x20
+trailer
+<< /Size 5 /Root 1 0 R >>
+startxref
+256
+%%EOF
+";
+
     #[test]
     fn image_extensions_are_recognized() {
         assert!(is_image(Path::new("/tmp/foto.PNG")));
@@ -204,6 +550,17 @@ mod tests {
         assert!(is_image(Path::new("/tmp/foto.ico")));
         assert!(!is_image(Path::new("/tmp/foto.txt")));
         assert!(!is_image(Path::new("/tmp/foto")));
+    }
+
+    #[test]
+    fn previewable_extensions_include_pdf_and_appimage() {
+        assert!(is_previewable(Path::new("/tmp/foto.png")));
+        assert!(is_previewable(Path::new("/tmp/doc.PDF")));
+        assert!(is_previewable(Path::new("/tmp/app.AppImage")));
+        assert!(is_pdf(Path::new("/tmp/doc.pdf")));
+        assert!(is_appimage(Path::new("/tmp/app.appimage")));
+        assert!(!is_previewable(Path::new("/tmp/nota.txt")));
+        assert!(!is_previewable(Path::new("/tmp/carpeta")));
     }
 
     #[test]
@@ -288,6 +645,114 @@ mod tests {
         let txt = dir.join("nota.txt");
         fs::write(&txt, b"hola").unwrap();
         assert!(load_thumb_with_cache(&txt, 16, &cache).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn squashfs_offset_skips_invalid_headers() {
+        let dir = temp_dir("squashfs");
+        let file = dir.join("fake.AppImage");
+        let mut data = vec![0u8; 8192];
+        data[100..196].copy_from_slice(&squashfs_header(1, 0, 131072, 17, 1000));
+        data[200..296].copy_from_slice(&squashfs_header(4, 0, 3000, 11, 1000));
+        data[4096..4192].copy_from_slice(&squashfs_header(4, 0, 131072, 17, 1000));
+        fs::write(&file, &data).unwrap();
+        assert_eq!(find_squashfs_offset(&file), Some(4096));
+
+        let empty = dir.join("empty.AppImage");
+        fs::write(&empty, vec![0u8; 4096]).unwrap();
+        assert_eq!(find_squashfs_offset(&empty), None);
+
+        let truncated = dir.join("truncated.AppImage");
+        let mut bad = vec![0u8; 4096];
+        bad[0..96].copy_from_slice(&squashfs_header(4, 0, 131072, 17, 9000));
+        fs::write(&truncated, &bad).unwrap();
+        assert_eq!(find_squashfs_offset(&truncated), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_thumbnail_when_tools_available() {
+        if !["pdftoppm", "gs"].iter().any(|tool| tool_exists(tool)) {
+            return;
+        }
+        let dir = temp_dir("pdf");
+        let cache = dir.join("cache");
+        let pdf = dir.join("doc.pdf");
+        fs::write(&pdf, MINIMAL_PDF).unwrap();
+        let thumb = load_thumb_with_cache(&pdf, 64, &cache).unwrap();
+        let (width, height) = thumb.dimensions();
+        assert!(width > 0 && height > 0);
+        assert!(width.max(height) <= 64);
+        assert!(cache.join(cache_file_name(&pdf, 64)).exists());
+        assert!(cache.join(source_cache_file_name(&pdf)).exists());
+        let cached = load_thumb_with_cache(&pdf, 64, &cache).unwrap();
+        assert_eq!(cached.dimensions(), (width, height));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appimage_thumbnail_when_tools_available() {
+        if !(tool_exists("mksquashfs") && tool_exists("unsquashfs")) {
+            return;
+        }
+        let dir = temp_dir("appimage");
+        let cache = dir.join("cache");
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let icon_png = root.join("icon.png");
+        RgbaImage::from_pixel(64, 64, Rgba([0, 128, 255, 255]))
+            .save(&icon_png)
+            .unwrap();
+        fs::rename(&icon_png, root.join(".DirIcon")).unwrap();
+        let squashfs = dir.join("fs.sqsh");
+        let output = Command::new("mksquashfs")
+            .arg(&root)
+            .arg(&squashfs)
+            .args(["-noappend", "-quiet"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let squashfs_bytes = fs::read(&squashfs).unwrap();
+        let appimage = dir.join("app.AppImage");
+        let mut data = vec![0u8; 4096];
+        data.extend_from_slice(&squashfs_bytes);
+        fs::write(&appimage, &data).unwrap();
+        let thumb = load_thumb_with_cache(&appimage, 32, &cache).unwrap();
+        assert_eq!(thumb.dimensions(), (32, 32));
+        assert!(cache.join(cache_file_name(&appimage, 32)).exists());
+        assert!(cache.join(source_cache_file_name(&appimage)).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appimage_svg_icon_is_rejected() {
+        if !(tool_exists("mksquashfs") && tool_exists("unsquashfs")) {
+            return;
+        }
+        let dir = temp_dir("appimage-svg");
+        let cache = dir.join("cache");
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(".DirIcon"),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        let squashfs = dir.join("fs.sqsh");
+        let output = Command::new("mksquashfs")
+            .arg(&root)
+            .arg(&squashfs)
+            .args(["-noappend", "-quiet"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let squashfs_bytes = fs::read(&squashfs).unwrap();
+        let appimage = dir.join("svg.AppImage");
+        let mut data = vec![0u8; 4096];
+        data.extend_from_slice(&squashfs_bytes);
+        fs::write(&appimage, &data).unwrap();
+        assert!(load_thumb_with_cache(&appimage, 32, &cache).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

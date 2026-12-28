@@ -215,7 +215,7 @@ mod tests {
         stdfs::write(&file, b"hola").unwrap();
         let info = collect(&file).unwrap();
         assert_eq!(info.name, "nota.txt");
-        assert_eq!(info.kind, "Documento de texto");
+        assert_eq!(info.kind, "documento de texto sin formato");
         assert_eq!(info.location, dir.display().to_string());
         assert!(!info.is_dir);
         assert_eq!(info.size, Some(4));
@@ -228,7 +228,7 @@ mod tests {
         let folder = collect(&dir).unwrap();
         assert!(folder.is_dir);
         assert_eq!(folder.size, None);
-        assert_eq!(folder.kind, "Carpeta de archivos");
+        assert_eq!(folder.kind, "carpeta");
         let _ = stdfs::remove_dir_all(&dir);
     }
 

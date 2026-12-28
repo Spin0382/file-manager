@@ -43,26 +43,122 @@ pub struct SearchOutcome {
     pub cancelled: bool,
 }
 
+#[allow(dead_code)]
 pub fn matches_query(name: &str, query: &str) -> bool {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|term| term.to_lowercase())
-        .collect();
-    matches_terms(name, &terms)
+    score_query(name, query).is_some()
 }
 
-fn matches_terms(name: &str, terms: &[String]) -> bool {
+/// Relevance score for a name against a query: lower is better.
+/// Every whitespace-separated term must match (AND).
+pub fn score_query(name: &str, query: &str) -> Option<u32> {
+    let terms = query_terms(query);
+    score_terms(name, &terms)
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .collect()
+}
+
+fn is_word_separator(ch: char) -> bool {
+    matches!(ch, ' ' | '_' | '-' | '.' | '(' | '[')
+}
+
+fn term_score(lower: &str, term: &str) -> Option<u32> {
+    if term.contains('*') || term.contains('?') {
+        if !wildcard_match(lower, term) {
+            return None;
+        }
+        let prefix: String = term
+            .chars()
+            .take_while(|ch| *ch != '*' && *ch != '?')
+            .collect();
+        if !prefix.is_empty() && lower.starts_with(&prefix) {
+            return Some(0);
+        }
+        return Some(2);
+    }
+    if term.chars().count() == 1 {
+        return if lower.starts_with(term) {
+            Some(0)
+        } else {
+            None
+        };
+    }
+    if lower.starts_with(term) {
+        return Some(0);
+    }
+    let mut word_start = false;
+    for (idx, _) in lower.match_indices(term) {
+        if idx == 0 {
+            return Some(0);
+        }
+        if lower[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_separator)
+        {
+            word_start = true;
+            break;
+        }
+    }
+    if word_start {
+        return Some(1);
+    }
+    if lower.contains(term) { Some(2) } else { None }
+}
+
+fn score_terms(name: &str, terms: &[String]) -> Option<u32> {
     if terms.is_empty() {
-        return true;
+        return Some(0);
     }
     let lower = name.to_lowercase();
-    terms.iter().all(|term| {
-        if term.contains('*') || term.contains('?') {
-            wildcard_match(&lower, term)
-        } else {
-            lower.contains(term.as_str())
-        }
-    })
+    let mut total = 0u32;
+    for term in terms {
+        total = total.saturating_add(term_score(&lower, term)?);
+    }
+    Some(total)
+}
+
+fn sort_by_terms(entries: &mut [Entry], terms: &[String]) {
+    entries.sort_by(|a, b| {
+        let score_a = score_terms(&a.name, terms).unwrap_or(u32::MAX);
+        let score_b = score_terms(&b.name, terms).unwrap_or(u32::MAX);
+        score_a
+            .cmp(&score_b)
+            .then_with(|| fs::natural_cmp(&a.name, &b.name))
+    });
+}
+
+/// Filters a folder listing in memory, sets the location on results and orders
+/// them by relevance and then by natural name order.
+pub fn filter_entries(
+    entries: &[Entry],
+    query: &str,
+    show_hidden: bool,
+    location: &str,
+) -> Vec<Entry> {
+    let terms = query_terms(query);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<Entry> = entries
+        .iter()
+        .filter(|entry| {
+            (show_hidden || !entry.hidden) && score_terms(&entry.name, &terms).is_some()
+        })
+        .cloned()
+        .map(|mut entry| {
+            if entry.location.is_empty() {
+                entry.location = location.to_string();
+            }
+            entry
+        })
+        .collect();
+    sort_by_terms(&mut out, &terms);
+    out
 }
 
 pub fn wildcard_match(text: &str, pattern: &str) -> bool {
@@ -106,10 +202,7 @@ pub fn search_dir(
     options: &SearchOptions,
     cancel: &AtomicBool,
 ) -> Result<SearchOutcome, String> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|term| term.to_lowercase())
-        .collect();
+    let terms = query_terms(query);
     let mut outcome = SearchOutcome::default();
     if terms.is_empty() {
         return Ok(outcome);
@@ -145,13 +238,14 @@ pub fn search_dir(
             let file_type = item.file_type().ok();
             let is_symlink = file_type.as_ref().is_some_and(|t| t.is_symlink());
             let is_dir = file_type.as_ref().is_some_and(|t| t.is_dir());
-            if matches_terms(&name, &terms) {
+            if score_terms(&name, &terms).is_some() {
                 let location = dir.to_string_lossy().into_owned();
                 outcome
                     .entries
                     .push(fs::entry_for(path.clone(), name, location));
                 if outcome.entries.len() >= options.max_results {
                     outcome.truncated = true;
+                    sort_by_terms(&mut outcome.entries, &terms);
                     return Ok(outcome);
                 }
             }
@@ -165,6 +259,7 @@ pub fn search_dir(
             }
         }
     }
+    sort_by_terms(&mut outcome.entries, &terms);
     Ok(outcome)
 }
 
@@ -288,6 +383,72 @@ mod tests {
         let outcome = search_dir(&root, "txt", &SearchOptions::default(), &cancelled).unwrap();
         assert!(outcome.cancelled);
         assert!(outcome.entries.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_char_queries_only_match_prefix() {
+        assert!(matches_query("foto.png", "f"));
+        assert!(matches_query("foto.png", "F"));
+        assert!(!matches_query("foto.png", "o"));
+        assert!(!matches_query("foto.png", "."));
+        assert_eq!(score_query("foto.png", "fo"), Some(0));
+    }
+
+    #[test]
+    fn word_start_and_substring_have_lower_priority() {
+        assert_eq!(score_query("informe final.pdf", "inf"), Some(0));
+        assert_eq!(score_query("informe final.pdf", "final"), Some(1));
+        assert_eq!(score_query("informe final.pdf", "forme"), Some(2));
+        assert_eq!(score_query("mi_archivo-2.txt", "archivo"), Some(1));
+        assert_eq!(score_query("nota (copia).txt", "copia"), Some(1));
+        assert_eq!(score_query("nota [copia].txt", "copia"), Some(1));
+        assert_eq!(score_query("informe final.pdf", "final pdf"), Some(2));
+        assert_eq!(score_query("informe final.pdf", "final jpg"), None);
+    }
+
+    #[test]
+    fn filter_entries_sets_location_and_orders_by_relevance() {
+        let entries = vec![
+            crate::fs::entry_for(
+                PathBuf::from("/tmp/xinforme.txt"),
+                "xinforme.txt".into(),
+                String::new(),
+            ),
+            crate::fs::entry_for(
+                PathBuf::from("/tmp/informe.txt"),
+                "informe.txt".into(),
+                String::new(),
+            ),
+            crate::fs::entry_for(
+                PathBuf::from("/tmp/mi-informe.txt"),
+                "mi-informe.txt".into(),
+                String::new(),
+            ),
+            crate::fs::entry_for(
+                PathBuf::from("/tmp/otro.txt"),
+                "otro.txt".into(),
+                String::new(),
+            ),
+        ];
+        let filtered = filter_entries(&entries, "informe", false, "/tmp");
+        let names: Vec<&str> = filtered.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["informe.txt", "mi-informe.txt", "xinforme.txt"]);
+        assert!(filtered.iter().all(|e| e.location == "/tmp"));
+        assert!(filter_entries(&entries, "   ", false, "/tmp").is_empty());
+    }
+
+    #[test]
+    fn recursive_search_orders_by_relevance_then_name() {
+        let root = temp_dir("relevance");
+        fs::write(root.join("xnota.txt"), b"1").unwrap();
+        fs::write(root.join("nota.txt"), b"1").unwrap();
+        fs::write(root.join("mi-nota.txt"), b"1").unwrap();
+        fs::write(root.join("b.txt"), b"1").unwrap();
+        let cancel = AtomicBool::new(false);
+        let outcome = search_dir(&root, "nota", &SearchOptions::default(), &cancel).unwrap();
+        let names: Vec<&str> = outcome.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["nota.txt", "mi-nota.txt", "xnota.txt"]);
         let _ = fs::remove_dir_all(&root);
     }
 

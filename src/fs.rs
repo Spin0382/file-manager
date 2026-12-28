@@ -319,51 +319,55 @@ pub fn format_date_full(time: SystemTime) -> String {
 
 pub fn type_label(entry: &Entry) -> &'static str {
     if entry.is_symlink {
-        return "Acceso directo";
+        return "acceso directo";
     }
     type_label_for(entry.is_dir(), &entry.ext)
 }
 
 pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
     if is_dir {
-        return "Carpeta de archivos";
+        return "carpeta";
     }
     match ext {
-        "pdf" => "Archivo PDF",
-        "txt" | "log" | "rst" => "Documento de texto",
-        "doc" | "docx" | "odt" => "Documento de Word",
-        "csv" => "Hoja de cálculo CSV",
-        "json" => "Archivo JSON",
-        "md" => "Documento Markdown",
-        "rtf" => "Documento de texto enriquecido",
-        "xls" | "xlsx" | "ods" => "Hoja de cálculo",
-        "ppt" | "pptx" | "odp" => "Presentación",
-        "png" => "Imagen PNG",
-        "jpg" | "jpeg" => "Imagen JPEG",
-        "gif" => "Imagen GIF",
-        "webp" => "Imagen WebP",
-        "svg" => "Imagen SVG",
-        "bmp" | "ico" | "tiff" | "heic" => "Imagen",
-        "mp3" => "Archivo de audio MP3",
-        "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => "Archivo de audio",
-        "mp4" | "m4v" => "Vídeo MP4",
-        "mkv" => "Vídeo MKV",
-        "avi" => "Vídeo AVI",
-        "mov" => "Vídeo MOV",
-        "webm" => "Vídeo WebM",
-        "zip" => "Carpeta comprimida (en zip)",
-        "7z" => "Archivo 7z",
-        "rar" => "Archivo RAR",
-        "tar" | "gz" | "xz" | "bz2" | "zst" => "Archivo comprimido",
+        "pdf" => "documento PDF",
+        "txt" | "log" | "rst" => "documento de texto sin formato",
+        "doc" | "docx" | "odt" => "documento de Word",
+        "csv" => "hoja de cálculo CSV",
+        "json" => "archivo JSON",
+        "md" => "documento Markdown",
+        "rtf" => "documento de texto enriquecido",
+        "xls" | "xlsx" | "ods" => "hoja de cálculo",
+        "ppt" | "pptx" | "odp" => "presentación",
+        "png" => "imagen PNG",
+        "jpg" | "jpeg" => "imagen JPEG",
+        "gif" => "imagen GIF",
+        "webp" => "imagen WebP",
+        "svg" => "imagen SVG",
+        "bmp" | "ico" | "tiff" | "heic" => "imagen",
+        "mp3" => "archivo de audio MP3",
+        "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => "archivo de audio",
+        "mp4" | "m4v" => "vídeo MP4",
+        "mkv" => "vídeo MKV",
+        "avi" => "vídeo AVI",
+        "mov" => "vídeo MOV",
+        "webm" => "vídeo WebM",
+        "zip" => "carpeta comprimida (en zip)",
+        "7z" => "archivo 7z",
+        "rar" => "archivo RAR",
+        "tar" | "gz" | "xz" | "bz2" | "zst" => "archivo comprimido",
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
         | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "toml" | "yaml" | "yml" | "xml"
-        | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "Archivo de código",
-        "ttf" | "otf" | "woff" | "woff2" => "Archivo de fuente",
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" => "Aplicación",
-        "desktop" | "lnk" | "url" => "Acceso directo",
-        "iso" | "img" => "Imagen de disco",
-        "torrent" => "Archivo torrent",
-        _ => "Archivo",
+        | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "archivo de código",
+        "ttf" | "otf" | "woff" | "woff2" => "archivo de fuente",
+        "appimage" => "paquete de aplicación AppImage",
+        "deb" => "paquete Debian",
+        "apk" => "paquete Android",
+        "rpm" => "paquete RPM",
+        "run" | "bin" | "exe" | "msi" => "aplicación",
+        "desktop" | "lnk" | "url" => "acceso directo",
+        "iso" | "img" => "imagen de disco",
+        "torrent" => "archivo torrent",
+        _ => "archivo",
     }
 }
 
@@ -390,7 +394,9 @@ pub fn file_icon(entry: &Entry) -> &'static str {
         "txt" | "md" | "log" | "conf" | "cfg" | "ini" | "rst" | "doc" | "docx" | "odt" => {
             "text_description"
         }
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => "app_generic",
+        "appimage" | "deb" | "apk" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => {
+            "app_generic"
+        }
         "iso" | "img" => "hard_drive",
         _ => "document",
     }
@@ -415,7 +421,7 @@ pub fn file_icon_color(entry: &Entry, palette: crate::theme::Palette) -> u32 {
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
         | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "json" | "toml" | "yaml" | "yml"
         | "xml" | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => 0x0078D4,
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => 0x0078D4,
+        "appimage" | "deb" | "apk" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => 0x0078D4,
         _ => palette.icon_muted,
     }
 }
@@ -552,7 +558,7 @@ mod tests {
         let note = entries.iter().find(|e| e.name == "note.txt").unwrap();
         assert_eq!(note.kind, EntryKind::File);
         assert_eq!(note.size, 4);
-        assert_eq!(type_label(note), "Documento de texto");
+        assert_eq!(type_label(note), "documento de texto sin formato");
         assert!(note.location.is_empty());
         let sub = entries.iter().find(|e| e.name == "sub").unwrap();
         assert!(sub.is_dir());
@@ -569,7 +575,7 @@ mod tests {
         let link = entries.iter().find(|entry| entry.name == "link").unwrap();
         assert!(link.is_symlink);
         assert!(!link.is_dir());
-        assert_eq!(type_label(link), "Acceso directo");
+        assert_eq!(type_label(link), "acceso directo");
         assert_eq!(link.target.as_deref(), Some(dir.join("target").as_path()));
         assert_ne!(link.permissions, 0);
         let _ = fs::remove_dir_all(&dir);
@@ -577,9 +583,23 @@ mod tests {
 
     #[test]
     fn type_labels_cover_new_types() {
-        assert_eq!(type_label_for(false, "csv"), "Hoja de cálculo CSV");
-        assert_eq!(type_label_for(false, "zip"), "Carpeta comprimida (en zip)");
-        assert_eq!(type_label_for(false, "desktop"), "Acceso directo");
-        assert_eq!(type_label_for(true, ""), "Carpeta de archivos");
+        assert_eq!(type_label_for(false, "csv"), "hoja de cálculo CSV");
+        assert_eq!(type_label_for(false, "zip"), "carpeta comprimida (en zip)");
+        assert_eq!(type_label_for(false, "desktop"), "acceso directo");
+        assert_eq!(type_label_for(true, ""), "carpeta");
+        assert_eq!(type_label_for(false, "pdf"), "documento PDF");
+        assert_eq!(
+            type_label_for(false, "txt"),
+            "documento de texto sin formato"
+        );
+        assert_eq!(
+            type_label_for(false, "appimage"),
+            "paquete de aplicación AppImage"
+        );
+        assert_eq!(type_label_for(false, "deb"), "paquete Debian");
+        assert_eq!(type_label_for(false, "apk"), "paquete Android");
+        assert_eq!(type_label_for(false, "iso"), "imagen de disco");
+        assert_eq!(type_label_for(false, "img"), "imagen de disco");
+        assert_eq!(type_label_for(false, "desconocido"), "archivo");
     }
 }
