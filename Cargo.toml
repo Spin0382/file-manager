@@ -13,7 +13,7 @@ x11rb = "0.13.1"
 
 [profile.release]
 opt-level = "s"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
