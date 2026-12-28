@@ -4470,11 +4470,13 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn open_new_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         let pos = anchor_fallback(anchor);
         self.open_new_menu_at(Some(anchor), pos, cx);
     }
 
+    #[allow(dead_code)]
     fn open_new_menu_at(
         &mut self,
         anchor: Option<MenuAnchor>,

@@ -1422,7 +1422,7 @@ impl Render for FileList {
                             .right(px(3.))
                             .rounded(px(4.))
                             .on_drag_move::<ScrollDrag>(cx.listener(
-                                |this, event: &DragMoveEvent<ScrollDrag>, _, cx| {
+                                |_this, event: &DragMoveEvent<ScrollDrag>, _, cx| {
                                     let drag = event.drag(cx);
                                     let y = f32::from(event.event.position.y) - drag.track_top;
                                     let ratio = (y / drag.track_h).clamp(0.0, 1.0);
@@ -1434,7 +1434,7 @@ impl Render for FileList {
                             ))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.listener(move |_this, event: &MouseDownEvent, _, cx| {
                                     let y = f32::from(event.position.y) - track_top;
                                     let ratio = (y / track_h).clamp(0.0, 1.0);
                                     let target = (ratio * content_h - viewport_h / 2.0)
@@ -2429,8 +2429,10 @@ impl FileManagerApp {
         });
         let sort_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let view_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+        let more_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let sort_cell = sort_bounds.clone();
         let view_cell = view_bounds.clone();
+        let more_cell = more_bounds.clone();
         let view_button =
             |mode: ViewMode, icon_name: &'static str, tip: &'static str, id: &'static str| {
                 let active = view_mode == mode;
@@ -2533,6 +2535,30 @@ impl FileManagerApp {
                             this.open_view_menu(anchor, cx);
                         }),
                     ))
+                    .child(
+                        div()
+                            .id("status-more")
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .tooltip(tooltip("Más opciones", p))
+                            .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                            .active(|s| s.bg(rgb(p.bg_button_pressed)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let anchor = anchor_from(&more_cell, true);
+                                    this.open_more_menu(anchor, cx);
+                                }),
+                            )
+                            .child(bounds_probe(more_bounds))
+                            .child(icon("more_horizontal", 16., p.icon_muted)),
+                    )
                     .child(
                         div()
                             .w(px(1.))
