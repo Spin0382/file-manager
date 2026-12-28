@@ -1632,6 +1632,7 @@ impl FileManagerApp {
             cell_h,
             cell_w,
             list_top,
+            width,
         ) = {
             let tab = self.tab();
             let len = tab.visible.len();
@@ -1670,7 +1671,7 @@ impl FileManagerApp {
             let list_top = f32::from(tab.scroll.bounds().origin.y);
             (
                 len, loading, error, empty, empty_text, offset, scroll, columns, cell_h, cell_w,
-                list_top,
+                list_top, width,
             )
         };
         let row_h = if view_mode.is_icons() {
