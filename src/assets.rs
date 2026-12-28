@@ -5,7 +5,7 @@ pub struct Assets;
 
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
-        fn icon_bytes(path: &str) -> Option<&'static [u8]> {
+        pub fn icon_bytes(path: &str) -> Option<&'static [u8]> {
             match path {
                 $(concat!("icons/", $name, ".svg") => {
                     Some(include_bytes!(concat!("../assets/icons/", $name, ".svg")))
@@ -45,6 +45,27 @@ icons!(
     "eject",
     "error_circle",
     "eye",
+    "file_apk",
+    "file_appimage",
+    "file_archive",
+    "file_audio",
+    "file_code",
+    "file_csv",
+    "file_deb",
+    "file_doc",
+    "file_exe",
+    "file_font",
+    "file_image",
+    "file_iso",
+    "file_md",
+    "file_pdf",
+    "file_ppt",
+    "file_terminal",
+    "file_txt",
+    "file_unknown",
+    "file_video",
+    "file_xls",
+    "file_zip",
     "folder",
     "folder_add",
     "folder_open",

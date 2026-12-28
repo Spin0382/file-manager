@@ -369,54 +369,37 @@ pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
 
 pub fn file_icon(entry: &Entry) -> &'static str {
     if entry.is_symlink {
-        return "app_generic";
+        return "file_unknown";
     }
     if entry.is_dir() {
         return "folder";
     }
     match entry.ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "heic" => {
-            "image"
+            "file_image"
         }
-        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => "music_note_2",
-        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => "video",
-        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst" => "archive",
-        "pdf" => "document_pdf",
-        "ttf" | "otf" | "woff" | "woff2" => "text_font",
-        "csv" | "xls" | "xlsx" | "ods" => "table",
+        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => "file_audio",
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => "file_video",
+        "zip" => "file_zip",
+        "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst" => "file_archive",
+        "pdf" => "file_pdf",
+        "ttf" | "otf" | "woff" | "woff2" => "file_font",
+        "csv" => "file_csv",
+        "xls" | "xlsx" | "ods" => "file_xls",
+        "ppt" | "pptx" | "odp" => "file_ppt",
+        "doc" | "docx" | "odt" => "file_doc",
+        "md" => "file_md",
+        "txt" | "log" | "conf" | "cfg" | "ini" | "rst" | "rtf" => "file_txt",
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
-        | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "json" | "toml" | "yaml" | "yml"
-        | "xml" | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "code",
-        "txt" | "md" | "log" | "conf" | "cfg" | "ini" | "rst" | "doc" | "docx" | "odt" => {
-            "text_description"
-        }
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => "app_generic",
-        "iso" | "img" => "hard_drive",
-        _ => "document",
-    }
-}
-
-pub fn file_icon_color(entry: &Entry, palette: crate::theme::Palette) -> u32 {
-    if entry.is_symlink {
-        return 0x0078D4;
-    }
-    if entry.is_dir() {
-        return palette.folder_front;
-    }
-    match entry.ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "heic" => {
-            0x0078D4
-        }
-        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => 0x9B4F96,
-        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => 0xE3008C,
-        "zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst" => 0xC19C00,
-        "pdf" => 0xD13438,
-        "csv" | "xls" | "xlsx" | "ods" => 0x107C10,
-        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
-        | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "json" | "toml" | "yaml" | "yml"
-        | "xml" | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => 0x0078D4,
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => 0x0078D4,
-        _ => palette.icon_muted,
+        | "go" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua"
+        | "rb" | "php" | "swift" | "dart" => "file_code",
+        "sh" | "bash" | "zsh" | "run" => "file_terminal",
+        "appimage" => "file_appimage",
+        "deb" | "rpm" => "file_deb",
+        "apk" => "file_apk",
+        "exe" | "msi" | "bin" | "desktop" | "lnk" | "url" => "file_exe",
+        "iso" | "img" => "file_iso",
+        _ => "file_unknown",
     }
 }
 

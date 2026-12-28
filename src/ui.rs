@@ -10,10 +10,11 @@ use crate::theme::Palette;
 use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 const TITLEBAR_H: f32 = 40.0;
 const ADDRESSBAR_H: f32 = 48.0;
@@ -165,19 +166,55 @@ fn cursor_div(p: Palette) -> Div {
     div().w(px(1.)).h(px(16.)).flex_none().bg(rgb(p.accent))
 }
 
-fn file_icon_element(entry: &Entry, p: Palette) -> AnyElement {
+thread_local! {
+    static FILE_ICON_CACHE: RefCell<HashMap<(&'static str, u32), Arc<RenderImage>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn file_icon_image(name: &'static str, px_size: f32, cx: &App) -> Option<Arc<RenderImage>> {
+    let px = if px_size <= 24.0 {
+        32
+    } else {
+        px_size.round() as u32
+    };
+    FILE_ICON_CACHE.with(|cache| {
+        if let Some(image) = cache.borrow().get(&(name, px)) {
+            return Some(image.clone());
+        }
+        let bytes = crate::assets::icon_bytes(&format!("icons/{name}.svg"))?;
+        let renderer = cx.svg_renderer();
+        let parsed = renderer.parse_svg(bytes).ok()?;
+        let image = renderer
+            .render_parsed(
+                &parsed,
+                SvgSize::ExactSize(size(DevicePixels(px as i32), DevicePixels(px as i32))),
+            )
+            .ok()?;
+        cache.borrow_mut().insert((name, px), image.clone());
+        Some(image)
+    })
+}
+
+fn file_icon_element(entry: &Entry, p: Palette, cx: &App) -> AnyElement {
     if entry.is_dir() {
         folder_icon(p).into_any_element()
     } else {
-        icon(fs::file_icon(entry), 16., fs::file_icon_color(entry, p)).into_any_element()
+        file_icon_sized(entry, p, 16., cx)
     }
 }
 
-fn file_icon_sized(entry: &Entry, p: Palette, size: f32) -> AnyElement {
+fn file_icon_sized(entry: &Entry, p: Palette, size: f32, cx: &App) -> AnyElement {
     if entry.is_dir() {
         folder_icon_sized(p, size).into_any_element()
+    } else if let Some(image) = file_icon_image(fs::file_icon(entry), size, cx) {
+        img(image)
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
     } else {
-        icon(fs::file_icon(entry), size, fs::file_icon_color(entry, p)).into_any_element()
+        icon("document", size, p.icon_muted).into_any_element()
     }
 }
 
@@ -894,13 +931,15 @@ impl Render for RowView {
             self.cell_w,
             self.cell_h,
         );
-        app_entity.read_with(cx, |app, _| match kind {
+        app_entity.read_with(cx, |app, cx| match kind {
             RowKind::Details => app
-                .render_row(ix, focused, list_w, &row_cx)
+                .render_row(ix, focused, list_w, &row_cx, cx)
                 .into_any_element(),
-            RowKind::List => app.render_list_row(ix, focused, &row_cx).into_any_element(),
+            RowKind::List => app
+                .render_list_row(ix, focused, &row_cx, cx)
+                .into_any_element(),
             RowKind::Icon => app
-                .render_icon_cell(ix, cell_w, cell_h, focused, &row_cx)
+                .render_icon_cell(ix, cell_w, cell_h, focused, &row_cx, cx)
                 .into_any_element(),
         })
     }
@@ -1523,6 +1562,7 @@ impl FileManagerApp {
         cell_h: f32,
         focused: bool,
         cx: &AppCx,
+        app: &App,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1552,7 +1592,7 @@ impl FileManagerApp {
                 .h(px(glyph))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
-            None => file_icon_sized(entry, p, glyph),
+            None => file_icon_sized(entry, p, glyph, app),
         };
         let sel_bg = if focused {
             p.bg_selected
@@ -1609,7 +1649,13 @@ impl FileManagerApp {
             })
     }
 
-    fn render_list_row(&self, visible_ix: usize, focused: bool, cx: &AppCx) -> Stateful<Div> {
+    fn render_list_row(
+        &self,
+        visible_ix: usize,
+        focused: bool,
+        cx: &AppCx,
+        app: &App,
+    ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("list-row", visible_ix));
@@ -1633,7 +1679,7 @@ impl FileManagerApp {
         } else {
             String::new()
         };
-        let icon_element = file_icon_element(entry, p);
+        let icon_element = file_icon_element(entry, p, app);
         let sel_bg = if focused {
             p.bg_selected
         } else {
@@ -1726,6 +1772,7 @@ impl FileManagerApp {
         focused: bool,
         list_w: f32,
         cx: &AppCx,
+        app: &App,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1754,7 +1801,7 @@ impl FileManagerApp {
         } else {
             String::new()
         };
-        let icon_element = file_icon_element(entry, p);
+        let icon_element = file_icon_element(entry, p, app);
         let sel_bg = if focused {
             p.bg_selected
         } else {
@@ -2701,7 +2748,7 @@ impl FileManagerApp {
                             .flex()
                             .justify_center()
                             .py(px(8.))
-                            .child(file_icon_sized(entry, p, 48.)),
+                            .child(file_icon_sized(entry, p, 48., cx)),
                     )
                     .child(
                         div()
@@ -2765,7 +2812,7 @@ impl FileManagerApp {
             .children(children)
     }
 
-    fn render_preview_pane(&self, _cx: &mut Context<Self>) -> Div {
+    fn render_preview_pane(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let tab = self.tab();
         let entry = tab
@@ -2813,7 +2860,7 @@ impl FileManagerApp {
                     .h_full()
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
-                None => file_icon_sized(entry, p, 64.),
+                None => file_icon_sized(entry, p, 64., cx),
             };
             children.push(
                 div()
