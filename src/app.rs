@@ -233,6 +233,13 @@ impl Drop for Tab {
     }
 }
 
+fn to_bgra(mut rgba: image::RgbaImage) -> image::RgbaImage {
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    rgba
+}
+
 pub const ROW_HEIGHT: f32 = 28.0;
 
 fn scroll_to_index(tab: &mut Tab, index: usize) {
@@ -3761,7 +3768,7 @@ impl FileManagerApp {
                         let state =
                             match result {
                                 Some(rgba) => ThumbState::Ready(Arc::new(RenderImage::new([
-                                    image::Frame::new(rgba),
+                                    image::Frame::new(to_bgra(rgba)),
                                 ]))),
                                 None => ThumbState::Failed,
                             };
@@ -3835,7 +3842,7 @@ impl FileManagerApp {
                 app.preview_image = result.map(|rgba| {
                     (
                         target,
-                        Arc::new(RenderImage::new([image::Frame::new(rgba)])),
+                        Arc::new(RenderImage::new([image::Frame::new(to_bgra(rgba))])),
                     )
                 });
                 cx.notify();
