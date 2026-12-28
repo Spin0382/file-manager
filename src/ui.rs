@@ -3582,10 +3582,14 @@ impl Render for ProbeRowView {
     }
 }
 
+type ProbeRowMeta = (u8, bool, f32, f32, f32);
+type ProbeRowMap = std::collections::HashMap<usize, Entity<ProbeRowView>>;
+type ProbeRowMetaMap = std::collections::HashMap<usize, ProbeRowMeta>;
+
 thread_local! {
-    static PROBE_ROW_VIEWS: std::cell::RefCell<std::collections::HashMap<usize, Entity<ProbeRowView>>> =
+    static PROBE_ROW_VIEWS: std::cell::RefCell<ProbeRowMap> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    static PROBE_ROW_META: std::cell::RefCell<std::collections::HashMap<usize, (u8, bool, f32, f32, f32)>> =
+    static PROBE_ROW_META: std::cell::RefCell<ProbeRowMetaMap> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
