@@ -1607,6 +1607,7 @@ impl FileManagerApp {
     }
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        crate::PROBE_CONTENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
         let view_mode = self.tab().view_mode;
         let chrome = TITLEBAR_H
@@ -2217,6 +2218,7 @@ impl FileManagerApp {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("icon-cell", visible_ix));
@@ -2296,6 +2298,7 @@ impl FileManagerApp {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("list-row", visible_ix));
@@ -2413,6 +2416,7 @@ impl FileManagerApp {
         list_w: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("row", visible_ix));
@@ -3516,6 +3520,7 @@ impl FileManagerApp {
 
 impl Render for FileManagerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::PROBE_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
         let radius = if self.composited { px(8.) } else { px(0.) };
         div()
