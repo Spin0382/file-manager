@@ -23,7 +23,7 @@ const COL_TYPE_W: f32 = 140.0;
 const COL_SIZE_W: f32 = 90.0;
 const TAB_H: f32 = 32.0;
 const TAB_MAX_W: f32 = 200.0;
-const TAB_MIN_W: f32 = 120.0;
+const TAB_MIN_W: f32 = 80.0;
 const CONTROL_H: f32 = 30.0;
 const CMD_BTN_H: f32 = 36.0;
 const CAPTION_W: f32 = 46.0;
@@ -402,6 +402,7 @@ impl FileManagerApp {
                     .min_w_0()
                     .h_full()
                     .pl(px(4.))
+                    .overflow_hidden()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, event: &MouseDownEvent, window, _| {
@@ -468,8 +469,7 @@ impl FileManagerApp {
             .rounded(px(8.))
             .when(active, |el| {
                 el.bg(rgb(p.bg_tab_active))
-                    .border_1()
-                    .border_color(rgb(p.border))
+                    .when(!p.dark, |el| el.border_1().border_color(rgb(p.border)))
             })
             .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_hover))))
             .cursor_pointer()
@@ -768,7 +768,7 @@ impl FileManagerApp {
                     }),
                 );
             if let Some(icon_name) = icon_name {
-                crumb = crumb.child(icon(icon_name, 16., place_icon_color(icon_name, p)));
+                crumb = crumb.child(icon(icon_name, 16., p.icon));
             } else {
                 crumb = crumb
                     .when(is_last, |el| el.font_weight(FontWeight::MEDIUM))
