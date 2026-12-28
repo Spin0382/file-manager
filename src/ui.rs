@@ -828,11 +828,11 @@ struct RowMeta {
     cell_h: f32,
 }
 
-struct RowCx {
+struct AppCx {
     app: WeakEntity<FileManagerApp>,
 }
 
-impl RowCx {
+impl AppCx {
     fn listener<E: ?Sized>(
         &self,
         listener: impl Fn(&mut FileManagerApp, &E, &mut Window, &mut Context<FileManagerApp>) + 'static,
@@ -859,7 +859,7 @@ impl Render for RowView {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
-        let row_cx = RowCx {
+        let row_cx = AppCx {
             app: self.app.clone(),
         };
         let (kind, ix, focused, list_w, cell_w, cell_h) = (
@@ -878,6 +878,76 @@ impl Render for RowView {
             RowKind::Icon => app
                 .render_icon_cell(ix, cell_w, cell_h, focused, &row_cx)
                 .into_any_element(),
+        })
+    }
+}
+
+struct TitlebarView {
+    app: WeakEntity<FileManagerApp>,
+}
+
+impl Render for TitlebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let app_cx = AppCx {
+            app: self.app.clone(),
+        };
+        app_entity.read_with(cx, |app, _| {
+            app.render_titlebar(window, &app_cx).into_any_element()
+        })
+    }
+}
+
+struct AddressbarView {
+    app: WeakEntity<FileManagerApp>,
+}
+
+impl Render for AddressbarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let app_cx = AppCx {
+            app: self.app.clone(),
+        };
+        app_entity.read_with(cx, |app, _| {
+            app.render_addressbar(window, &app_cx).into_any_element()
+        })
+    }
+}
+
+struct SidebarView {
+    app: WeakEntity<FileManagerApp>,
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let app_cx = AppCx {
+            app: self.app.clone(),
+        };
+        app_entity.read_with(cx, |app, _| app.render_sidebar(&app_cx).into_any_element())
+    }
+}
+
+struct StatusbarView {
+    app: WeakEntity<FileManagerApp>,
+}
+
+impl Render for StatusbarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let app_cx = AppCx {
+            app: self.app.clone(),
+        };
+        app_entity.read_with(cx, |app, _| {
+            app.render_statusbar(&app_cx).into_any_element()
         })
     }
 }
@@ -1428,7 +1498,7 @@ impl FileManagerApp {
         cell_w: f32,
         cell_h: f32,
         focused: bool,
-        cx: &RowCx,
+        cx: &AppCx,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1515,7 +1585,7 @@ impl FileManagerApp {
             })
     }
 
-    fn render_list_row(&self, visible_ix: usize, focused: bool, cx: &RowCx) -> Stateful<Div> {
+    fn render_list_row(&self, visible_ix: usize, focused: bool, cx: &AppCx) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("list-row", visible_ix));
@@ -1631,7 +1701,7 @@ impl FileManagerApp {
         visible_ix: usize,
         focused: bool,
         list_w: f32,
-        cx: &RowCx,
+        cx: &AppCx,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1770,7 +1840,7 @@ impl FileManagerApp {
             })
     }
 
-    fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_titlebar(&self, window: &mut Window, cx: &AppCx) -> Div {
         let p = self.palette;
         let maximized = window.is_maximized();
         let win_w = f32::from(window.viewport_size().width);
@@ -1827,9 +1897,9 @@ impl FileManagerApp {
                             .active(|s| s.bg(rgb(p.bg_tab_pressed)))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|app, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.new_tab(cx);
+                                    app.new_tab(cx);
                                 }),
                             )
                             .child(icon("add", 16., p.icon)),
@@ -1838,13 +1908,7 @@ impl FileManagerApp {
             .child(self.render_window_controls(maximized, cx))
     }
 
-    fn render_tab(
-        &self,
-        ix: usize,
-        tab: &Tab,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_tab(&self, ix: usize, tab: &Tab, width: f32, cx: &AppCx) -> Stateful<Div> {
         let p = self.palette;
         let active = ix == self.active;
         let title = tab_title(&tab.path);
@@ -1877,17 +1941,17 @@ impl FileManagerApp {
             .child(bounds_probe(probe_cell))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |app, _, _, cx| {
                     cx.stop_propagation();
-                    this.select_tab(ix, cx);
+                    app.select_tab(ix, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |app, _, _, cx| {
                     cx.stop_propagation();
-                    this.select_tab(ix, cx);
-                    this.open_tab_menu(anchor_from(&menu_cell, false), cx);
+                    app.select_tab(ix, cx);
+                    app.open_tab_menu(anchor_from(&menu_cell, false), cx);
                 }),
             )
             .child(if is_home {
@@ -1919,9 +1983,9 @@ impl FileManagerApp {
                     .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |app, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_tab(ix, window, cx);
+                            app.close_tab(ix, window, cx);
                         }),
                     )
                     .child(
@@ -1931,7 +1995,7 @@ impl FileManagerApp {
             )
     }
 
-    fn render_window_controls(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
+    fn render_window_controls(&self, maximized: bool, cx: &AppCx) -> Div {
         div()
             .flex()
             .items_center()
@@ -2009,7 +2073,7 @@ impl FileManagerApp {
         }
     }
 
-    fn render_addressbar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_addressbar(&self, window: &mut Window, cx: &AppCx) -> Div {
         let p = self.palette;
         let tab = self.tab();
         let can_back = tab.history_pos > 0;
@@ -2044,9 +2108,9 @@ impl FileManagerApp {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|app, _, _, cx| {
                     cx.stop_propagation();
-                    this.begin_path_edit(cx);
+                    app.begin_path_edit(cx);
                 }),
             );
         if editing {
@@ -2108,7 +2172,7 @@ impl FileManagerApp {
                 "arrow_left",
                 "Atrás (Alt+Izquierda)",
                 can_back,
-                cx.listener(|this, _, _, cx| this.go_back(cx)),
+                cx.listener(|app, _, _, cx| app.go_back(cx)),
             ))
             .child(nav_button(
                 p,
@@ -2116,7 +2180,7 @@ impl FileManagerApp {
                 "arrow_right",
                 "Adelante (Alt+Derecha)",
                 can_fwd,
-                cx.listener(|this, _, _, cx| this.go_forward(cx)),
+                cx.listener(|app, _, _, cx| app.go_forward(cx)),
             ))
             .child(nav_button(
                 p,
@@ -2124,7 +2188,7 @@ impl FileManagerApp {
                 "arrow_up",
                 "Subir (Alt+Arriba)",
                 can_up,
-                cx.listener(|this, _, _, cx| this.go_up(cx)),
+                cx.listener(|app, _, _, cx| app.go_up(cx)),
             ))
             .child(nav_button(
                 p,
@@ -2132,13 +2196,13 @@ impl FileManagerApp {
                 "arrow_clockwise",
                 "Actualizar (F5)",
                 true,
-                cx.listener(|this, _, _, cx| this.reload_active(cx)),
+                cx.listener(|app, _, _, cx| app.reload_active(cx)),
             ))
             .child(address)
             .child(self.render_searchbox(search_w, cx))
     }
 
-    fn breadcrumbs(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn breadcrumbs(&self, cx: &AppCx) -> Vec<AnyElement> {
         let p = self.palette;
         let path = &self.tab().path;
         let home = places::home_dir();
@@ -2189,9 +2253,9 @@ impl FileManagerApp {
                 .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
-                        this.navigate_to(target.clone(), cx);
+                        app.navigate_to(target.clone(), cx);
                     }),
                 );
             if let Some(icon_name) = icon_name {
@@ -2205,7 +2269,7 @@ impl FileManagerApp {
         out
     }
 
-    fn render_searchbox(&self, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_searchbox(&self, width: f32, cx: &AppCx) -> Stateful<Div> {
         let p = self.palette;
         let tab = self.tab();
         let active = self.search_active;
@@ -2234,8 +2298,8 @@ impl FileManagerApp {
             .child(bounds_probe(probe_cell))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.begin_search(cx);
+                cx.listener(|app, _, _, cx| {
+                    app.begin_search(cx);
                 }),
             )
             .when(active, |el| {
@@ -2286,9 +2350,9 @@ impl FileManagerApp {
                         .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |app, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_search_options_menu(anchor_from(&menu_cell, true), cx);
+                                app.open_search_options_menu(anchor_from(&menu_cell, true), cx);
                             }),
                         )
                         .child(icon("chevron_down", 12., p.icon_muted)),
@@ -2306,9 +2370,9 @@ impl FileManagerApp {
                         .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|app, _, _, cx| {
                                 cx.stop_propagation();
-                                this.clear_search(cx);
+                                app.clear_search(cx);
                             }),
                         )
                         .child(icon("dismiss", 12., p.icon_muted)),
@@ -2317,7 +2381,7 @@ impl FileManagerApp {
             .child(icon("search", 16., p.icon_muted))
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_sidebar(&self, cx: &AppCx) -> Stateful<Div> {
         let p = self.palette;
         let collapsed = self.settings.sidebar_collapsed;
         let width = sidebar_width(self);
@@ -2392,13 +2456,13 @@ impl FileManagerApp {
                         .child(bounds_probe(probe_cell))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
+                            cx.listener(move |app, _, _, cx| app.navigate_to(path.clone(), cx)),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |app, _, _, cx| {
                                 cx.stop_propagation();
-                                this.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
+                                app.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
                             }),
                         )
                         .child(icon(place.icon, 16., icon_color))
@@ -2426,13 +2490,13 @@ impl FileManagerApp {
                 .child(bounds_probe(probe_cell))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
+                    cx.listener(move |app, _, _, cx| app.navigate_to(path.clone(), cx)),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
+                    cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
-                        this.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
+                        app.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
                     }),
                 )
                 .child(icon(place.icon, 16., icon_color))
@@ -2460,9 +2524,9 @@ impl FileManagerApp {
                         .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |app, _, _, cx| {
                                 cx.stop_propagation();
-                                this.unmount_place(eject_path.clone(), can_eject, cx);
+                                app.unmount_place(eject_path.clone(), can_eject, cx);
                             }),
                         )
                         .child(icon("eject", 14., p.icon_muted)),
@@ -2490,7 +2554,7 @@ impl FileManagerApp {
             .hover(|s| s.bg(rgb(p.bg_sidebar_hover)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.toggle_sidebar_collapsed(cx)),
+                cx.listener(|app, _, _, cx| app.toggle_sidebar_collapsed(cx)),
             )
             .child(icon("panel_right", 16., p.icon_muted));
         let footer = div()
@@ -2783,7 +2847,7 @@ impl FileManagerApp {
             .children(children)
     }
 
-    fn render_statusbar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_statusbar(&self, cx: &AppCx) -> Div {
         let p = self.palette;
         let summary = self.status_summary();
         let view_mode = self.tab().view_mode;
@@ -2818,7 +2882,7 @@ impl FileManagerApp {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.set_view_mode(mode, cx)),
+                        cx.listener(move |app, _, _, cx| app.set_view_mode(mode, cx)),
                     )
                     .child(icon(
                         icon_name,
@@ -2888,9 +2952,9 @@ impl FileManagerApp {
                         "status-sort",
                         "Ordenar",
                         sort_bounds,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |app, _, _, cx| {
                             let anchor = anchor_from(&sort_cell, false);
-                            this.open_sort_menu(anchor, cx);
+                            app.open_sort_menu(anchor, cx);
                         }),
                     ))
                     .child(status_menu_button(
@@ -2898,9 +2962,9 @@ impl FileManagerApp {
                         "status-view",
                         "Ver",
                         view_bounds,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |app, _, _, cx| {
                             let anchor = anchor_from(&view_cell, false);
-                            this.open_view_menu(anchor, cx);
+                            app.open_view_menu(anchor, cx);
                         }),
                     ))
                     .child(
@@ -2919,9 +2983,9 @@ impl FileManagerApp {
                             .active(|s| s.bg(rgb(p.bg_button_pressed)))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |app, _, _, cx| {
                                     let anchor = anchor_from(&more_cell, true);
-                                    this.open_more_menu(anchor, cx);
+                                    app.open_more_menu(anchor, cx);
                                 }),
                             )
                             .child(bounds_probe(more_bounds))
@@ -3603,14 +3667,34 @@ impl FileManagerApp {
         let viewport = window.viewport_size();
         let max_h = (f32::from(viewport.height) - 8.0).max(120.0);
         let mut out: Vec<AnyElement> = Vec::new();
+        let mut root_layout: Option<(f32, f32, f32, Vec<(usize, f32)>)> = None;
         for (mi, menu) in self.menus.iter().enumerate() {
             let top = menu_has_top_row(menu);
             let (width, height) = menu_size(menu);
             let eff_h = height.min(max_h);
-            let pos = menu.resolved_position(viewport, size(px(width), px(eff_h)));
-            let menu_x = f32::from(pos.x);
-            let menu_y = f32::from(pos.y);
+            let (pos, menu_x, menu_y) = if mi == 0 {
+                let pos = menu.resolved_position(viewport, size(px(width), px(eff_h)));
+                (pos, f32::from(pos.x), f32::from(pos.y))
+            } else if let Some((root_x, root_y, root_w, tops)) = &root_layout {
+                let parent_top = menu
+                    .parent_ix
+                    .and_then(|pix| tops.iter().find(|(ix, _)| *ix == pix).map(|(_, top)| *top))
+                    .unwrap_or(*root_y);
+                let mut x = root_x + root_w;
+                if x + width > f32::from(viewport.width) - 4.0 && root_x - width - 4.0 >= 4.0 {
+                    x = root_x - width - 4.0;
+                }
+                let max_x = (f32::from(viewport.width) - width - 4.0).max(4.0);
+                let max_y = (f32::from(viewport.height) - eff_h - 4.0).max(4.0);
+                let x = x.clamp(4.0, max_x);
+                let y = parent_top.clamp(4.0, max_y);
+                (point(px(x), px(y)), x, y)
+            } else {
+                let pos = menu.resolved_position(viewport, size(px(width), px(eff_h)));
+                (pos, f32::from(pos.x), f32::from(pos.y))
+            };
             let mut children: Vec<AnyElement> = Vec::new();
+            let mut item_tops: Vec<(usize, f32)> = Vec::new();
             let mut item_top = menu_y + MENU_PAD + if top { MENU_TOP_ROW_H } else { 0.0 };
             if top {
                 let mut row = div()
@@ -3801,7 +3885,11 @@ impl FileManagerApp {
                     row = row.child(icon("chevron_right", 12., p.text_secondary));
                 }
                 children.push(row.into_any_element());
+                item_tops.push((ix, item_top));
                 item_top += MENU_ITEM_H;
+            }
+            if mi == 0 {
+                root_layout = Some((menu_x, menu_y, width, item_tops));
             }
             let scrollable = height > max_h;
             let inner = div()
@@ -4110,6 +4198,23 @@ impl Render for FileManagerApp {
             None
         };
         self.request_preview(preview_target.as_deref(), cx);
+        let app_weak = cx.entity().downgrade();
+        let titlebar_view = window.use_keyed_state("titlebar-view", cx, {
+            let weak = app_weak.clone();
+            move |_, _| TitlebarView { app: weak.clone() }
+        });
+        let addressbar_view = window.use_keyed_state("addressbar-view", cx, {
+            let weak = app_weak.clone();
+            move |_, _| AddressbarView { app: weak.clone() }
+        });
+        let sidebar_view = window.use_keyed_state("sidebar-view", cx, {
+            let weak = app_weak.clone();
+            move |_, _| SidebarView { app: weak.clone() }
+        });
+        let statusbar_view = window.use_keyed_state("statusbar-view", cx, {
+            let weak = app_weak.clone();
+            move |_, _| StatusbarView { app: weak.clone() }
+        });
         let p = self.palette;
         let radius = if self.composited { px(8.) } else { px(0.) };
         div()
@@ -4149,17 +4254,17 @@ impl Render for FileManagerApp {
             .font_family("Selawik")
             .text_xs()
             .text_color(rgb(p.text))
-            .child(self.render_titlebar(window, cx))
-            .child(self.render_addressbar(window, cx))
+            .child(titlebar_view)
+            .child(addressbar_view)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_sidebar(cx))
+                    .child(sidebar_view)
                     .child(self.render_content(window, cx)),
             )
-            .child(self.render_statusbar(cx))
+            .child(statusbar_view)
             .when_some(self.properties.as_ref(), |el, props| {
                 el.child(self.render_properties(props, cx))
             })
