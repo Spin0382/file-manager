@@ -5985,10 +5985,10 @@ mod tests {
         assert_eq!(ViewMode::Details.row_height(), ROW_HEIGHT);
         assert_eq!(ViewMode::Details.columns(800.0), 1);
         assert_eq!(ViewMode::List.columns(800.0), 1);
-        assert_eq!(ViewMode::LargeIcons.columns(208.0), 2);
+        assert_eq!(ViewMode::LargeIcons.columns(240.0), 2);
         assert_eq!(ViewMode::LargeIcons.columns(10.0), 1);
-        assert_eq!(ViewMode::MediumIcons.columns(168.0), 2);
-        assert_eq!(ViewMode::SmallIcons.columns(128.0), 2);
+        assert_eq!(ViewMode::MediumIcons.columns(192.0), 2);
+        assert_eq!(ViewMode::SmallIcons.columns(160.0), 2);
     }
 
     #[::core::prelude::v1::test]
