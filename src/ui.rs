@@ -355,6 +355,13 @@ fn menu_has_top_row(menu: &Menu) -> bool {
     menu.items.iter().any(|item| is_quick_action(&item.action))
 }
 
+struct MenuLayout {
+    x: f32,
+    y: f32,
+    width: f32,
+    item_tops: Vec<(usize, f32)>,
+}
+
 fn menu_size(menu: &Menu) -> (f32, f32) {
     let top = menu_has_top_row(menu);
     let mut width: f32 = if top {
@@ -3667,7 +3674,7 @@ impl FileManagerApp {
         let viewport = window.viewport_size();
         let max_h = (f32::from(viewport.height) - 8.0).max(120.0);
         let mut out: Vec<AnyElement> = Vec::new();
-        let mut root_layout: Option<(f32, f32, f32, Vec<(usize, f32)>)> = None;
+        let mut root_layout: Option<MenuLayout> = None;
         for (mi, menu) in self.menus.iter().enumerate() {
             let top = menu_has_top_row(menu);
             let (width, height) = menu_size(menu);
@@ -3675,14 +3682,19 @@ impl FileManagerApp {
             let (pos, menu_x, menu_y) = if mi == 0 {
                 let pos = menu.resolved_position(viewport, size(px(width), px(eff_h)));
                 (pos, f32::from(pos.x), f32::from(pos.y))
-            } else if let Some((root_x, root_y, root_w, tops)) = &root_layout {
+            } else if let Some(root) = &root_layout {
                 let parent_top = menu
                     .parent_ix
-                    .and_then(|pix| tops.iter().find(|(ix, _)| *ix == pix).map(|(_, top)| *top))
-                    .unwrap_or(*root_y);
-                let mut x = root_x + root_w;
-                if x + width > f32::from(viewport.width) - 4.0 && root_x - width - 4.0 >= 4.0 {
-                    x = root_x - width - 4.0;
+                    .and_then(|pix| {
+                        root.item_tops
+                            .iter()
+                            .find(|(ix, _)| *ix == pix)
+                            .map(|(_, top)| *top)
+                    })
+                    .unwrap_or(root.y);
+                let mut x = root.x + root.width;
+                if x + width > f32::from(viewport.width) - 4.0 && root.x - width - 4.0 >= 4.0 {
+                    x = root.x - width - 4.0;
                 }
                 let max_x = (f32::from(viewport.width) - width - 4.0).max(4.0);
                 let max_y = (f32::from(viewport.height) - eff_h - 4.0).max(4.0);
@@ -3889,7 +3901,12 @@ impl FileManagerApp {
                 item_top += MENU_ITEM_H;
             }
             if mi == 0 {
-                root_layout = Some((menu_x, menu_y, width, item_tops));
+                root_layout = Some(MenuLayout {
+                    x: menu_x,
+                    y: menu_y,
+                    width,
+                    item_tops,
+                });
             }
             let scrollable = height > max_h;
             let inner = div()
