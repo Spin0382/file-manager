@@ -1668,7 +1668,7 @@ impl Render for ScrollbarView {
                                     cx.background_executor()
                                         .timer(Duration::from_millis(16))
                                         .await;
-                                    let _ = cx.update(|cx| {
+                                    cx.update(|cx| {
                                         let mut state = drag.borrow_mut();
                                         let Some(drag) = state.as_mut() else {
                                             return;
