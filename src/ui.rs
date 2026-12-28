@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 const TITLEBAR_H: f32 = 40.0;
 const ADDRESSBAR_H: f32 = 48.0;
@@ -843,9 +844,73 @@ impl AppCx {
     }
 }
 
+struct HoverState {
+    hovered: RefCell<Option<(usize, WeakEntity<RowView>)>>,
+}
+
+fn clear_hover(hover: &HoverState, cx: &mut App) {
+    if let Some((_, row)) = hover.hovered.borrow_mut().take() {
+        let _ = row.update(cx, |_, cx| cx.notify());
+    }
+}
+
 struct RowView {
     app: WeakEntity<FileManagerApp>,
     visible_ix: usize,
+    hover: Rc<HoverState>,
+    hover_gen: u64,
+}
+
+impl RowView {
+    fn on_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        self.hover_gen = self.hover_gen.wrapping_add(1);
+        let generation = self.hover_gen;
+        let ix = self.visible_ix;
+        if !hovered {
+            let was = self
+                .hover
+                .hovered
+                .borrow()
+                .as_ref()
+                .is_some_and(|(hix, _)| *hix == ix);
+            if was {
+                *self.hover.hovered.borrow_mut() = None;
+                cx.notify();
+            }
+            return;
+        }
+        if self
+            .hover
+            .hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(hix, _)| *hix == ix)
+        {
+            return;
+        }
+        let hover = self.hover.clone();
+        let row_weak = cx.entity().downgrade();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            let _ = this.update(cx, |row_state, cx| {
+                if row_state.hover_gen != generation {
+                    return;
+                }
+                let prev = hover.hovered.borrow().clone();
+                if prev.as_ref().is_some_and(|(pix, _)| *pix == ix) {
+                    return;
+                }
+                *hover.hovered.borrow_mut() = Some((ix, row_weak.clone()));
+                if let Some((_, prev_row)) = prev {
+                    let _ = prev_row.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            });
+        });
+        task.detach();
+    }
 }
 
 impl Render for RowView {
@@ -858,20 +923,37 @@ impl Render for RowView {
         };
         let ix = self.visible_ix;
         let focused = window.is_window_active();
+        let hovered = self
+            .hover
+            .hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(hix, _)| *hix == ix);
+        let row_weak = cx.entity().downgrade();
         app_entity.read_with(cx, |app, _| {
             let view_mode = app.tab().view_mode;
             let width = list_viewport_width(app, window);
             match view_mode {
                 ViewMode::Details => app
-                    .render_row(ix, focused, width, &row_cx)
+                    .render_row(ix, focused, width, hovered, &row_cx, row_weak.clone())
                     .into_any_element(),
-                ViewMode::List => app.render_list_row(ix, focused, &row_cx).into_any_element(),
+                ViewMode::List => app
+                    .render_list_row(ix, focused, hovered, &row_cx, row_weak.clone())
+                    .into_any_element(),
                 _ => {
                     let columns = view_mode.columns(width).max(1);
                     let (_, cell_h) = icon_cell_size(view_mode);
                     let cell_w = width / columns as f32;
-                    app.render_icon_cell(ix, cell_w, cell_h, focused, &row_cx)
-                        .into_any_element()
+                    app.render_icon_cell(
+                        ix,
+                        cell_w,
+                        cell_h,
+                        focused,
+                        hovered,
+                        &row_cx,
+                        row_weak.clone(),
+                    )
+                    .into_any_element()
                 }
             }
         })
@@ -965,6 +1047,7 @@ fn list_viewport_width(app: &FileManagerApp, window: &Window) -> f32 {
 fn row_view(
     rows: &Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     app: &WeakEntity<FileManagerApp>,
+    hover: &Rc<HoverState>,
     cx: &mut App,
     visible_ix: usize,
 ) -> Entity<RowView> {
@@ -975,6 +1058,8 @@ fn row_view(
     let view = cx.new(|_| RowView {
         app: app.clone(),
         visible_ix,
+        hover: hover.clone(),
+        hover_gen: 0,
     });
     rows.insert(visible_ix, view.clone());
     if rows.len() > 512 {
@@ -988,6 +1073,7 @@ struct FileList {
     list_key: Option<(usize, u32)>,
     last_thumbs: Vec<PathBuf>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
+    hover: Rc<HoverState>,
 }
 
 impl FileList {
@@ -997,6 +1083,9 @@ impl FileList {
             list_key: None,
             last_thumbs: Vec::new(),
             rows: Rc::new(RefCell::new(HashMap::new())),
+            hover: Rc::new(HoverState {
+                hovered: RefCell::new(None),
+            }),
         }
     }
 
@@ -1193,9 +1282,11 @@ impl Render for FileList {
             len
         };
         let key = (total_rows, row_h.to_bits());
+        let mut clear_hover_needed = false;
         if self.list_key != Some(key) {
             list_state.reset_with_uniform_height(total_rows, px(row_h));
             self.list_key = Some(key);
+            clear_hover_needed = true;
         }
         if let Some(ix) = app.tab().pending_reveal.take() {
             let row = if view_mode.is_icons() {
@@ -1204,6 +1295,7 @@ impl Render for FileList {
                 ix
             };
             list_state.scroll_to_reveal_item(row);
+            clear_hover_needed = true;
         }
         let mut thumb_paths: Vec<PathBuf> = Vec::new();
         if app.settings.previews && view_mode.is_icons() && len > 0 {
@@ -1230,14 +1322,18 @@ impl Render for FileList {
                 .app
                 .update(cx, |app, cx| app.request_thumbs(&thumb_paths, cx));
         }
+        if clear_hover_needed {
+            clear_hover(&self.hover, cx);
+        }
         let app_weak = self.app.clone();
         let rows = self.rows.clone();
+        let hover = self.hover.clone();
         let list_view = keyed_view(window, cx, "list-view", || {
-            ListView::new(app_weak.clone(), rows.clone())
+            ListView::new(app_weak.clone(), rows.clone(), hover.clone())
         });
         let list_weak = list_view.downgrade();
         let scrollbar_view = keyed_view(window, cx, "scrollbar-view", || {
-            ScrollbarView::new(app_weak.clone(), list_weak.clone())
+            ScrollbarView::new(app_weak.clone(), list_weak.clone(), hover.clone())
         });
         let body = div()
             .relative()
@@ -1305,14 +1401,16 @@ impl Render for FileList {
 struct ListView {
     app: WeakEntity<FileManagerApp>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
+    hover: Rc<HoverState>,
 }
 
 impl ListView {
     fn new(
         app: WeakEntity<FileManagerApp>,
         rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
+        hover: Rc<HoverState>,
     ) -> Self {
-        Self { app, rows }
+        Self { app, rows, hover }
     }
 }
 
@@ -1332,6 +1430,11 @@ impl Render for ListView {
         };
         let app = self.app.clone();
         let rows = self.rows.clone();
+        let hover = self.hover.clone();
+        let hover_for_scroll = self.hover.clone();
+        list_state.set_scroll_handler(move |_event, _window, cx| {
+            clear_hover(&hover_for_scroll, cx);
+        });
         div()
             .flex()
             .flex_1()
@@ -1361,7 +1464,7 @@ impl Render for ListView {
                         let mut cells: Vec<AnyElement> =
                             Vec::with_capacity(end.saturating_sub(start));
                         for ix in start..end {
-                            cells.push(row_view(&rows, &app, cx, ix).into_any_element());
+                            cells.push(row_view(&rows, &app, &hover, cx, ix).into_any_element());
                         }
                         div()
                             .flex()
@@ -1371,7 +1474,7 @@ impl Render for ListView {
                             .children(cells)
                             .into_any_element()
                     } else {
-                        row_view(&rows, &app, cx, row_ix).into_any_element()
+                        row_view(&rows, &app, &hover, cx, row_ix).into_any_element()
                     }
                 })
                 .flex_1()
@@ -1389,14 +1492,20 @@ struct ScrollbarDragState {
 struct ScrollbarView {
     app: WeakEntity<FileManagerApp>,
     list_view: WeakEntity<ListView>,
+    hover: Rc<HoverState>,
     drag: Rc<RefCell<Option<ScrollbarDragState>>>,
 }
 
 impl ScrollbarView {
-    fn new(app: WeakEntity<FileManagerApp>, list_view: WeakEntity<ListView>) -> Self {
+    fn new(
+        app: WeakEntity<FileManagerApp>,
+        list_view: WeakEntity<ListView>,
+        hover: Rc<HoverState>,
+    ) -> Self {
         Self {
             app,
             list_view,
+            hover,
             drag: Rc::new(RefCell::new(None)),
         }
     }
@@ -1458,6 +1567,7 @@ impl Render for ScrollbarView {
         let drag = self.drag.clone();
         let sb_weak = cx.entity().downgrade();
         let lv_weak = self.list_view.clone();
+        let hover_weak = self.hover.clone();
         let list_for_canvas = list_state.clone();
         let canvas_el = canvas(
             |_, _, _| (),
@@ -1472,6 +1582,8 @@ impl Render for ScrollbarView {
                 let lv_down = lv_weak.clone();
                 let lv_move = lv_weak.clone();
                 let lv_up = lv_weak.clone();
+                let hover_down = hover_weak.clone();
+                let hover_move = hover_weak.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Bubble
                         || event.button != MouseButton::Left
@@ -1494,6 +1606,7 @@ impl Render for ScrollbarView {
                         let ratio = (((y - track_top) - thumb_h / 2.0) / travel).clamp(0.0, 1.0);
                         let target = ratio * max_offset;
                         list.set_offset_from_scrollbar(point(px(0.), px(-target)));
+                        clear_hover(&hover_down, cx);
                     } else {
                         return;
                     }
@@ -1523,6 +1636,7 @@ impl Render for ScrollbarView {
                     let ratio = ((y - grab_offset - track_top) / travel).clamp(0.0, 1.0);
                     let target = ratio * max_offset;
                     list.set_offset_from_scrollbar(point(px(0.), px(-target)));
+                    clear_hover(&hover_move, cx);
                     if let Some(sb) = sb.upgrade() {
                         sb.update(cx, |_, cx| cx.notify());
                     }
@@ -1590,7 +1704,9 @@ impl FileManagerApp {
         cell_w: f32,
         cell_h: f32,
         focused: bool,
+        hovered: bool,
         cx: &AppCx,
+        row: WeakEntity<RowView>,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1647,7 +1763,12 @@ impl FileManagerApp {
                     p.border_subtle
                 }))
             })
-            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
+            .on_hover(move |hovered: &bool, _window, cx| {
+                if let Some(row) = row.upgrade() {
+                    row.update(cx, |row, cx| row.on_hover(*hovered, cx));
+                }
+            })
             .when(cut, |el| el.opacity(0.5))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1677,7 +1798,14 @@ impl FileManagerApp {
             })
     }
 
-    fn render_list_row(&self, visible_ix: usize, focused: bool, cx: &AppCx) -> Stateful<Div> {
+    fn render_list_row(
+        &self,
+        visible_ix: usize,
+        focused: bool,
+        hovered: bool,
+        cx: &AppCx,
+        row: WeakEntity<RowView>,
+    ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return div().id(("list-row", visible_ix));
@@ -1715,7 +1843,12 @@ impl FileManagerApp {
             .h(px(self.tab().view_mode.row_height()))
             .w_full()
             .flex_none()
-            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
+            .on_hover(move |hovered: &bool, _window, cx| {
+                if let Some(row) = row.upgrade() {
+                    row.update(cx, |row, cx| row.on_hover(*hovered, cx));
+                }
+            })
             .when(cut, |el| el.opacity(0.5))
             .when(selected, |el| {
                 el.child(
@@ -1793,7 +1926,9 @@ impl FileManagerApp {
         visible_ix: usize,
         focused: bool,
         list_w: f32,
+        hovered: bool,
         cx: &AppCx,
+        row: WeakEntity<RowView>,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1836,7 +1971,12 @@ impl FileManagerApp {
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex_none()
-            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
+            .on_hover(move |hovered: &bool, _window, cx| {
+                if let Some(row) = row.upgrade() {
+                    row.update(cx, |row, cx| row.on_hover(*hovered, cx));
+                }
+            })
             .when(cut, |el| el.opacity(0.5))
             .when(selected, |el| {
                 el.child(
