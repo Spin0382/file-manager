@@ -1,11 +1,13 @@
 use crate::app::{
     ConfirmDialog, ConflictDialog, FileManagerApp, Menu, MenuAction, MenuAnchor, OpenWithState,
-    PropertiesState, PropertiesTab, ROW_HEIGHT, RenameState, Tab, ViewMode, is_quick_action,
+    PropertiesState, PropertiesTab, ROW_HEIGHT, RenameState, Tab, ThemeChoice, ThumbState,
+    ViewMode, is_quick_action,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::ConflictPolicy;
 use crate::places::{self, PlaceKind};
 use crate::theme::Palette;
+use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::Cell;
@@ -17,9 +19,11 @@ const ADDRESSBAR_H: f32 = 48.0;
 const LIST_HEADER_H: f32 = 28.0;
 const STATUSBAR_H: f32 = 28.0;
 const CHROME_H: f32 = TITLEBAR_H + ADDRESSBAR_H + STATUSBAR_H;
-const SIDEBAR_W: f32 = 240.0;
 const SIDEBAR_MIN_W: f32 = 160.0;
 const SIDEBAR_MAX_W: f32 = 360.0;
+const SIDEBAR_RAIL_W: f32 = 48.0;
+const SETTINGS_W: f32 = 480.0;
+const SLIDER_W: f32 = 180.0;
 const SCROLLBAR_GUTTER: f32 = 14.0;
 const ICON_LARGE_CELL: f32 = 120.0;
 const ICON_LARGE_H: f32 = 132.0;
@@ -76,10 +80,14 @@ impl Render for TooltipView {
     }
 }
 
-fn tooltip(text: &'static str, p: Palette) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+fn tooltip(
+    text: impl Into<SharedString>,
+    p: Palette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
     move |_, cx| {
         cx.new(|_| TooltipView {
-            text: SharedString::from(text),
+            text: text.clone(),
             palette: p,
         })
         .into()
@@ -173,8 +181,14 @@ fn icon_glyph_size(mode: ViewMode) -> f32 {
     }
 }
 
-fn sidebar_width(_app: &FileManagerApp) -> f32 {
-    SIDEBAR_W.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+fn sidebar_width(app: &FileManagerApp) -> f32 {
+    if app.settings.sidebar_collapsed {
+        SIDEBAR_RAIL_W
+    } else {
+        app.settings
+            .sidebar_width
+            .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+    }
 }
 
 fn format_size_es(bytes: u64) -> String {
@@ -688,6 +702,106 @@ fn status_menu_button(
         .child(icon("chevron_down", 10., p.icon_muted))
 }
 
+#[derive(Clone)]
+struct SidebarDrag;
+
+#[derive(Clone)]
+struct SliderDrag {
+    bounds: BoundsCell,
+}
+
+fn settings_toggle(
+    p: Palette,
+    id: impl Into<ElementId>,
+    checked: bool,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .w(px(36.))
+        .h(px(20.))
+        .flex_none()
+        .rounded(px(10.))
+        .bg(rgb(if checked { p.accent_fill } else { p.bg_input }))
+        .border_1()
+        .border_color(rgb(if checked {
+            p.accent_fill
+        } else {
+            p.border_strong
+        }))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, on_down)
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .left(px(if checked { 18. } else { 2. }))
+                .size(px(14.))
+                .rounded(px(7.))
+                .bg(rgb(if checked {
+                    p.accent_text
+                } else {
+                    p.text_secondary
+                })),
+        )
+}
+
+fn settings_segment(
+    p: Palette,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    selected: bool,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.))
+        .px(px(10.))
+        .flex_none()
+        .rounded(px(4.))
+        .text_xs()
+        .cursor_pointer()
+        .when(selected, |el| {
+            el.bg(rgb(p.accent_fill)).text_color(rgb(p.accent_text))
+        })
+        .when(!selected, |el| {
+            el.bg(rgb(p.bg_input))
+                .border_1()
+                .border_color(rgb(p.border_strong))
+                .text_color(rgb(p.text))
+                .hover(|s| s.bg(rgb(p.bg_button_hover)))
+        })
+        .on_mouse_down(MouseButton::Left, on_down)
+        .child(label)
+}
+
+fn settings_row(p: Palette, label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .h(px(36.))
+        .child(div().text_sm().text_color(rgb(p.text)).child(label))
+        .child(control)
+}
+
+fn settings_section_title(p: Palette, title: &'static str) -> Div {
+    div()
+        .pt(px(10.))
+        .pb(px(2.))
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(p.text))
+        .child(title)
+}
+
 struct ScrollDrag {
     scroll: ScrollHandle,
     track_top: f32,
@@ -700,6 +814,7 @@ struct ScrollDrag {
 struct FileList {
     app: WeakEntity<FileManagerApp>,
     last_offset: f32,
+    last_thumbs: Vec<PathBuf>,
 }
 
 impl FileList {
@@ -707,6 +822,7 @@ impl FileList {
         Self {
             app,
             last_offset: 0.0,
+            last_thumbs: Vec::new(),
         }
     }
 
@@ -854,7 +970,22 @@ impl FileList {
             entry.name.clone()
         };
         let glyph = icon_glyph_size(app.tab().view_mode);
-        let icon_element = file_icon_sized(entry, p, glyph);
+        let thumb = if app.settings.previews && thumbs::is_image(&entry.path) {
+            match app.thumbs.get(&entry.path) {
+                Some(ThumbState::Ready(image)) => Some(image.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let icon_element = match thumb {
+            Some(image) => img(image)
+                .w(px(glyph))
+                .h(px(glyph))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => file_icon_sized(entry, p, glyph),
+        };
         let sel_bg = if focused {
             p.bg_selected
         } else {
@@ -1279,6 +1410,8 @@ impl Render for FileList {
         let top = first_row as f32 * row_h;
         let bottom = (total_rows - end_row) as f32 * row_h;
         let filler = (viewport_h - content_h).max(0.0);
+        let previews_on = app.settings.previews;
+        let mut thumb_paths: Vec<PathBuf> = Vec::new();
         let mut rows: Vec<AnyElement> = Vec::new();
         if view_mode.is_icons() {
             for row in first_row..end_row {
@@ -1286,6 +1419,12 @@ impl Render for FileList {
                 let end = (start + columns).min(len);
                 let mut cells: Vec<AnyElement> = Vec::new();
                 for ix in start..end {
+                    if previews_on {
+                        let entry = &app.tab().entries[app.tab().visible[ix]];
+                        if thumbs::is_image(&entry.path) {
+                            thumb_paths.push(entry.path.clone());
+                        }
+                    }
                     cells.push(
                         self.render_icon_cell(app, ix, cell_w, cell_h, focused, cx)
                             .into_any_element(),
@@ -1346,6 +1485,12 @@ impl Render for FileList {
         } else {
             None
         };
+        if thumb_paths != self.last_thumbs {
+            self.last_thumbs = thumb_paths.clone();
+            let _ = self
+                .app
+                .update(cx, |app, cx| app.request_thumbs(&thumb_paths, cx));
+        }
         let body = div()
             .relative()
             .flex()
@@ -2066,6 +2211,8 @@ impl FileManagerApp {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
+        let collapsed = self.settings.sidebar_collapsed;
+        let width = sidebar_width(self);
         let current = self.tab().path.clone();
         let mut order: Vec<(usize, bool)> = Vec::new();
         for (ix, place) in self.places.iter().enumerate() {
@@ -2090,106 +2237,199 @@ impl FileManagerApp {
                 sep = false;
             }
         }
+        let mut children: Vec<AnyElement> = Vec::new();
+        for (ix, sep) in order {
+            let place = &self.places[ix];
+            let active = current == place.path;
+            let path = place.path.clone();
+            let is_mount = place.kind == PlaceKind::Mount;
+            let can_eject = place.can_eject;
+            let can_unmount = place.can_unmount;
+            let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+            let probe_cell = cell.clone();
+            let menu_cell = cell.clone();
+            if sep {
+                children.push(
+                    div()
+                        .h(px(1.))
+                        .mx(px(12.))
+                        .my(px(4.))
+                        .flex_none()
+                        .bg(rgb(p.separator))
+                        .into_any_element(),
+                );
+            }
+            let icon_color = place_icon_color(place.icon, p);
+            if collapsed {
+                let label = place_label(&place.label);
+                children.push(
+                    div()
+                        .id(("place", ix))
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(36.))
+                        .mx(px(6.))
+                        .my(px(1.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .tooltip(tooltip(label, p))
+                        .when(active, |el| {
+                            el.bg(rgb(p.bg_sidebar_selected))
+                                .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                        })
+                        .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
+                        .cursor_pointer()
+                        .child(bounds_probe(probe_cell))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
+                            }),
+                        )
+                        .child(icon(place.icon, 16., icon_color))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let mut row = div()
+                .id(("place", ix))
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(32.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex_none()
+                .rounded(px(4.))
+                .when(active, |el| {
+                    el.bg(rgb(p.bg_sidebar_selected))
+                        .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                })
+                .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
+                .cursor_pointer()
+                .child(bounds_probe(probe_cell))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
+                    }),
+                )
+                .child(icon(place.icon, 16., icon_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(place_label(&place.label)),
+                );
+            if is_mount && (can_eject || can_unmount) {
+                let eject_path = place.path.clone();
+                row = row.child(
+                    div()
+                        .id(("place-eject", ix))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .tooltip(tooltip(if can_eject { "Expulsar" } else { "Desmontar" }, p))
+                        .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.unmount_place(eject_path.clone(), can_eject, cx);
+                            }),
+                        )
+                        .child(icon("eject", 14., p.icon_muted)),
+                );
+            }
+            children.push(row.into_any_element());
+        }
+        let toggle = div()
+            .id("sidebar-toggle")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .flex_none()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .tooltip(tooltip(
+                if collapsed {
+                    "Expandir barra lateral"
+                } else {
+                    "Contraer barra lateral"
+                },
+                p,
+            ))
+            .hover(|s| s.bg(rgb(p.bg_sidebar_hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.toggle_sidebar_collapsed(cx)),
+            )
+            .child(icon("panel_right", 16., p.icon_muted));
+        let footer = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .pt(px(4.))
+            .when(collapsed, |el| el.justify_center())
+            .when(!collapsed, |el| el.justify_end().px(px(8.)))
+            .child(toggle);
         div()
             .id("sidebar")
+            .relative()
             .flex()
             .flex_col()
-            .w(px(SIDEBAR_W))
+            .w(px(width))
             .flex_none()
             .h_full()
             .bg(rgb(p.bg_sidebar))
             .border_r_1()
             .border_color(rgb(p.border_subtle))
             .py(px(4.))
-            .overflow_y_scroll()
-            .children(order.into_iter().flat_map(|(ix, sep)| {
-                let place = &self.places[ix];
-                let active = current == place.path;
-                let path = place.path.clone();
-                let is_mount = place.kind == PlaceKind::Mount;
-                let can_eject = place.can_eject;
-                let can_unmount = place.can_unmount;
-                let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
-                let probe_cell = cell.clone();
-                let menu_cell = cell.clone();
-                let mut items: Vec<AnyElement> = Vec::new();
-                if sep {
-                    items.push(
-                        div()
-                            .h(px(1.))
-                            .mx(px(12.))
-                            .my(px(4.))
-                            .flex_none()
-                            .bg(rgb(p.separator))
-                            .into_any_element(),
-                    );
-                }
-                let icon_color = place_icon_color(place.icon, p);
-                let mut row = div()
-                    .id(("place", ix))
-                    .relative()
+            .child(
+                div()
+                    .id("sidebar-list")
                     .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(32.))
-                    .mx(px(4.))
-                    .px(px(8.))
-                    .flex_none()
-                    .rounded(px(4.))
-                    .when(active, |el| {
-                        el.bg(rgb(p.bg_sidebar_selected))
-                            .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
-                    })
-                    .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
-                    .cursor_pointer()
-                    .child(bounds_probe(probe_cell))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
-                        }),
-                    )
-                    .child(icon(place.icon, 16., icon_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(place_label(&place.label)),
-                    );
-                if is_mount && (can_eject || can_unmount) {
-                    let eject_path = place.path.clone();
-                    row = row.child(
-                        div()
-                            .id(("place-eject", ix))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.))
-                            .flex_none()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .tooltip(tooltip(if can_eject { "Expulsar" } else { "Desmontar" }, p))
-                            .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.unmount_place(eject_path.clone(), can_eject, cx);
-                                }),
-                            )
-                            .child(icon("eject", 14., p.icon_muted)),
-                    );
-                }
-                items.push(row.into_any_element());
-                items
-            }))
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(children),
+            )
+            .child(footer)
+            .when(!collapsed, |el| {
+                el.child(
+                    div()
+                        .id("sidebar-resize")
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .w(px(5.))
+                        .h_full()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .hover(|s| s.bg(rgb(p.border_strong)))
+                        .on_drag(SidebarDrag, |_, _, _, cx| cx.new(|_| EmptyView)),
+                )
+            })
     }
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -2366,6 +2606,19 @@ impl FileManagerApp {
             } else {
                 format_size_es(entry.size)
             };
+            let preview = self
+                .preview_image
+                .as_ref()
+                .filter(|(path, _)| *path == entry.path)
+                .map(|(_, image)| image.clone());
+            let preview_box = match preview {
+                Some(image) => img(image)
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                None => file_icon_sized(entry, p, 64.),
+            };
             children.push(
                 div()
                     .flex()
@@ -2379,10 +2632,11 @@ impl FileManagerApp {
                             .items_center()
                             .justify_center()
                             .w_full()
-                            .h(px(160.))
+                            .h(px(200.))
                             .rounded(px(4.))
                             .bg(rgb(p.bg_row_hover))
-                            .child(file_icon_sized(entry, p, 64.)),
+                            .overflow_hidden()
+                            .child(preview_box),
                     )
                     .child(
                         div()
@@ -3230,215 +3484,508 @@ impl FileManagerApp {
         )
     }
 
-    fn render_menu(
-        &self,
-        menu: &Menu,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_menus(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = self.palette;
-        let top = menu_has_top_row(menu);
-        let (width, height) = menu_size(menu);
-        let pos = menu.resolved_position(window.viewport_size(), size(px(width), px(height)));
-        let menu_x = f32::from(pos.x);
-        let menu_y = f32::from(pos.y);
-        let mut children: Vec<AnyElement> = Vec::new();
-        let mut item_top = menu_y + MENU_PAD + if top { MENU_TOP_ROW_H } else { 0.0 };
-        if top {
-            let mut row = div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(56.))
-                .my(px(2.))
-                .px(px(4.));
-            for action in [
-                MenuAction::Cut,
-                MenuAction::Copy,
-                MenuAction::Rename,
-                MenuAction::Share,
-                MenuAction::Delete,
-            ] {
-                let Some((icon_name, label)) = quick_action_meta(&action) else {
-                    continue;
-                };
-                let item = menu
-                    .items
-                    .iter()
-                    .find(|it| same_action(&it.action, &action));
-                let enabled = item.map(|it| it.enabled).unwrap_or(false);
-                let act = item.map(|it| it.action.clone());
-                let mut btn = div()
-                    .id(SharedString::from(format!("quick-{label}")))
+        let viewport = window.viewport_size();
+        let max_h = (f32::from(viewport.height) - 8.0).max(120.0);
+        let mut out: Vec<AnyElement> = Vec::new();
+        for (mi, menu) in self.menus.iter().enumerate() {
+            let top = menu_has_top_row(menu);
+            let (width, height) = menu_size(menu);
+            let eff_h = height.min(max_h);
+            let pos = menu.resolved_position(viewport, size(px(width), px(eff_h)));
+            let menu_x = f32::from(pos.x);
+            let menu_y = f32::from(pos.y);
+            let mut children: Vec<AnyElement> = Vec::new();
+            let mut item_top = menu_y + MENU_PAD + if top { MENU_TOP_ROW_H } else { 0.0 };
+            if top {
+                let mut row = div()
                     .flex()
-                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(4.))
-                    .w(px(quick_button_width(label)))
                     .h(px(56.))
-                    .flex_none()
-                    .rounded(px(4.))
-                    .text_color(rgb(if enabled { p.text } else { p.text_disabled }))
-                    .child(icon(
-                        icon_name,
-                        20.,
-                        if enabled { p.icon } else { p.text_disabled },
-                    ))
-                    .child(div().whitespace_nowrap().child(label));
-                if enabled && let Some(act) = act {
-                    btn = btn
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.bg_menu_hover)))
-                        .active(|s| s.bg(rgb(p.bg_menu_pressed)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.menu = None;
-                                this.perform_action(act.clone(), window, cx);
-                            }),
-                        );
-                }
-                row = row.child(btn);
-            }
-            children.push(row.into_any_element());
-            children.push(
-                div()
-                    .h(px(1.))
-                    .mx(px(8.))
                     .my(px(2.))
-                    .flex_none()
-                    .bg(rgb(p.border_menu))
-                    .into_any_element(),
-            );
-        }
-        let mut count = 0;
-        for (ix, item) in menu.items.iter().enumerate() {
-            if top && is_quick_action(&item.action) {
-                continue;
-            }
-            if item.separator_before && count > 0 {
+                    .px(px(4.));
+                for action in [
+                    MenuAction::Cut,
+                    MenuAction::Copy,
+                    MenuAction::Rename,
+                    MenuAction::Share,
+                    MenuAction::Delete,
+                ] {
+                    let Some((icon_name, label)) = quick_action_meta(&action) else {
+                        continue;
+                    };
+                    let item = menu
+                        .items
+                        .iter()
+                        .find(|it| same_action(&it.action, &action));
+                    let enabled = item.map(|it| it.enabled).unwrap_or(false);
+                    let act = item.map(|it| it.action.clone());
+                    let mut btn = div()
+                        .id(SharedString::from(format!("quick-{label}")))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .w(px(quick_button_width(label)))
+                        .h(px(56.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .text_color(rgb(if enabled { p.text } else { p.text_disabled }))
+                        .child(icon(
+                            icon_name,
+                            20.,
+                            if enabled { p.icon } else { p.text_disabled },
+                        ))
+                        .child(div().whitespace_nowrap().child(label));
+                    if enabled && let Some(act) = act {
+                        btn = btn
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                            .active(|s| s.bg(rgb(p.bg_menu_pressed)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_menus(cx);
+                                    this.perform_action(act.clone(), window, cx);
+                                }),
+                            );
+                    }
+                    row = row.child(btn);
+                }
+                children.push(row.into_any_element());
                 children.push(
                     div()
                         .h(px(1.))
                         .mx(px(8.))
-                        .my(px(4.))
+                        .my(px(2.))
                         .flex_none()
                         .bg(rgb(p.border_menu))
                         .into_any_element(),
                 );
-                item_top += MENU_SEP_H;
             }
-            count += 1;
-            let action = item.action.clone();
-            let enabled = item.enabled;
-            let highlighted = menu.highlight == Some(ix) && enabled;
-            let submenu = item.submenu.clone();
-            let has_submenu = submenu.is_some();
-            let mut row = div()
-                .id(("menu-item", ix))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .h(px(MENU_ITEM_H))
-                .mx(px(4.))
-                .px(px(8.))
-                .flex_none()
-                .rounded(px(4.))
-                .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
-                .text_color(rgb(if enabled { p.text } else { p.text_disabled }));
-            if enabled {
-                row = row
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.bg_menu_hover)))
-                    .active(|s| s.bg(rgb(p.bg_menu_pressed)));
-                if let Some(submenu_items) = submenu {
-                    let anchor = MenuAnchor {
-                        left: px(menu_x),
-                        right: px(menu_x + width),
-                        bottom: px(item_top - 4.0),
-                        align_right: false,
-                    };
-                    row = row.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.menu = Some(Menu {
-                                pos: point(px(0.), px(0.)),
-                                items: submenu_items.clone(),
-                                anchor: Some(anchor),
-                                side: true,
-                                highlight: None,
-                            });
-                            cx.notify();
-                        }),
-                    );
-                } else {
-                    row = row.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.menu = None;
-                            this.perform_action(action.clone(), window, cx);
-                        }),
-                    );
+            let mut count = 0;
+            for (ix, item) in menu.items.iter().enumerate() {
+                if top && is_quick_action(&item.action) {
+                    continue;
                 }
-            }
-            if let Some(icon_name) = item.icon {
-                row = row.child(icon(
-                    icon_name,
-                    16.,
-                    if enabled { p.icon } else { p.text_disabled },
-                ));
-            } else {
-                row = row.child(div().w(px(16.)).flex_none());
-            }
-            row = row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .child(item.label.clone()),
-            );
-            if item.checked {
-                row = row.child(icon("checkmark", 14., p.accent));
-            }
-            if let Some(shortcut) = item.shortcut {
+                if item.separator_before && count > 0 {
+                    children.push(
+                        div()
+                            .h(px(1.))
+                            .mx(px(8.))
+                            .my(px(4.))
+                            .flex_none()
+                            .bg(rgb(p.border_menu))
+                            .into_any_element(),
+                    );
+                    item_top += MENU_SEP_H;
+                }
+                count += 1;
+                let action = item.action.clone();
+                let enabled = item.enabled;
+                let highlighted = menu.highlight == Some(ix) && enabled;
+                let has_submenu = item.submenu.is_some();
+                let anchor = MenuAnchor {
+                    left: px(menu_x),
+                    right: px(menu_x + width),
+                    bottom: px(item_top - 4.0),
+                    align_right: false,
+                };
+                let mut row = div()
+                    .id(("menu-item", mi * 1024 + ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(MENU_ITEM_H))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
+                    .text_color(rgb(if enabled { p.text } else { p.text_disabled }));
+                if enabled {
+                    row = row
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                        .active(|s| s.bg(rgb(p.bg_menu_pressed)));
+                    if mi == 0 {
+                        row =
+                            row.on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                                if *hovered {
+                                    this.menu_hover(ix, Some(anchor), cx);
+                                }
+                            }));
+                        if has_submenu {
+                            row = row.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_submenu(ix, anchor, cx);
+                                }),
+                            );
+                        } else {
+                            row = row.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close_menus(cx);
+                                    this.perform_action(action.clone(), window, cx);
+                                }),
+                            );
+                        }
+                    } else {
+                        row = row.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_menus(cx);
+                                this.perform_action(action.clone(), window, cx);
+                            }),
+                        );
+                    }
+                }
+                if let Some(icon_name) = item.icon {
+                    row = row.child(icon(
+                        icon_name,
+                        16.,
+                        if enabled { p.icon } else { p.text_disabled },
+                    ));
+                } else {
+                    row = row.child(div().w(px(16.)).flex_none());
+                }
                 row = row.child(
                     div()
-                        .flex_none()
-                        .text_color(rgb(p.text_secondary))
-                        .child(shortcut),
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(item.label.clone()),
                 );
+                if item.checked {
+                    row = row.child(icon("checkmark", 14., p.accent));
+                }
+                if let Some(shortcut) = item.shortcut {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(p.text_secondary))
+                            .child(shortcut),
+                    );
+                }
+                if has_submenu {
+                    row = row.child(icon("chevron_right", 12., p.text_secondary));
+                }
+                children.push(row.into_any_element());
+                item_top += MENU_ITEM_H;
             }
-            if has_submenu {
-                row = row.child(icon("chevron_right", 12., p.text_secondary));
-            }
-            children.push(row.into_any_element());
-            item_top += MENU_ITEM_H;
+            let scrollable = height > max_h;
+            let inner = div()
+                .id(("menu-scroll", mi))
+                .flex()
+                .flex_col()
+                .when(scrollable, |el| {
+                    el.max_h(px((eff_h - MENU_PAD * 2.0).max(40.0)))
+                        .overflow_y_scroll()
+                })
+                .children(children);
+            out.push(
+                div()
+                    .id(("context-menu", mi))
+                    .absolute()
+                    .left(pos.x)
+                    .top(pos.y)
+                    .w(px(width))
+                    .flex()
+                    .flex_col()
+                    .py(px(MENU_PAD))
+                    .bg(rgb(p.bg_menu))
+                    .border_1()
+                    .border_color(rgb(p.border_menu))
+                    .rounded(px(8.))
+                    .shadow(menu_shadow(p))
+                    .child(inner)
+                    .into_any_element(),
+            );
         }
-        div()
-            .id("context-menu")
-            .absolute()
-            .left(pos.x)
-            .top(pos.y)
-            .w(px(width))
+        out
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let s = &self.settings;
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Configuración",
+                "settings-close-x",
+                cx.listener(|this, _, _, cx| this.close_settings(cx)),
+            )
+            .into_any_element(),
+        );
+        let mut body: Vec<AnyElement> = Vec::new();
+        body.push(settings_section_title(p, "Apariencia").into_any_element());
+        let mut theme_controls = div().flex().items_center().gap(px(4.));
+        for (ix, choice) in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark]
+            .into_iter()
+            .enumerate()
+        {
+            theme_controls = theme_controls.child(settings_segment(
+                p,
+                ("theme-seg", ix),
+                choice.label(),
+                s.theme == choice,
+                cx.listener(move |this, _, _, cx| this.set_theme_choice(choice, cx)),
+            ));
+        }
+        body.push(settings_row(p, "Tema", theme_controls).into_any_element());
+        body.push(settings_section_title(p, "Navegación").into_any_element());
+        body.push(
+            settings_row(
+                p,
+                "Mostrar archivos ocultos",
+                settings_toggle(
+                    p,
+                    "set-hidden",
+                    s.show_hidden,
+                    cx.listener(|this, _, _, cx| {
+                        let value = !this.settings.show_hidden;
+                        this.set_show_hidden(value, cx);
+                    }),
+                ),
+            )
+            .into_any_element(),
+        );
+        body.push(
+            settings_row(
+                p,
+                "Mostrar extensiones",
+                settings_toggle(
+                    p,
+                    "set-extensions",
+                    s.show_extensions,
+                    cx.listener(|this, _, _, cx| {
+                        let value = !this.settings.show_extensions;
+                        this.set_show_extensions(value, cx);
+                    }),
+                ),
+            )
+            .into_any_element(),
+        );
+        body.push(
+            settings_row(
+                p,
+                "Carpetas primero",
+                settings_toggle(
+                    p,
+                    "set-folders-first",
+                    s.folders_first,
+                    cx.listener(|this, _, _, cx| {
+                        let value = !this.settings.folders_first;
+                        this.set_folders_first(value, cx);
+                    }),
+                ),
+            )
+            .into_any_element(),
+        );
+        let mut view_controls = div().flex().items_center().gap(px(4.));
+        for (ix, mode) in ViewMode::ALL.iter().enumerate() {
+            view_controls = view_controls.child(settings_segment(
+                p,
+                ("view-seg", ix),
+                mode.label(),
+                s.default_view == *mode,
+                cx.listener(move |this, _, _, cx| this.set_default_view(*mode, cx)),
+            ));
+        }
+        body.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .py(px(6.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text))
+                        .child("Vista predeterminada"),
+                )
+                .child(view_controls)
+                .into_any_element(),
+        );
+        body.push(settings_section_title(p, "Paneles").into_any_element());
+        let track_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+        let track_cell = track_bounds.clone();
+        let drag_bounds = track_bounds.clone();
+        let width = s.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        let ratio = ((width - SIDEBAR_MIN_W) / (SIDEBAR_MAX_W - SIDEBAR_MIN_W)).clamp(0.0, 1.0);
+        let slider = div()
+            .id("settings-sidebar-slider")
+            .relative()
             .flex()
-            .flex_col()
-            .py(px(MENU_PAD))
-            .bg(rgb(p.bg_menu))
-            .border_1()
-            .border_color(rgb(p.border_menu))
-            .rounded(px(8.))
-            .shadow(menu_shadow(p))
-            .children(children)
+            .items_center()
+            .w(px(SLIDER_W))
+            .h(px(20.))
+            .flex_none()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    let b = track_cell.get();
+                    let left = f32::from(b.origin.x);
+                    let w = f32::from(b.size.width).max(1.0);
+                    let r = ((f32::from(event.position.x) - left) / w).clamp(0.0, 1.0);
+                    this.set_sidebar_width(SIDEBAR_MIN_W + r * (SIDEBAR_MAX_W - SIDEBAR_MIN_W), cx);
+                }),
+            )
+            .child(bounds_probe(track_bounds))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(rgb(p.border_strong)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w(px(SLIDER_W * ratio))
+                    .h(px(4.))
+                    .rounded(px(2.))
+                    .bg(rgb(p.accent_fill)),
+            )
+            .child(
+                div()
+                    .id("settings-sidebar-thumb")
+                    .absolute()
+                    .left(px((SLIDER_W * ratio - 7.0).clamp(0.0, SLIDER_W - 14.0)))
+                    .size(px(14.))
+                    .rounded(px(7.))
+                    .bg(rgb(p.accent_fill))
+                    .border_2()
+                    .border_color(rgb(p.bg_menu))
+                    .cursor_pointer()
+                    .on_drag(
+                        SliderDrag {
+                            bounds: drag_bounds,
+                        },
+                        |_, _, _, cx| cx.new(|_| EmptyView),
+                    ),
+            );
+        body.push(
+            settings_row(
+                p,
+                "Ancho de la barra lateral",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(slider)
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_right()
+                            .text_xs()
+                            .text_color(rgb(p.text_secondary))
+                            .child(format!("{} px", width.round() as i32)),
+                    ),
+            )
+            .into_any_element(),
+        );
+        body.push(
+            settings_row(
+                p,
+                "Barra lateral contraída",
+                settings_toggle(
+                    p,
+                    "set-collapsed",
+                    s.sidebar_collapsed,
+                    cx.listener(|this, _, _, cx| this.toggle_sidebar_collapsed(cx)),
+                ),
+            )
+            .into_any_element(),
+        );
+        body.push(settings_section_title(p, "Vistas previas").into_any_element());
+        body.push(
+            settings_row(
+                p,
+                "Miniaturas de imágenes",
+                settings_toggle(
+                    p,
+                    "set-previews",
+                    s.previews,
+                    cx.listener(|this, _, _, cx| {
+                        let value = !this.settings.previews;
+                        this.set_previews_enabled(value, cx);
+                    }),
+                ),
+            )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .flex_col()
+                .px(px(16.))
+                .pb(px(8.))
+                .children(body)
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "settings-close",
+                    "Cerrar",
+                    DialogButtonKind::Primary,
+                    true,
+                    cx.listener(|this, _, _, cx| this.close_settings(cx)),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "settings-overlay",
+            p,
+            dialog_shell(p, "settings-dialog", SETTINGS_W, children),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_settings(cx)),
+        )
     }
 }
 
 impl Render for FileManagerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview_target = if self.preview_pane {
+            let tab = self.tab();
+            tab.visible
+                .iter()
+                .filter_map(|&ix| {
+                    let entry = &tab.entries[ix];
+                    if tab.selected.contains(&entry.path) {
+                        Some(entry.path.clone())
+                    } else {
+                        None
+                    }
+                })
+                .next()
+        } else {
+            None
+        };
+        self.request_preview(preview_target.as_deref(), cx);
         let p = self.palette;
         let radius = if self.composited { px(8.) } else { px(0.) };
         div()
@@ -3454,6 +4001,27 @@ impl Render for FileManagerApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx)
             }))
+            .on_drag_move::<SidebarDrag>(cx.listener(
+                |this, event: &DragMoveEvent<SidebarDrag>, _, cx| {
+                    let x = f32::from(event.event.position.x);
+                    let width = x.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+                    if (width - this.settings.sidebar_width).abs() >= 1.0 {
+                        this.set_sidebar_width(width, cx);
+                    }
+                },
+            ))
+            .on_drag_move::<SliderDrag>(cx.listener(
+                |this, event: &DragMoveEvent<SliderDrag>, _, cx| {
+                    let b = event.drag(cx).bounds.get();
+                    let left = f32::from(b.origin.x);
+                    let w = f32::from(b.size.width).max(1.0);
+                    let r = ((f32::from(event.event.position.x) - left) / w).clamp(0.0, 1.0);
+                    let width = SIDEBAR_MIN_W + r * (SIDEBAR_MAX_W - SIDEBAR_MIN_W);
+                    if (width - this.settings.sidebar_width).abs() >= 1.0 {
+                        this.set_sidebar_width(width, cx);
+                    }
+                },
+            ))
             .font_family("Selawik")
             .text_xs()
             .text_color(rgb(p.text))
@@ -3480,7 +4048,8 @@ impl Render for FileManagerApp {
             .when_some(self.confirm.as_ref(), |el, dialog| {
                 el.child(self.render_confirm(dialog, cx))
             })
-            .when_some(self.menu.as_ref(), |el, menu| {
+            .when(self.settings_open, |el| el.child(self.render_settings(cx)))
+            .when(!self.menus.is_empty(), |el| {
                 el.child(
                     div()
                         .id("menu-overlay")
@@ -3490,20 +4059,14 @@ impl Render for FileManagerApp {
                         .size_full()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.menu = None;
-                                cx.notify();
-                            }),
+                            cx.listener(|this, _, _, cx| this.close_menus(cx)),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.menu = None;
-                                cx.notify();
-                            }),
+                            cx.listener(|this, _, _, cx| this.close_menus(cx)),
                         ),
                 )
-                .child(self.render_menu(menu, window, cx))
+                .children(self.render_menus(window, cx))
             })
     }
 }
