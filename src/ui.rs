@@ -1336,6 +1336,18 @@ impl Render for ListView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let _ = this.app.update(cx, |app, cx| app.click_empty(event, cx));
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    let _ = this.app.update(cx, |app, cx| app.click_empty(event, cx));
+                }),
+            )
             .child(
                 list(list_state, move |row_ix, _window, cx| {
                     let Some(app_entity) = app.upgrade() else {
