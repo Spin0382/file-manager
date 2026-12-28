@@ -2067,6 +2067,7 @@ impl FileManagerApp {
                     )
                     .child(
                         div()
+                            .id("props-content")
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -2232,6 +2233,7 @@ impl FileManagerApp {
                     )
                     .child(
                         div()
+                            .id("openwith-list")
                             .flex()
                             .flex_col()
                             .px_2()

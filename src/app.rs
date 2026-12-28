@@ -1399,6 +1399,21 @@ fn menu_item_submenu(
     }
 }
 
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn anchor_fallback(anchor: MenuAnchor) -> Point<Pixels> {
     point(anchor.left, anchor.bottom + px(4.))
 }
@@ -1980,7 +1995,22 @@ impl FileManagerApp {
 
     pub(crate) fn navigate_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.finish_rename(cx);
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let raw = path.to_string_lossy().into_owned();
+        let expanded = if raw == "~"
+            || raw.starts_with("~/")
+            || raw.starts_with("file://")
+            || raw.starts_with('"')
+        {
+            ops::resolve_path_input(&raw, &places::home_dir())
+        } else {
+            path.clone()
+        };
+        let joined = if expanded.is_relative() {
+            self.tab().path.join(expanded)
+        } else {
+            expanded
+        };
+        let path = normalize_path(&joined);
         if path.is_file() {
             self.open_with_default_app(&path, cx);
             return;
@@ -2106,16 +2136,20 @@ impl FileManagerApp {
     }
 
     pub(crate) fn open_selected(&mut self, cx: &mut Context<Self>) {
-        let tab = self.tab();
-        let Some(&ix) = tab
-            .visible
-            .iter()
-            .find(|&&i| tab.selected.contains(&tab.entries[i].path))
-        else {
-            return;
-        };
-        let path = tab.entries[ix].path.clone();
-        self.open_path(&path, cx);
+        let paths = self.selected_paths();
+        match paths.len() {
+            0 => {}
+            1 => self.open_path(&paths[0], cx),
+            _ => {
+                for path in paths {
+                    if path.is_dir() {
+                        self.open_in_new_window(path, cx);
+                    } else {
+                        self.open_with_default_app(&path, cx);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn selected_paths(&self) -> Vec<PathBuf> {
@@ -5749,6 +5783,8 @@ impl FileManagerApp {
                     self.finish_rename(cx);
                     self.reload_active(cx);
                 }
+                "home" => self.select_edge(true, mods.shift, cx),
+                "end" => self.select_edge(false, mods.shift, cx),
                 "tab" => {
                     if mods.shift {
                         self.prev_tab(cx);
