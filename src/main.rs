@@ -16,10 +16,52 @@ use gpui_platform::application;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub static PROBE_ROOT: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_FILELIST: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_LISTVIEW: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_SCROLLBAR: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_ROWS: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_NS_FILELIST: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_NS_LISTVIEW: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_NS_SCROLLBAR: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_NS_ROWS: AtomicU64 = AtomicU64::new(0);
+
 fn main() {
+    std::thread::spawn(|| {
+        let mut last = [0u64; 9];
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = [
+                PROBE_ROOT.load(Ordering::Relaxed),
+                PROBE_FILELIST.load(Ordering::Relaxed),
+                PROBE_LISTVIEW.load(Ordering::Relaxed),
+                PROBE_SCROLLBAR.load(Ordering::Relaxed),
+                PROBE_ROWS.load(Ordering::Relaxed),
+                PROBE_NS_FILELIST.load(Ordering::Relaxed),
+                PROBE_NS_LISTVIEW.load(Ordering::Relaxed),
+                PROBE_NS_SCROLLBAR.load(Ordering::Relaxed),
+                PROBE_NS_ROWS.load(Ordering::Relaxed),
+            ];
+            let d: Vec<u64> = now.iter().zip(last.iter()).map(|(a, b)| a - b).collect();
+            eprintln!(
+                "PROBE root={} filelist={} listview={} scrollbar={} rows={} ms_filelist={:.1} ms_listview={:.1} ms_scrollbar={:.1} ms_rows={:.1}",
+                d[0],
+                d[1],
+                d[2],
+                d[3],
+                d[4],
+                d[5] as f64 / 1e6,
+                d[6] as f64 / 1e6,
+                d[7] as f64 / 1e6,
+                d[8] as f64 / 1e6
+            );
+            last = now;
+        }
+    });
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(

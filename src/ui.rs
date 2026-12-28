@@ -850,6 +850,19 @@ struct RowView {
 
 impl Render for RowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let __t = std::time::Instant::now();
+        crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let __r = self.render_inner(window, cx);
+        crate::PROBE_NS_ROWS.fetch_add(
+            __t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        __r
+    }
+}
+
+impl RowView {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -1124,6 +1137,19 @@ impl FileList {
 
 impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let __t = std::time::Instant::now();
+        crate::PROBE_FILELIST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let __r = self.render_inner(window, cx);
+        crate::PROBE_NS_FILELIST.fetch_add(
+            __t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        __r
+    }
+}
+
+impl FileList {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(app_entity) = self.app.upgrade() else {
             return div().size_full().into_any_element();
         };
@@ -1318,6 +1344,19 @@ impl ListView {
 
 impl Render for ListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let __t = std::time::Instant::now();
+        crate::PROBE_LISTVIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let __r = self.render_inner(window, cx);
+        crate::PROBE_NS_LISTVIEW.fetch_add(
+            __t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        __r
+    }
+}
+
+impl ListView {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -1404,6 +1443,19 @@ impl ScrollbarView {
 
 impl Render for ScrollbarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let __t = std::time::Instant::now();
+        crate::PROBE_SCROLLBAR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let __r = self.render_inner(window, cx);
+        crate::PROBE_NS_SCROLLBAR.fetch_add(
+            __t.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        __r
+    }
+}
+
+impl ScrollbarView {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -4283,6 +4335,7 @@ impl FileManagerApp {
 
 impl Render for FileManagerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::PROBE_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let preview_target = if self.preview_pane {
             let tab = self.tab();
             tab.visible
