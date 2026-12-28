@@ -1,9 +1,10 @@
 use crate::app::{
-    FileManagerApp, Menu, MenuAction, MenuAnchor, PathEdit, PropertiesState, ROW_HEIGHT, Tab,
-    is_quick_action,
+    ConfirmDialog, ConflictDialog, FileManagerApp, Menu, MenuAction, MenuAnchor, OpenWithState,
+    PropertiesState, PropertiesTab, ROW_HEIGHT, RenameState, Tab, ViewMode, is_quick_action,
 };
 use crate::fs::{self, Entry, SortKey};
-use crate::places;
+use crate::ops::ConflictPolicy;
+use crate::places::{self, PlaceKind};
 use crate::theme::Palette;
 use gpui::prelude::*;
 use gpui::*;
@@ -17,8 +18,10 @@ const COMMANDBAR_H: f32 = 48.0;
 const LIST_HEADER_H: f32 = 28.0;
 const STATUSBAR_H: f32 = 28.0;
 const LIST_TOP: f32 = TITLEBAR_H + ADDRESSBAR_H + COMMANDBAR_H + LIST_HEADER_H;
-const CHROME_H: f32 = LIST_TOP + STATUSBAR_H;
 const SIDEBAR_W: f32 = 240.0;
+const DETAILS_PANE_W: f32 = 280.0;
+const PREVIEW_PANE_W: f32 = 320.0;
+const COL_LOCATION_W: f32 = 200.0;
 const COL_MODIFIED_W: f32 = 150.0;
 const COL_TYPE_W: f32 = 124.0;
 const COL_SIZE_W: f32 = 80.0;
@@ -67,6 +70,16 @@ fn tooltip(text: &'static str, p: Palette) -> impl Fn(&mut Window, &mut App) -> 
     move |_, cx| {
         cx.new(|_| TooltipView {
             text: SharedString::from(text),
+            palette: p,
+        })
+        .into()
+    }
+}
+
+fn tooltip_dyn(text: String, p: Palette) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        cx.new(|_| TooltipView {
+            text: SharedString::from(text.clone()),
             palette: p,
         })
         .into()
@@ -129,6 +142,14 @@ fn file_icon_element(entry: &Entry, p: Palette) -> AnyElement {
     }
 }
 
+fn file_icon_sized(entry: &Entry, p: Palette, size: f32) -> AnyElement {
+    if entry.is_dir() {
+        icon("folder", size, p.folder_front).into_any_element()
+    } else {
+        icon(fs::file_icon(entry), size, fs::file_icon_color(entry, p)).into_any_element()
+    }
+}
+
 fn vsep(p: Palette) -> Div {
     div()
         .w(px(1.))
@@ -162,6 +183,7 @@ fn place_icon_color(icon_name: &str, p: Palette) -> u32 {
             "video" => 0xA78BFA,
             "delete" => 0x9AA0A6,
             "hard_drive" => 0x4CC2FF,
+            "checkmark_circle" => 0x60CDFF,
             _ => p.icon,
         }
     } else {
@@ -175,6 +197,7 @@ fn place_icon_color(icon_name: &str, p: Palette) -> u32 {
             "video" => 0x8764B8,
             "delete" => 0x5C6B7A,
             "hard_drive" => 0x0078D4,
+            "checkmark_circle" => 0x0078D4,
             _ => p.icon,
         }
     }
@@ -423,6 +446,8 @@ fn menu_size(menu: &Menu) -> (f32, f32) {
             } else {
                 0.0
             }
+            + if item.checked { 18.0 } else { 0.0 }
+            + if item.submenu.is_some() { 18.0 } else { 0.0 }
             + 12.0
             + 8.0;
         width = width.max(row_w);
@@ -433,6 +458,237 @@ fn menu_size(menu: &Menu) -> (f32, f32) {
         count += 1;
     }
     (width.clamp(MENU_MIN_W, MENU_MAX_W), height)
+}
+
+fn text_with_cursor(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    p: Palette,
+) -> Vec<AnyElement> {
+    let len = text.len();
+    let cursor = cursor.min(len);
+    let sel = selection.and_then(|(start, end)| {
+        let start = start.min(len);
+        let end = end.min(len);
+        if start < end {
+            Some((start, end))
+        } else {
+            None
+        }
+    });
+    let mut bounds = vec![0usize, len, cursor];
+    if let Some((start, end)) = sel {
+        bounds.push(start);
+        bounds.push(end);
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    let mut out: Vec<AnyElement> = Vec::new();
+    for pair in bounds.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a == cursor {
+            out.push(cursor_div(p).into_any_element());
+        }
+        if a == b {
+            continue;
+        }
+        let chunk = text[a..b].to_string();
+        let selected = sel.is_some_and(|(start, end)| a >= start && b <= end);
+        let mut span = div().flex_none().child(chunk);
+        if selected {
+            span = span
+                .bg(rgb(p.accent))
+                .text_color(rgb(p.accent_text))
+                .rounded(px(2.));
+        }
+        out.push(span.into_any_element());
+    }
+    if cursor == len {
+        out.push(cursor_div(p).into_any_element());
+    }
+    out
+}
+
+fn rename_box(rename: &RenameState, p: Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .h(px(24.))
+        .px(px(4.))
+        .text_sm()
+        .bg(rgb(p.bg_input))
+        .border_1()
+        .border_color(rgb(p.accent))
+        .rounded(px(4.))
+        .overflow_hidden()
+        .children(text_with_cursor(
+            &rename.text,
+            rename.cursor,
+            rename.selection,
+            p,
+        ))
+}
+
+fn detail_row_w(label: &'static str, value: String, label_w: f32, p: Palette) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .py(px(5.))
+        .child(
+            div()
+                .w(px(label_w))
+                .flex_none()
+                .text_color(rgb(p.text_secondary))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+}
+
+fn detail_row(label: &'static str, value: String, p: Palette) -> Div {
+    detail_row_w(label, value, 110.0, p)
+}
+
+#[derive(Clone, Copy)]
+enum DialogButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+fn dialog_button(
+    p: Palette,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    kind: DialogButtonKind,
+    enabled: bool,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut el = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(32.))
+        .px(px(16.))
+        .flex_none()
+        .rounded(px(4.))
+        .text_sm()
+        .child(label.into());
+    match kind {
+        DialogButtonKind::Primary => {
+            el = el.bg(rgb(p.accent_fill)).text_color(rgb(p.accent_text));
+            if enabled {
+                el = el
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.accent_fill_hover)))
+                    .active(|s| s.bg(rgb(p.accent_fill_pressed)))
+                    .on_mouse_down(MouseButton::Left, on_down);
+            } else {
+                el = el.opacity(0.5);
+            }
+        }
+        DialogButtonKind::Secondary => {
+            el = el
+                .bg(rgb(p.bg_input))
+                .border_1()
+                .border_color(rgb(p.border_strong))
+                .text_color(rgb(p.text));
+            if enabled {
+                el = el
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                    .active(|s| s.bg(rgb(p.bg_button_pressed)))
+                    .on_mouse_down(MouseButton::Left, on_down);
+            } else {
+                el = el
+                    .text_color(rgb(p.text_disabled))
+                    .border_color(rgb(p.border_subtle));
+            }
+        }
+        DialogButtonKind::Danger => {
+            el = el.bg(rgb(p.close_hover)).text_color(rgb(0xFFFFFF));
+            if enabled {
+                el = el
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .active(|s| s.opacity(0.8))
+                    .on_mouse_down(MouseButton::Left, on_down);
+            }
+        }
+    }
+    el
+}
+
+fn dialog_header(
+    p: Palette,
+    title: impl Into<SharedString>,
+    close_id: &'static str,
+    on_close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(48.))
+        .px(px(16.))
+        .child(
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .id(close_id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                .on_mouse_down(MouseButton::Left, on_close)
+                .child(icon("dismiss", 16., p.icon_muted)),
+        )
+}
+
+fn overlay(id: &'static str, p: Palette, child: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(p.scrim))
+        .child(child)
+}
+
+fn dialog_shell(
+    p: Palette,
+    id: &'static str,
+    width: f32,
+    children: Vec<AnyElement>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .rounded(px(8.))
+        .bg(rgb(p.bg_menu))
+        .border_1()
+        .border_color(rgb(p.border_menu))
+        .shadow(dialog_shadow(p))
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(children)
 }
 
 impl FileManagerApp {
@@ -516,9 +772,13 @@ impl FileManagerApp {
         let title = tab_title(&tab.path);
         let is_home = tab.path == places::home_dir();
         let group = SharedString::from(format!("tab-{ix}"));
+        let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+        let probe_cell = cell.clone();
+        let menu_cell = cell.clone();
         div()
             .id(("tab", ix))
             .group(group.clone())
+            .relative()
             .flex()
             .items_center()
             .gap(px(8.))
@@ -536,11 +796,20 @@ impl FileManagerApp {
                     .active(|s| s.bg(rgb(p.bg_tab_pressed)))
             })
             .cursor_pointer()
+            .child(bounds_probe(probe_cell))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.select_tab(ix, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.select_tab(ix, cx);
+                    this.open_tab_menu(anchor_from(&menu_cell, false), cx);
                 }),
             )
             .child(if is_home {
@@ -670,6 +939,7 @@ impl FileManagerApp {
         let can_up = tab.path.parent().is_some();
         let editing = self.path_edit.is_some();
         let search_w = (f32::from(window.viewport_size().width) * 0.22).clamp(180.0, 320.0);
+        let addr_cell = self.address_bounds.clone();
         let mut address = div()
             .id("address-bar")
             .relative()
@@ -687,17 +957,18 @@ impl FileManagerApp {
             .when(!editing, |el| {
                 el.hover(|s| s.border_color(rgb(p.border_input_hover)))
             })
+            .child(
+                canvas(move |bounds, _, _| addr_cell.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.path_edit.is_none() {
-                        this.path_edit = Some(PathEdit {
-                            text: this.tab().path.display().to_string(),
-                        });
-                    }
-                    this.search_active = false;
-                    this.menu = None;
-                    cx.notify();
+                    cx.stop_propagation();
+                    this.begin_path_edit(cx);
                 }),
             );
         if editing {
@@ -712,9 +983,14 @@ impl FileManagerApp {
                     .items_center()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .text_sm()
-                    .child(text)
-                    .child(cursor_div(p)),
+                    .children(text_with_cursor(
+                        &text,
+                        self.path_edit_cursor(),
+                        self.path_edit_selection(),
+                        p,
+                    )),
             );
         } else {
             address = address.child(
@@ -858,6 +1134,9 @@ impl FileManagerApp {
         let tab = self.tab();
         let active = self.search_active;
         let placeholder = format!("Buscar en {}", tab_title(&tab.path));
+        let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+        let probe_cell = cell.clone();
+        let menu_cell = cell.clone();
         div()
             .id("search-box")
             .relative()
@@ -876,13 +1155,11 @@ impl FileManagerApp {
             .when(!active, |el| {
                 el.hover(|s| s.border_color(rgb(p.border_input_hover)))
             })
+            .child(bounds_probe(probe_cell))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.search_active = true;
-                    this.path_edit = None;
-                    this.menu = None;
-                    cx.notify();
+                    this.begin_search(cx);
                 }),
             )
             .when(active, |el| {
@@ -922,11 +1199,31 @@ impl FileManagerApp {
             .when(!tab.filter.is_empty(), |el| {
                 el.child(
                     div()
+                        .id("search-options")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_search_options_menu(anchor_from(&menu_cell, true), cx);
+                            }),
+                        )
+                        .child(icon("chevron_down", 12., p.icon_muted)),
+                )
+                .child(
+                    div()
                         .id("search-clear")
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(18.))
+                        .size(px(20.))
                         .flex_none()
                         .rounded(px(4.))
                         .cursor_pointer()
@@ -935,10 +1232,7 @@ impl FileManagerApp {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.tab_mut().filter.clear();
-                                let active = this.active;
-                                this.rebuild_visible(active);
-                                cx.notify();
+                                this.clear_search(cx);
                             }),
                         )
                         .child(icon("dismiss", 12., p.icon_muted)),
@@ -1120,49 +1414,51 @@ impl FileManagerApp {
             })
             .child(vsep(p))
             .child(div().flex_1())
-            .child(cmd_labeled_button(
-                p,
-                "cmd-details",
-                CmdLabel {
-                    label: "Detalles",
-                    icon: "panel_right",
-                    chevron: false,
-                },
-                true,
-                None,
-                cx.listener(|this, _, _, cx| {
-                    let selected = this.selected_paths();
-                    let target = if selected.len() == 1 {
-                        selected[0].clone()
-                    } else {
-                        this.tab().path.clone()
-                    };
-                    this.open_properties(target, cx);
-                }),
-            ))
+            .child(
+                cmd_labeled_button(
+                    p,
+                    "cmd-details",
+                    CmdLabel {
+                        label: "Detalles",
+                        icon: "panel_right",
+                        chevron: false,
+                    },
+                    true,
+                    None,
+                    cx.listener(|this, _, _, cx| this.toggle_details_pane(cx)),
+                )
+                .when(self.details_pane, |el| el.bg(rgb(p.bg_button_hover))),
+            )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let current = self.tab().path.clone();
-        let n = self.places.len();
         let mut order: Vec<(usize, bool)> = Vec::new();
-        if n > 0 {
-            order.push((0, false));
-            for ix in 1..n.min(7) {
-                order.push((ix, ix == 1));
+        for (ix, place) in self.places.iter().enumerate() {
+            if matches!(
+                place.kind,
+                PlaceKind::Home | PlaceKind::UserDir | PlaceKind::Pinned | PlaceKind::Favorite
+            ) {
+                order.push((ix, false));
             }
-            if n > 8 {
-                order.push((8, true));
-                for ix in 9..n {
-                    order.push((ix, false));
-                }
+        }
+        let mut sep = true;
+        for (ix, place) in self.places.iter().enumerate() {
+            if matches!(place.kind, PlaceKind::Root | PlaceKind::Mount) {
+                order.push((ix, sep));
+                sep = false;
             }
-            if n > 7 {
-                order.push((7, true));
+        }
+        let mut sep = true;
+        for (ix, place) in self.places.iter().enumerate() {
+            if place.kind == PlaceKind::Trash {
+                order.push((ix, sep));
+                sep = false;
             }
         }
         div()
+            .id("sidebar")
             .flex()
             .flex_col()
             .w(px(SIDEBAR_W))
@@ -1172,11 +1468,25 @@ impl FileManagerApp {
             .border_r_1()
             .border_color(rgb(p.border_subtle))
             .py(px(4.))
-            .overflow_y_hidden()
+            .overflow_y_scroll()
             .children(order.into_iter().flat_map(|(ix, sep)| {
                 let place = &self.places[ix];
                 let active = current == place.path;
                 let path = place.path.clone();
+                let is_mount = place.kind == PlaceKind::Mount;
+                let can_eject = place.can_eject;
+                let can_unmount = place.can_unmount;
+                let free_tip = place.free_space.map(|free| match place.total_space {
+                    Some(total) => format!(
+                        "{} libres de {}",
+                        format_size_es(free),
+                        format_size_es(total)
+                    ),
+                    None => format!("{} libres", format_size_es(free)),
+                });
+                let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+                let probe_cell = cell.clone();
+                let menu_cell = cell.clone();
                 let mut items: Vec<AnyElement> = Vec::new();
                 if sep {
                     items.push(
@@ -1190,79 +1500,193 @@ impl FileManagerApp {
                     );
                 }
                 let icon_color = place_icon_color(place.icon, p);
-                items.push(
-                    div()
-                        .id(("place", ix))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .h(px(32.))
-                        .mx(px(4.))
-                        .px(px(8.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .when(active, |el| {
-                            el.bg(rgb(p.bg_sidebar_selected))
-                                .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
-                        })
-                        .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
-                        )
-                        .child(icon(place.icon, 16., icon_color))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .child(place_label(&place.label)),
-                        )
-                        .into_any_element(),
-                );
+                let mut row = div()
+                    .id(("place", ix))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .when(active, |el| {
+                        el.bg(rgb(p.bg_sidebar_selected))
+                            .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                    })
+                    .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
+                    .cursor_pointer()
+                    .child(bounds_probe(probe_cell))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.navigate_to(path.clone(), cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
+                        }),
+                    )
+                    .when_some(free_tip, |el, tip| el.tooltip(tooltip_dyn(tip, p)))
+                    .child(icon(place.icon, 16., icon_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(place_label(&place.label)),
+                    );
+                if is_mount && (can_eject || can_unmount) {
+                    let eject_path = place.path.clone();
+                    row = row.child(
+                        div()
+                            .id(("place-eject", ix))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .tooltip(tooltip(if can_eject { "Expulsar" } else { "Desmontar" }, p))
+                            .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.unmount_place(eject_path.clone(), can_eject, cx);
+                                }),
+                            )
+                            .child(icon("eject", 14., p.icon_muted)),
+                    );
+                }
+                items.push(row.into_any_element());
                 items
             }))
     }
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        let viewport_h = (f32::from(window.viewport_size().height) - CHROME_H).max(32.0);
+        let view_mode = self.tab().view_mode;
+        let chrome = TITLEBAR_H
+            + ADDRESSBAR_H
+            + COMMANDBAR_H
+            + STATUSBAR_H
+            + if view_mode == ViewMode::Details {
+                LIST_HEADER_H
+            } else {
+                0.0
+            };
+        let viewport_h = (f32::from(window.viewport_size().height) - chrome).max(32.0);
         let focused = window.is_window_active();
-        let (len, loading, error, empty, empty_text, offset, scroll) = {
+        let (
+            len,
+            loading,
+            error,
+            empty,
+            empty_text,
+            offset,
+            scroll,
+            columns,
+            cell_h,
+            cell_w,
+            list_top,
+        ) = {
             let tab = self.tab();
-            let empty = tab.visible.is_empty() && !tab.loading && tab.error.is_none();
+            let len = tab.visible.len();
+            let loading = tab.loading || tab.search_loading;
+            let error = tab.error.clone();
+            let empty = len == 0 && !loading && error.is_none();
             let empty_text = if tab.filter.is_empty() {
                 "Esta carpeta está vacía."
             } else {
                 "No hay resultados."
             };
+            let offset = -f32::from(tab.scroll.offset().y);
+            let scroll = tab.scroll.clone();
+            let list_width = f32::from(tab.scroll.bounds().size.width);
+            let width = if list_width > 0.0 {
+                list_width
+            } else {
+                let panes = if self.details_pane {
+                    DETAILS_PANE_W
+                } else {
+                    0.0
+                } + if self.preview_pane {
+                    PREVIEW_PANE_W
+                } else {
+                    0.0
+                };
+                (f32::from(window.viewport_size().width) - SIDEBAR_W - panes).max(120.0)
+            };
+            let columns = view_mode.columns(width).max(1);
+            let (_, cell_h) = view_mode.cell_size();
+            let cell_w = if view_mode.is_icons() {
+                width / columns as f32
+            } else {
+                width
+            };
+            let list_top = f32::from(tab.scroll.bounds().origin.y);
             (
-                tab.visible.len(),
-                tab.loading,
-                tab.error.clone(),
-                empty,
-                empty_text,
-                -f32::from(tab.scroll.offset().y),
-                tab.scroll.clone(),
+                len, loading, error, empty, empty_text, offset, scroll, columns, cell_h, cell_w,
+                list_top,
             )
         };
-        let content_h = len as f32 * ROW_HEIGHT;
+        let row_h = if view_mode.is_icons() {
+            cell_h
+        } else {
+            view_mode.row_height()
+        };
+        let total_rows = if view_mode.is_icons() {
+            len.div_ceil(columns)
+        } else {
+            len
+        };
+        let content_h = total_rows as f32 * row_h;
         let max_offset = (content_h - viewport_h).max(0.0);
         let offset = offset.clamp(0.0, max_offset);
-        let first = if len == 0 {
+        let first_row = if total_rows == 0 {
             0
         } else {
-            ((offset / ROW_HEIGHT).floor() as usize).min(len - 1)
+            ((offset / row_h).floor() as usize).min(total_rows - 1)
         };
-        let visible_count = (viewport_h / ROW_HEIGHT).ceil() as usize + 2;
-        let end = (first + visible_count).min(len);
-        let top = first as f32 * ROW_HEIGHT;
-        let bottom = (len - end) as f32 * ROW_HEIGHT;
-        let rows: Vec<AnyElement> = (first..end)
-            .map(|ix| self.render_row(ix, focused, cx).into_any_element())
-            .collect();
+        let visible_rows = (viewport_h / row_h).ceil() as usize + 2;
+        let end_row = (first_row + visible_rows).min(total_rows);
+        let top = first_row as f32 * row_h;
+        let bottom = (total_rows - end_row) as f32 * row_h;
+        let rows: Vec<AnyElement> = if view_mode.is_icons() {
+            (first_row..end_row)
+                .map(|row| {
+                    let start = row * columns;
+                    let end = (start + columns).min(len);
+                    let mut cells: Vec<AnyElement> = Vec::new();
+                    for ix in start..end {
+                        cells.push(
+                            self.render_icon_cell(ix, cell_w, cell_h, focused, cx)
+                                .into_any_element(),
+                        );
+                    }
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h(px(cell_h))
+                        .w_full()
+                        .children(cells)
+                        .into_any_element()
+                })
+                .collect()
+        } else if view_mode == ViewMode::List {
+            (first_row..end_row)
+                .map(|ix| self.render_list_row(ix, focused, cx).into_any_element())
+                .collect()
+        } else {
+            (first_row..end_row)
+                .map(|ix| self.render_row(ix, focused, cx).into_any_element())
+                .collect()
+        };
         let show_scrollbar = content_h > viewport_h + 1.0;
         let thumb_h = if content_h > 0.0 {
             (viewport_h * viewport_h / content_h)
@@ -1276,14 +1700,20 @@ impl FileManagerApp {
         } else {
             0.0
         };
-        div()
+        let list_top = if list_top > 0.0 { list_top } else { LIST_TOP };
+        let header = if view_mode == ViewMode::Details {
+            Some(self.render_list_header(cx))
+        } else {
+            None
+        };
+        let main = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .bg(rgb(p.bg_content))
-            .child(self.render_list_header(cx))
+            .when_some(header, |el, header| el.child(header))
             .child(
                 div()
                     .relative()
@@ -1298,7 +1728,18 @@ impl FileManagerApp {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                                if event.modifiers.control {
+                                    let delta = match event.delta {
+                                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                                        ScrollDelta::Lines(p) => p.y,
+                                    };
+                                    if delta != 0.0 {
+                                        this.cycle_view_mode(if delta > 0.0 { -1 } else { 1 }, cx);
+                                    }
+                                }
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -1378,7 +1819,7 @@ impl FileManagerApp {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                        let rel = (f32::from(event.position.y) - LIST_TOP)
+                                        let rel = (f32::from(event.position.y) - list_top)
                                             .clamp(0.0, viewport_h);
                                         let ratio = rel / viewport_h;
                                         let target = (ratio * content_h - viewport_h / 2.0)
@@ -1401,28 +1842,254 @@ impl FileManagerApp {
                                 ),
                         )
                     }),
-            )
+            );
+        let mut row = div().flex().flex_1().min_w_0().min_h_0().child(main);
+        if self.details_pane {
+            row = row.child(self.render_details_pane(cx));
+        }
+        if self.preview_pane {
+            row = row.child(self.render_preview_pane(cx));
+        }
+        row
+    }
+
+    fn render_details_pane(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let tab = self.tab();
+        let entry = tab
+            .visible
+            .iter()
+            .filter_map(|&ix| {
+                let entry = &tab.entries[ix];
+                if tab.selected.contains(&entry.path) {
+                    Some(entry)
+                } else {
+                    None
+                }
+            })
+            .next();
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .h(px(LIST_HEADER_H))
+                .px(px(12.))
+                .flex_none()
+                .border_b_1()
+                .border_color(rgb(p.separator))
+                .text_color(rgb(p.text_secondary))
+                .child("Detalles")
+                .into_any_element(),
+        );
+        if let Some(entry) = entry {
+            let name = entry.name.clone();
+            let kind = fs::type_label(entry).to_string();
+            let modified = entry
+                .modified
+                .map(fs::format_date)
+                .unwrap_or_else(|| "—".into());
+            let size = if entry.is_dir() {
+                "—".to_string()
+            } else {
+                format_size_es(entry.size)
+            };
+            let location = entry
+                .path
+                .parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_default();
+            let path = entry.path.clone();
+            children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .py(px(8.))
+                            .child(file_icon_sized(entry, p, 48.)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(detail_row_w("Tipo", kind, 84.0, p))
+                    .child(detail_row_w("Ubicación", location, 84.0, p))
+                    .child(detail_row_w("Tamaño", size, 84.0, p))
+                    .child(detail_row_w("Modificado", modified, 84.0, p))
+                    .into_any_element(),
+            );
+            children.push(
+                div()
+                    .px(px(12.))
+                    .pb(px(12.))
+                    .child(
+                        div()
+                            .id("details-props")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(32.))
+                            .rounded(px(4.))
+                            .bg(rgb(p.bg_input))
+                            .border_1()
+                            .border_color(rgb(p.border_strong))
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_properties(path.clone(), cx);
+                                }),
+                            )
+                            .child("Propiedades"),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            children.push(
+                div()
+                    .p(px(12.))
+                    .text_color(rgb(p.text_secondary))
+                    .child("Selecciona un elemento para ver sus detalles.")
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w(px(DETAILS_PANE_W))
+            .flex_none()
+            .h_full()
+            .bg(rgb(p.bg_content))
+            .border_l_1()
+            .border_color(rgb(p.separator))
+            .children(children)
+    }
+
+    fn render_preview_pane(&self, _cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let tab = self.tab();
+        let entry = tab
+            .visible
+            .iter()
+            .filter_map(|&ix| {
+                let entry = &tab.entries[ix];
+                if tab.selected.contains(&entry.path) {
+                    Some(entry)
+                } else {
+                    None
+                }
+            })
+            .next();
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .h(px(LIST_HEADER_H))
+                .px(px(12.))
+                .flex_none()
+                .border_b_1()
+                .border_color(rgb(p.separator))
+                .text_color(rgb(p.text_secondary))
+                .child("Vista previa")
+                .into_any_element(),
+        );
+        if let Some(entry) = entry {
+            let name = entry.name.clone();
+            let kind = fs::type_label(entry).to_string();
+            let size = if entry.is_dir() {
+                "—".to_string()
+            } else {
+                format_size_es(entry.size)
+            };
+            children.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .h(px(160.))
+                            .rounded(px(4.))
+                            .bg(rgb(p.bg_row_hover))
+                            .child(file_icon_sized(entry, p, 64.)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(detail_row_w("Tipo", kind, 84.0, p))
+                    .child(detail_row_w("Tamaño", size, 84.0, p))
+                    .into_any_element(),
+            );
+        } else {
+            children.push(
+                div()
+                    .p(px(12.))
+                    .text_color(rgb(p.text_secondary))
+                    .child("Selecciona un elemento para ver la vista previa.")
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .w(px(PREVIEW_PANE_W))
+            .flex_none()
+            .h_full()
+            .bg(rgb(p.bg_content))
+            .border_l_1()
+            .border_color(rgb(p.separator))
+            .children(children)
     }
 
     fn render_list_header(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        div()
+        let searching = self.tab().searching;
+        let mut el = div()
             .flex()
             .items_center()
             .h(px(LIST_HEADER_H))
             .flex_none()
             .bg(rgb(p.bg_content))
             .text_color(rgb(p.text_secondary))
-            .child(self.header_cell("Nombre", SortKey::Name, None, false, cx))
-            .child(self.header_cell(
-                "Fecha de modificación",
-                SortKey::Modified,
-                Some(COL_MODIFIED_W),
+            .child(self.header_cell("Nombre", SortKey::Name, None, false, cx));
+        if searching {
+            el = el.child(self.header_cell(
+                "Ubicación",
+                SortKey::Name,
+                Some(COL_LOCATION_W),
                 false,
                 cx,
-            ))
-            .child(self.header_cell("Tipo", SortKey::Type, Some(COL_TYPE_W), false, cx))
-            .child(self.header_cell("Tamaño", SortKey::Size, Some(COL_SIZE_W), true, cx))
+            ));
+        }
+        el.child(self.header_cell(
+            "Fecha de modificación",
+            SortKey::Modified,
+            Some(COL_MODIFIED_W),
+            false,
+            cx,
+        ))
+        .child(self.header_cell("Tipo", SortKey::Type, Some(COL_TYPE_W), false, cx))
+        .child(self.header_cell("Tamaño", SortKey::Size, Some(COL_SIZE_W), true, cx))
     }
 
     fn header_cell(
@@ -1494,6 +2161,203 @@ impl FileManagerApp {
         el
     }
 
+    fn render_icon_cell(
+        &self,
+        visible_ix: usize,
+        cell_w: f32,
+        cell_h: f32,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+            return div().id(("icon-cell", visible_ix));
+        };
+        let entry = &self.tab().entries[entry_ix];
+        let selected = self.tab().selected.contains(&entry.path);
+        let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let cut = self.is_cut(&entry.path);
+        let name = if !self.tab().show_extensions && !entry.is_dir() {
+            display_name(&entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let icon_size = match self.tab().view_mode {
+            ViewMode::LargeIcons => 48.,
+            ViewMode::MediumIcons => 32.,
+            _ => 24.,
+        };
+        let icon_element = file_icon_sized(entry, p, icon_size);
+        let sel_bg = if focused {
+            p.bg_selected
+        } else {
+            p.bg_selected_inactive
+        };
+        div()
+            .id(("icon-cell", visible_ix))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .w(px(cell_w))
+            .h(px(cell_h))
+            .flex_none()
+            .px(px(4.))
+            .rounded(px(4.))
+            .when(selected, |el| {
+                el.bg(rgb(sel_bg)).border_1().border_color(rgb(if focused {
+                    p.border_selected
+                } else {
+                    p.border_subtle
+                }))
+            })
+            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(cut, |el| el.opacity(0.5))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.click_row(visible_ix, event, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.click_row(visible_ix, event, cx)
+                }),
+            )
+            .child(icon_element)
+            .when(renaming, |el| {
+                el.child(rename_box(self.rename.as_ref().unwrap(), p))
+            })
+            .when(!renaming, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .truncate()
+                        .text_sm()
+                        .child(name),
+                )
+            })
+    }
+
+    fn render_list_row(
+        &self,
+        visible_ix: usize,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+            return div().id(("list-row", visible_ix));
+        };
+        let entry = &self.tab().entries[entry_ix];
+        let selected = self.tab().selected.contains(&entry.path);
+        let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let cut = self.is_cut(&entry.path);
+        let name = if !self.tab().show_extensions && !entry.is_dir() {
+            display_name(&entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let size = if entry.is_dir() {
+            String::new()
+        } else {
+            format_size_es(entry.size)
+        };
+        let location = if self.tab().searching {
+            entry.location.clone()
+        } else {
+            String::new()
+        };
+        let icon_element = file_icon_element(entry, p);
+        let sel_bg = if focused {
+            p.bg_selected
+        } else {
+            p.bg_selected_inactive
+        };
+        div()
+            .id(("list-row", visible_ix))
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(self.tab().view_mode.row_height()))
+            .w_full()
+            .flex_none()
+            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(cut, |el| el.opacity(0.5))
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .id(("list-row-selection", visible_ix))
+                        .absolute()
+                        .left(px(4.))
+                        .right(px(4.))
+                        .top(px(1.))
+                        .bottom(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(sel_bg))
+                        .border_1()
+                        .border_color(rgb(if focused {
+                            p.border_selected
+                        } else {
+                            p.border_subtle
+                        })),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.click_row(visible_ix, event, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.click_row(visible_ix, event, cx)
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .child(icon_element)
+                    .when(renaming, |el| {
+                        el.child(rename_box(self.rename.as_ref().unwrap(), p))
+                    })
+                    .when(!renaming, |el| {
+                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                    })
+                    .when(!location.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w(px(180.))
+                                .flex_none()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(p.text_secondary))
+                                .child(location),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(COL_SIZE_W))
+                    .flex_none()
+                    .pr(px(8.))
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(p.text_secondary))
+                    .child(size),
+            )
+    }
+
     fn render_row(
         &self,
         visible_ix: usize,
@@ -1507,6 +2371,8 @@ impl FileManagerApp {
         let entry = &self.tab().entries[entry_ix];
         let selected = self.tab().selected.contains(&entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let cut = self.is_cut(&entry.path);
+        let searching = self.tab().searching;
         let name = if !self.tab().show_extensions && !entry.is_dir() {
             display_name(&entry.name)
         } else {
@@ -1519,12 +2385,12 @@ impl FileManagerApp {
         } else {
             format_size_es(entry.size)
         };
+        let location = if searching {
+            entry.location.clone()
+        } else {
+            String::new()
+        };
         let icon_element = file_icon_element(entry, p);
-        let rename_text = self
-            .rename
-            .as_ref()
-            .map(|r| r.text.clone())
-            .unwrap_or_default();
         let sel_bg = if focused {
             p.bg_selected
         } else {
@@ -1539,6 +2405,7 @@ impl FileManagerApp {
             .w_full()
             .flex_none()
             .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(cut, |el| el.opacity(0.5))
             .when(selected, |el| {
                 el.child(
                     div()
@@ -1581,27 +2448,23 @@ impl FileManagerApp {
                     .pr(px(8.))
                     .child(icon_element)
                     .when(renaming, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(24.))
-                                .px(px(4.))
-                                .text_sm()
-                                .bg(rgb(p.bg_input))
-                                .border_1()
-                                .border_color(rgb(p.accent))
-                                .rounded(px(4.))
-                                .child(rename_text)
-                                .child(cursor_div(p)),
-                        )
+                        el.child(rename_box(self.rename.as_ref().unwrap(), p))
                     })
                     .when(!renaming, |el| {
                         el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
                     }),
             )
+            .when(searching, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_LOCATION_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .truncate()
+                        .text_color(rgb(p.text_secondary))
+                        .child(location),
+                )
+            })
             .child(
                 div()
                     .w(px(COL_MODIFIED_W))
@@ -1633,29 +2496,41 @@ impl FileManagerApp {
 
     fn render_statusbar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        let tab = self.tab();
-        let total = tab.visible.len();
-        let selected = tab.selected.len();
-        let text = if selected == 0 {
-            format!(
-                "{total} {}",
-                if total == 1 { "elemento" } else { "elementos" }
-            )
-        } else if selected == 1 {
-            "1 elemento seleccionado".to_string()
-        } else {
-            format!("{selected} elementos seleccionados")
-        };
-        let bytes: u64 = if selected > 0 {
-            tab.selected
-                .iter()
-                .filter_map(|path| tab.entries.iter().find(|e| &e.path == path))
-                .filter(|e| !e.is_dir())
-                .map(|e| e.size)
-                .sum()
-        } else {
-            0
-        };
+        let summary = self.status_summary();
+        let view_mode = self.tab().view_mode;
+        let progress = self.progress.as_ref().map(|op| {
+            let ratio = if op.total > 0 {
+                (op.done.min(op.total) as f32) / (op.total as f32)
+            } else {
+                0.0
+            };
+            (op.label.clone(), ratio)
+        });
+        let view_button =
+            |mode: ViewMode, icon_name: &'static str, tip: &'static str, id: &'static str| {
+                let active = view_mode == mode;
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .tooltip(tooltip(tip, p))
+                    .when(active, |el| el.bg(rgb(p.bg_button_hover)))
+                    .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_button_hover))))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_view_mode(mode, cx)),
+                    )
+                    .child(icon(
+                        icon_name,
+                        16.,
+                        if active { p.icon } else { p.icon_muted },
+                    ))
+            };
         div()
             .flex()
             .items_center()
@@ -1673,10 +2548,30 @@ impl FileManagerApp {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(div().truncate().child(text))
-                    .when(bytes > 0, |el| {
-                        el.child(div().w(px(1.)).h(px(12.)).flex_none().bg(rgb(p.separator)))
-                            .child(div().flex_none().child(format_size_es(bytes)))
+                    .child(div().truncate().child(summary.text))
+                    .when_some(progress, |el, (label, ratio)| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_none()
+                                .child(div().max_w(px(160.)).truncate().child(label))
+                                .child(
+                                    div()
+                                        .w(px(80.))
+                                        .h(px(4.))
+                                        .rounded(px(2.))
+                                        .bg(rgb(p.border_strong))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(80. * ratio))
+                                                .rounded(px(2.))
+                                                .bg(rgb(p.accent)),
+                                        ),
+                                ),
+                        )
                     })
                     .when_some(self.status.as_ref(), |el, status| {
                         el.child(
@@ -1693,239 +2588,667 @@ impl FileManagerApp {
                     .items_center()
                     .gap(px(2.))
                     .flex_none()
-                    .child(
-                        div()
-                            .id("view-details")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.))
-                            .rounded(px(4.))
-                            .bg(rgb(p.bg_button_hover))
-                            .tooltip(tooltip("Detalles", p))
-                            .child(icon("view_list", 16., p.icon)),
-                    )
-                    .child(
-                        div()
-                            .id("view-grid")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .tooltip(tooltip("Iconos grandes", p))
-                            .hover(|s| s.bg(rgb(p.bg_button_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.status = Some(
-                                        "La vista de cuadrícula aún no está disponible".into(),
-                                    );
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon("grid", 16., p.icon_muted)),
-                    ),
+                    .child(view_button(
+                        ViewMode::Details,
+                        "view_list",
+                        "Detalles",
+                        "view-details",
+                    ))
+                    .child(view_button(
+                        ViewMode::LargeIcons,
+                        "grid",
+                        "Iconos grandes",
+                        "view-grid",
+                    )),
             )
     }
 
     fn render_properties(&self, props: &PropertiesState, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
-        let row = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .items_start()
-                .gap(px(12.))
-                .py(px(5.))
-                .child(
-                    div()
-                        .w(px(110.))
-                        .flex_none()
-                        .text_color(rgb(p.text_secondary))
-                        .child(label),
-                )
-                .child(div().flex_1().min_w_0().child(value))
+        let row = |label: &'static str, value: String| detail_row(label, value, p);
+        let size = if props.loading {
+            "Calculando…".to_string()
+        } else {
+            props
+                .size
+                .map(format_size_es)
+                .unwrap_or_else(|| "—".to_string())
         };
-        let size = props
-            .size
-            .map(format_size_es)
-            .unwrap_or_else(|| "—".to_string());
         let modified = props
             .modified
-            .map(fs::format_date)
+            .map(fs::format_date_full)
             .unwrap_or_else(|| "—".to_string());
-        let is_dir = props.kind.contains("Carpeta");
-        div()
-            .id("props-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(p.scrim))
-            .child(
+        let created = props
+            .created
+            .map(fs::format_date_full)
+            .unwrap_or_else(|| "—".to_string());
+        let accessed = props
+            .accessed
+            .map(fs::format_date_full)
+            .unwrap_or_else(|| "—".to_string());
+        let mut content: Vec<AnyElement> = Vec::new();
+        match props.tab {
+            PropertiesTab::General => {
+                content.push(row("Nombre", props.name.clone()).into_any_element());
+                content.push(row("Tipo", props.kind.to_string()).into_any_element());
+                content.push(row("Ubicación", props.location.clone()).into_any_element());
+                content.push(row("Tamaño", size).into_any_element());
+                if props.is_dir && !props.multiple {
+                    let contains = match (props.items, props.files, props.folders) {
+                        (Some(items), Some(files), Some(folders)) => {
+                            format!("{items} elementos ({files} archivos, {folders} carpetas)")
+                        }
+                        _ if props.loading => "Calculando…".to_string(),
+                        _ => "—".to_string(),
+                    };
+                    content.push(row("Contiene", contains).into_any_element());
+                }
+                if props.is_drive {
+                    let free = props
+                        .free_space
+                        .map(format_size_es)
+                        .unwrap_or_else(|| "—".to_string());
+                    let total = props
+                        .total_space
+                        .map(format_size_es)
+                        .unwrap_or_else(|| "—".to_string());
+                    content.push(row("Espacio disponible", free).into_any_element());
+                    content.push(row("Capacidad", total).into_any_element());
+                }
+                content.push(row("Creado", created).into_any_element());
+                content.push(row("Modificado", modified).into_any_element());
+                content.push(row("Accedido", accessed).into_any_element());
+                if !props.multiple {
+                    if !props.permissions.is_empty() {
+                        content.push(
+                            row(
+                                "Permisos",
+                                format!("{} ({})", props.permissions, props.permissions_octal),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    if !props.owner.is_empty() {
+                        content.push(
+                            row(
+                                "Propietario",
+                                format!("{} ({})", props.owner, props.owner_id),
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    if !props.group.is_empty() {
+                        content.push(
+                            row("Grupo", format!("{} ({})", props.group, props.group_id))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+            PropertiesTab::Details => {
+                content.push(row("Nombre", props.name.clone()).into_any_element());
+                content.push(row("Tipo", props.kind.to_string()).into_any_element());
+                if !props.path.as_os_str().is_empty() {
+                    content.push(
+                        row("Ruta completa", props.path.display().to_string()).into_any_element(),
+                    );
+                }
+                content.push(row("Ubicación", props.location.clone()).into_any_element());
+                content.push(row("Tamaño", size).into_any_element());
+                if let Some(bytes) = props.size {
+                    content.push(
+                        row("Tamaño en bytes", fs::format_size_grouped(bytes)).into_any_element(),
+                    );
+                }
+                if props.is_dir && !props.multiple {
+                    let contains = match (props.items, props.files, props.folders) {
+                        (Some(items), Some(files), Some(folders)) => {
+                            format!("{items} elementos ({files} archivos, {folders} carpetas)")
+                        }
+                        _ => "—".to_string(),
+                    };
+                    content.push(row("Contiene", contains).into_any_element());
+                }
+                content.push(row("Creado", created).into_any_element());
+                content.push(row("Modificado", modified).into_any_element());
+                content.push(row("Accedido", accessed).into_any_element());
+                if !props.multiple {
+                    content.push(row("Permisos", props.permissions.clone()).into_any_element());
+                    content.push(
+                        row("Permisos (octal)", props.permissions_octal.clone()).into_any_element(),
+                    );
+                    content.push(
+                        row(
+                            "Propietario",
+                            format!("{} ({})", props.owner, props.owner_id),
+                        )
+                        .into_any_element(),
+                    );
+                    content.push(
+                        row("Grupo", format!("{} ({})", props.group, props.group_id))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        if let Some(error) = props.error.as_ref() {
+            content.push(
                 div()
-                    .id("props-dialog")
-                    .flex()
-                    .flex_col()
-                    .w(px(460.))
-                    .rounded(px(8.))
-                    .bg(rgb(p.bg_menu))
-                    .border_1()
-                    .border_color(rgb(p.border_menu))
-                    .shadow(dialog_shadow(p))
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(
+                    .py(px(4.))
+                    .text_color(rgb(p.danger))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        let tab_button = |tab: PropertiesTab, id: &'static str| {
+            let active = props.tab == tab;
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(32.))
+                .px(px(12.))
+                .rounded(px(4.))
+                .text_sm()
+                .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .when(!active, |el| {
+                    el.text_color(rgb(p.text_secondary))
+                        .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                })
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_properties_tab(tab, cx);
+                    }),
+                )
+                .child(tab.label())
+                .when(active, |el| {
+                    el.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .h(px(48.))
-                            .px(px(16.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Propiedades"),
-                            )
-                            .child(
-                                div()
-                                    .id("props-close")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(32.))
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.bg_menu_hover)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.properties = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(icon("dismiss", 16., p.icon_muted)),
-                            ),
+                            .absolute()
+                            .left(px(10.))
+                            .right(px(10.))
+                            .bottom(px(0.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(rgb(p.accent)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .px(px(16.))
-                            .pb(px(8.))
-                            .child(if is_dir {
-                                folder_icon(p).into_any_element()
-                            } else {
-                                icon("document", 16., p.icon_muted).into_any_element()
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(props.name.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .px(px(16.))
-                            .pb(px(8.))
-                            .child(row("Nombre", props.name.clone()))
-                            .child(row("Tipo", props.kind.to_string()))
-                            .child(row("Ubicación", props.location.clone()))
-                            .child(row("Tamaño", size))
-                            .child(row("Modificado", modified)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .px(px(16.))
-                            .py(px(12.))
-                            .child(
-                                div()
-                                    .id("props-ok")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(32.))
-                                    .px(px(16.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(p.accent_fill))
-                                    .text_color(rgb(p.accent_text))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.accent_fill_hover)))
-                                    .active(|s| s.bg(rgb(p.accent_fill_pressed)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.properties = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("Aceptar"),
-                            )
-                            .child(
-                                div()
-                                    .id("props-cancel")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(32.))
-                                    .px(px(16.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(p.bg_input))
-                                    .border_1()
-                                    .border_color(rgb(p.border_strong))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.bg_button_hover)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.properties = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("Cancelar"),
-                            )
-                            .child(
-                                div()
-                                    .id("props-apply")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(32.))
-                                    .px(px(16.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(p.bg_input))
-                                    .border_1()
-                                    .border_color(rgb(p.border_subtle))
-                                    .text_sm()
-                                    .text_color(rgb(p.text_disabled))
-                                    .child("Aplicar"),
-                            ),
-                    ),
+                })
+        };
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Propiedades",
+                "props-close",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.properties = None;
+                    cx.notify();
+                }),
             )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(16.))
+                .pb(px(4.))
+                .child(if props.is_dir {
+                    folder_icon(p).into_any_element()
+                } else {
+                    icon("document", 16., p.icon_muted).into_any_element()
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(props.name.clone()),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(12.))
+                .pt(px(4.))
+                .child(tab_button(PropertiesTab::General, "props-tab-general"))
+                .child(tab_button(PropertiesTab::Details, "props-tab-details"))
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .id("props-content")
+                .flex()
+                .flex_col()
+                .px(px(16.))
+                .py(px(4.))
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .children(content)
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "props-ok",
+                    "Aceptar",
+                    DialogButtonKind::Primary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.properties = None;
+                        cx.notify();
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "props-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.properties = None;
+                        cx.notify();
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "props-apply",
+                    "Aplicar",
+                    DialogButtonKind::Secondary,
+                    false,
+                    |_, _, _| {},
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "props-overlay",
+            p,
+            dialog_shell(p, "props-dialog", 460.0, children),
+        )
+    }
+
+    fn render_open_with(&self, state: &OpenWithState, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let file_name = state
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| state.path.display().to_string());
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Abrir con",
+                "openwith-close",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_with = None;
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .px(px(16.))
+                .pb(px(4.))
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .truncate()
+                .child(file_name)
+                .into_any_element(),
+        );
+        let mut list: Vec<AnyElement> = Vec::new();
+        if state.loading {
+            list.push(
+                div()
+                    .py(px(16.))
+                    .px(px(16.))
+                    .text_color(rgb(p.text_secondary))
+                    .child("Buscando aplicaciones…")
+                    .into_any_element(),
+            );
+        } else if let Some(error) = state.error.as_ref() {
+            list.push(
+                div()
+                    .py(px(16.))
+                    .px(px(16.))
+                    .text_color(rgb(p.danger))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        } else {
+            for (ix, app) in state.apps.iter().enumerate() {
+                let app_id = app.id.clone();
+                let name = app.name.clone();
+                let is_default = app.is_default;
+                list.push(
+                    div()
+                        .id(("openwith-app", ix))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(36.))
+                        .px(px(8.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.choose_open_with(&app_id, cx);
+                            }),
+                        )
+                        .child(icon("app_generic", 16., p.icon))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                        .when(is_default, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(p.bg_button_hover))
+                                    .text_xs()
+                                    .text_color(rgb(p.text_secondary))
+                                    .child("Predeterminada"),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+        children.push(
+            div()
+                .id("openwith-list")
+                .flex()
+                .flex_col()
+                .px(px(8.))
+                .py(px(4.))
+                .max_h(px(280.))
+                .overflow_y_scroll()
+                .children(list)
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .justify_end()
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "openwith-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_with = None;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "openwith-overlay",
+            p,
+            dialog_shell(p, "openwith-dialog", 440.0, children),
+        )
+    }
+
+    fn render_conflict(&self, dialog: &ConflictDialog, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let item = dialog.conflicts.get(dialog.index);
+        let name = item
+            .map(|item| {
+                item.source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| item.source.display().to_string())
+            })
+            .unwrap_or_default();
+        let target = item
+            .map(|item| item.target.display().to_string())
+            .unwrap_or_else(|| dialog.dest_dir.display().to_string());
+        let kind = if item.is_some_and(|item| item.is_dir) {
+            "una carpeta llamada"
+        } else {
+            "un archivo llamado"
+        };
+        let count = dialog.conflicts.len();
+        let index = (dialog.index + 1).min(count);
+        let apply_all = dialog.apply_all;
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(48.))
+                .px(px(16.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Conflicto al pegar"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.text_secondary))
+                        .child(format!("Conflicto {index} de {count}")),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(16.))
+                .pb(px(12.))
+                .child(div().text_sm().child(format!(
+                    "Ya existe {kind} «{name}» en la carpeta de destino."
+                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.text_secondary))
+                        .child(target),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .pb(px(8.))
+                .child(dialog_button(
+                    p,
+                    "conflict-replace",
+                    "Reemplazar",
+                    DialogButtonKind::Primary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.resolve_conflict(ConflictPolicy::Replace, cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "conflict-skip",
+                    "Omitir",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.resolve_conflict(ConflictPolicy::Skip, cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "conflict-keep-both",
+                    "Conservar ambos",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.resolve_conflict(ConflictPolicy::KeepBoth, cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(16.))
+                .pb(px(12.))
+                .child(
+                    div()
+                        .id("conflict-apply-all")
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_conflict_apply_all(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.))
+                                .flex_none()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(rgb(p.border_strong))
+                                .when(apply_all, |el| {
+                                    el.bg(rgb(p.accent)).border_color(rgb(p.accent)).child(icon(
+                                        "checkmark",
+                                        12.,
+                                        p.accent_text,
+                                    ))
+                                }),
+                        )
+                        .child(div().text_sm().child("Aplicar a todos")),
+                )
+                .child(dialog_button(
+                    p,
+                    "conflict-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.cancel_conflict(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "conflict-overlay",
+            p,
+            dialog_shell(p, "conflict-dialog", 460.0, children),
+        )
+    }
+
+    fn render_confirm(&self, dialog: &ConfirmDialog, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .h(px(48.))
+                .px(px(16.))
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(dialog.title.clone()),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .px(px(16.))
+                .pb(px(12.))
+                .text_sm()
+                .child(dialog.message.clone())
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "confirm-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.cancel_confirm(cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "confirm-ok",
+                    dialog.confirm_label.clone(),
+                    DialogButtonKind::Danger,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.confirm_action(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "confirm-overlay",
+            p,
+            dialog_shell(p, "confirm-dialog", 440.0, children),
+        )
     }
 
     fn render_menu(
@@ -1937,35 +3260,11 @@ impl FileManagerApp {
         let p = self.palette;
         let top = menu_has_top_row(menu);
         let (width, height) = menu_size(menu);
-        let win_w = f32::from(window.viewport_size().width);
-        let win_h = f32::from(window.viewport_size().height);
-        let (mut x, mut y) = match menu.anchor {
-            Some(anchor) => {
-                let x = if anchor.align_right {
-                    f32::from(anchor.right) - width
-                } else {
-                    f32::from(anchor.left)
-                };
-                (x, f32::from(anchor.bottom) + 4.0)
-            }
-            None => (f32::from(menu.pos.x), f32::from(menu.pos.y)),
-        };
-        if x + width > win_w - 8.0 {
-            x = win_w - width - 8.0;
-        }
-        if x < 8.0 {
-            x = 8.0;
-        }
-        if y + height > win_h - 8.0 {
-            y = match menu.anchor {
-                Some(anchor) => f32::from(anchor.bottom) - CMD_BTN_H - 4.0 - height,
-                None => f32::from(menu.pos.y) - height,
-            };
-        }
-        if y < 8.0 {
-            y = 8.0;
-        }
+        let pos = menu.resolved_position(window.viewport_size(), size(px(width), px(height)));
+        let menu_x = f32::from(pos.x);
+        let menu_y = f32::from(pos.y);
         let mut children: Vec<AnyElement> = Vec::new();
+        let mut item_top = menu_y + MENU_PAD + if top { MENU_TOP_ROW_H } else { 0.0 };
         if top {
             let mut row = div()
                 .flex()
@@ -2049,11 +3348,14 @@ impl FileManagerApp {
                         .bg(rgb(p.border_menu))
                         .into_any_element(),
                 );
+                item_top += MENU_SEP_H;
             }
             count += 1;
             let action = item.action.clone();
             let enabled = item.enabled;
             let highlighted = menu.highlight == Some(ix) && enabled;
+            let submenu = item.submenu.clone();
+            let has_submenu = submenu.is_some();
             let mut row = div()
                 .id(("menu-item", ix))
                 .flex()
@@ -2070,14 +3372,37 @@ impl FileManagerApp {
                 row = row
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(p.bg_menu_hover)))
-                    .active(|s| s.bg(rgb(p.bg_menu_pressed)))
-                    .on_mouse_down(
+                    .active(|s| s.bg(rgb(p.bg_menu_pressed)));
+                if let Some(submenu_items) = submenu {
+                    let anchor = MenuAnchor {
+                        left: px(menu_x),
+                        right: px(menu_x + width),
+                        bottom: px(item_top - 4.0),
+                        align_right: false,
+                    };
+                    row = row.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.menu = Some(Menu {
+                                pos: point(px(0.), px(0.)),
+                                items: submenu_items.clone(),
+                                anchor: Some(anchor),
+                                side: true,
+                                highlight: None,
+                            });
+                            cx.notify();
+                        }),
+                    );
+                } else {
+                    row = row.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             this.menu = None;
                             this.perform_action(action.clone(), window, cx);
                         }),
                     );
+                }
             }
             if let Some(icon_name) = item.icon {
                 row = row.child(icon(
@@ -2107,13 +3432,17 @@ impl FileManagerApp {
                         .child(shortcut),
                 );
             }
+            if has_submenu {
+                row = row.child(icon("chevron_right", 12., p.text_secondary));
+            }
             children.push(row.into_any_element());
+            item_top += MENU_ITEM_H;
         }
         div()
             .id("context-menu")
             .absolute()
-            .left(px(x))
-            .top(px(y))
+            .left(pos.x)
+            .top(pos.y)
             .w(px(width))
             .flex()
             .flex_col()
@@ -2161,6 +3490,15 @@ impl Render for FileManagerApp {
             .child(self.render_statusbar(cx))
             .when_some(self.properties.as_ref(), |el, props| {
                 el.child(self.render_properties(props, cx))
+            })
+            .when_some(self.open_with.as_ref(), |el, state| {
+                el.child(self.render_open_with(state, cx))
+            })
+            .when_some(self.conflict.as_ref(), |el, dialog| {
+                el.child(self.render_conflict(dialog, cx))
+            })
+            .when_some(self.confirm.as_ref(), |el, dialog| {
+                el.child(self.render_confirm(dialog, cx))
             })
             .when_some(self.menu.as_ref(), |el, menu| {
                 el.child(

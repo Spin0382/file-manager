@@ -42,6 +42,7 @@ icons!(
     "document",
     "document_add",
     "document_pdf",
+    "eject",
     "error_circle",
     "eye",
     "folder",
