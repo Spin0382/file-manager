@@ -896,6 +896,7 @@ struct RowView {
     visible_ix: usize,
     hovered: bool,
     hover_gen: u64,
+    hover_epoch: Rc<Cell<u64>>,
 }
 
 impl Render for RowView {
@@ -931,12 +932,16 @@ impl Render for RowView {
                     }
                     row.hover_gen = row.hover_gen.wrapping_add(1);
                     let generation = row.hover_gen;
+                    let epoch = row.hover_epoch.get();
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(25))
                             .await;
                         let _ = this.update(cx, |row, cx| {
-                            if row.hover_gen == generation && !row.hovered {
+                            if row.hover_gen == generation
+                                && row.hover_epoch.get() == epoch
+                                && !row.hovered
+                            {
                                 row.hovered = true;
                                 cx.notify();
                             }
@@ -1042,6 +1047,7 @@ fn list_viewport_width(app: &FileManagerApp, window: &Window) -> f32 {
 fn row_view(
     rows: &Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     app: &WeakEntity<FileManagerApp>,
+    hover_epoch: &Rc<Cell<u64>>,
     cx: &mut App,
     visible_ix: usize,
 ) -> Entity<RowView> {
@@ -1054,6 +1060,7 @@ fn row_view(
         visible_ix,
         hovered: false,
         hover_gen: 0,
+        hover_epoch: hover_epoch.clone(),
     });
     rows.insert(visible_ix, view.clone());
     if rows.len() > 512 {
@@ -1067,6 +1074,8 @@ struct FileList {
     list_key: Option<(usize, u32)>,
     last_thumbs: Vec<PathBuf>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
+    hover_epoch: Rc<Cell<u64>>,
+    last_offset: Cell<f32>,
 }
 
 impl FileList {
@@ -1076,6 +1085,8 @@ impl FileList {
             list_key: None,
             last_thumbs: Vec::new(),
             rows: Rc::new(RefCell::new(HashMap::new())),
+            hover_epoch: Rc::new(Cell::new(0)),
+            last_offset: Cell::new(0.0),
         }
     }
 
@@ -1284,10 +1295,20 @@ impl Render for FileList {
             };
             list_state.scroll_to_reveal_item(row);
         }
+        let top = list_state.logical_scroll_top();
+        let offset = top.item_ix as f32 * row_h + f32::from(top.offset_in_item);
+        if (offset - self.last_offset.get()).abs() > 0.5 {
+            self.last_offset.set(offset);
+            self.hover_epoch.set(self.hover_epoch.get().wrapping_add(1));
+        }
+        {
+            let epoch = self.hover_epoch.clone();
+            list_state.set_scroll_handler(move |_event, _window, _cx| {
+                epoch.set(epoch.get().wrapping_add(1));
+            });
+        }
         let mut thumb_paths: Vec<PathBuf> = Vec::new();
         if app.settings.previews && len > 0 {
-            let top = list_state.logical_scroll_top();
-            let offset = top.item_ix as f32 * row_h + f32::from(top.offset_in_item);
             let first_row = ((offset / row_h).floor() as usize).min(total_rows.saturating_sub(1));
             let visible_rows = (viewport_h / row_h).ceil() as usize + 2;
             let end_row = (first_row + visible_rows).min(total_rows);
@@ -1316,8 +1337,9 @@ impl Render for FileList {
         }
         let app_weak = self.app.clone();
         let rows = self.rows.clone();
+        let hover_epoch = self.hover_epoch.clone();
         let list_view = keyed_view(window, cx, "list-view", || {
-            ListView::new(app_weak.clone(), rows.clone())
+            ListView::new(app_weak.clone(), rows.clone(), hover_epoch.clone())
         });
         let scrollbar_view = keyed_view(window, cx, "scrollbar-view", || {
             ScrollbarView::new(app_weak.clone())
@@ -1389,14 +1411,20 @@ impl Render for FileList {
 struct ListView {
     app: WeakEntity<FileManagerApp>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
+    hover_epoch: Rc<Cell<u64>>,
 }
 
 impl ListView {
     fn new(
         app: WeakEntity<FileManagerApp>,
         rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
+        hover_epoch: Rc<Cell<u64>>,
     ) -> Self {
-        Self { app, rows }
+        Self {
+            app,
+            rows,
+            hover_epoch,
+        }
     }
 }
 
@@ -1416,6 +1444,7 @@ impl Render for ListView {
         };
         let app = self.app.clone();
         let rows = self.rows.clone();
+        let hover_epoch = self.hover_epoch.clone();
         div()
             .flex()
             .flex_1()
@@ -1453,7 +1482,9 @@ impl Render for ListView {
                         let mut cells: Vec<AnyElement> =
                             Vec::with_capacity(end.saturating_sub(start));
                         for ix in start..end {
-                            cells.push(row_view(&rows, &app, cx, ix).into_any_element());
+                            cells.push(
+                                row_view(&rows, &app, &hover_epoch, cx, ix).into_any_element(),
+                            );
                         }
                         div()
                             .flex()
@@ -1463,7 +1494,7 @@ impl Render for ListView {
                             .children(cells)
                             .into_any_element()
                     } else {
-                        row_view(&rows, &app, cx, row_ix).into_any_element()
+                        row_view(&rows, &app, &hover_epoch, cx, row_ix).into_any_element()
                     }
                 })
                 .flex_1()
