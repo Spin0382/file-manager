@@ -854,6 +854,22 @@ fn clear_hover(hover: &HoverState, cx: &mut App) {
     }
 }
 
+struct RowHover {
+    hovered: bool,
+    row: WeakEntity<RowView>,
+}
+
+impl RowHover {
+    fn listener(&self) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        let row = self.row.clone();
+        move |hovered: &bool, _window, cx| {
+            if let Some(row) = row.upgrade() {
+                row.update(cx, |row, cx| row.on_hover(*hovered, cx));
+            }
+        }
+    }
+}
+
 struct RowView {
     app: WeakEntity<FileManagerApp>,
     visible_ix: usize,
@@ -929,31 +945,26 @@ impl Render for RowView {
             .borrow()
             .as_ref()
             .is_some_and(|(hix, _)| *hix == ix);
-        let row_weak = cx.entity().downgrade();
+        let hover = RowHover {
+            hovered,
+            row: cx.entity().downgrade(),
+        };
         app_entity.read_with(cx, |app, _| {
             let view_mode = app.tab().view_mode;
             let width = list_viewport_width(app, window);
             match view_mode {
                 ViewMode::Details => app
-                    .render_row(ix, focused, width, hovered, &row_cx, row_weak.clone())
+                    .render_row(ix, focused, width, &hover, &row_cx)
                     .into_any_element(),
                 ViewMode::List => app
-                    .render_list_row(ix, focused, hovered, &row_cx, row_weak.clone())
+                    .render_list_row(ix, focused, &hover, &row_cx)
                     .into_any_element(),
                 _ => {
                     let columns = view_mode.columns(width).max(1);
                     let (_, cell_h) = icon_cell_size(view_mode);
                     let cell_w = width / columns as f32;
-                    app.render_icon_cell(
-                        ix,
-                        cell_w,
-                        cell_h,
-                        focused,
-                        hovered,
-                        &row_cx,
-                        row_weak.clone(),
-                    )
-                    .into_any_element()
+                    app.render_icon_cell(ix, cell_w, cell_h, focused, &hover, &row_cx)
+                        .into_any_element()
                 }
             }
         })
@@ -1704,9 +1715,8 @@ impl FileManagerApp {
         cell_w: f32,
         cell_h: f32,
         focused: bool,
-        hovered: bool,
+        hover: &RowHover,
         cx: &AppCx,
-        row: WeakEntity<RowView>,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1763,12 +1773,8 @@ impl FileManagerApp {
                     p.border_subtle
                 }))
             })
-            .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
-            .on_hover(move |hovered: &bool, _window, cx| {
-                if let Some(row) = row.upgrade() {
-                    row.update(cx, |row, cx| row.on_hover(*hovered, cx));
-                }
-            })
+            .when(!selected && hover.hovered, |el| el.bg(rgb(p.bg_row_hover)))
+            .on_hover(hover.listener())
             .when(cut, |el| el.opacity(0.5))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1802,9 +1808,8 @@ impl FileManagerApp {
         &self,
         visible_ix: usize,
         focused: bool,
-        hovered: bool,
+        hover: &RowHover,
         cx: &AppCx,
-        row: WeakEntity<RowView>,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1843,12 +1848,8 @@ impl FileManagerApp {
             .h(px(self.tab().view_mode.row_height()))
             .w_full()
             .flex_none()
-            .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
-            .on_hover(move |hovered: &bool, _window, cx| {
-                if let Some(row) = row.upgrade() {
-                    row.update(cx, |row, cx| row.on_hover(*hovered, cx));
-                }
-            })
+            .when(!selected && hover.hovered, |el| el.bg(rgb(p.bg_row_hover)))
+            .on_hover(hover.listener())
             .when(cut, |el| el.opacity(0.5))
             .when(selected, |el| {
                 el.child(
@@ -1926,9 +1927,8 @@ impl FileManagerApp {
         visible_ix: usize,
         focused: bool,
         list_w: f32,
-        hovered: bool,
+        hover: &RowHover,
         cx: &AppCx,
-        row: WeakEntity<RowView>,
     ) -> Stateful<Div> {
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -1971,12 +1971,8 @@ impl FileManagerApp {
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex_none()
-            .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
-            .on_hover(move |hovered: &bool, _window, cx| {
-                if let Some(row) = row.upgrade() {
-                    row.update(cx, |row, cx| row.on_hover(*hovered, cx));
-                }
-            })
+            .when(!selected && hover.hovered, |el| el.bg(rgb(p.bg_row_hover)))
+            .on_hover(hover.listener())
             .when(cut, |el| el.opacity(0.5))
             .when(selected, |el| {
                 el.child(
