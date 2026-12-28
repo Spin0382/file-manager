@@ -1705,7 +1705,7 @@ impl FileManagerApp {
                     let mut cells: Vec<AnyElement> = Vec::new();
                     for ix in start..end {
                         cells.push(
-                            self.render_icon_cell(ix, cell_w, cell_h, focused, cx)
+                            probe_row_view(cx, 2, ix, focused, 0.0, cell_w, cell_h)
                                 .into_any_element(),
                         );
                     }
@@ -1720,11 +1720,11 @@ impl FileManagerApp {
                 .collect()
         } else if view_mode == ViewMode::List {
             (first_row..end_row)
-                .map(|ix| self.render_list_row(ix, focused, cx).into_any_element())
+                .map(|ix| probe_row_view(cx, 0, ix, focused, 0.0, 0.0, 0.0).into_any_element())
                 .collect()
         } else {
             (first_row..end_row)
-                .map(|ix| self.render_row(ix, focused, width, cx).into_any_element())
+                .map(|ix| probe_row_view(cx, 1, ix, focused, width, 0.0, 0.0).into_any_element())
                 .collect()
         };
         let show_scrollbar = content_h > viewport_h + 1.0;
@@ -2216,7 +2216,7 @@ impl FileManagerApp {
         cell_w: f32,
         cell_h: f32,
         focused: bool,
-        cx: &mut Context<Self>,
+        cx: &RowCx,
     ) -> Stateful<Div> {
         crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
@@ -2292,12 +2292,7 @@ impl FileManagerApp {
             })
     }
 
-    fn render_list_row(
-        &self,
-        visible_ix: usize,
-        focused: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn render_list_row(&self, visible_ix: usize, focused: bool, cx: &RowCx) -> Stateful<Div> {
         crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -2414,7 +2409,7 @@ impl FileManagerApp {
         visible_ix: usize,
         focused: bool,
         list_w: f32,
-        cx: &mut Context<Self>,
+        cx: &RowCx,
     ) -> Stateful<Div> {
         crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = self.palette;
@@ -3532,6 +3527,107 @@ impl Render for ProbeContentPane {
         let app = self.app.clone();
         app.update(cx, |app, cx| app.render_content(window, cx))
     }
+}
+
+struct RowCx {
+    app: WeakEntity<FileManagerApp>,
+}
+
+impl RowCx {
+    fn listener<E: ?Sized>(
+        &self,
+        listener: impl Fn(&mut FileManagerApp, &E, &mut Window, &mut Context<FileManagerApp>) + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let app = self.app.clone();
+        move |event: &E, window: &mut Window, cx: &mut App| {
+            app.update(cx, |app, cx| listener(app, event, window, cx))
+                .ok();
+        }
+    }
+}
+
+struct ProbeRowView {
+    app: Entity<FileManagerApp>,
+    kind: u8,
+    visible_ix: usize,
+    focused: bool,
+    list_w: f32,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+impl Render for ProbeRowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = self.app.clone();
+        let row_cx = RowCx {
+            app: self.app.downgrade(),
+        };
+        let (kind, ix, focused, list_w, cell_w, cell_h) = (
+            self.kind,
+            self.visible_ix,
+            self.focused,
+            self.list_w,
+            self.cell_w,
+            self.cell_h,
+        );
+        app.read_with(cx, |app, _| match kind {
+            0 => app.render_list_row(ix, focused, &row_cx).into_any_element(),
+            1 => app
+                .render_row(ix, focused, list_w, &row_cx)
+                .into_any_element(),
+            _ => app
+                .render_icon_cell(ix, cell_w, cell_h, focused, &row_cx)
+                .into_any_element(),
+        })
+    }
+}
+
+thread_local! {
+    static PROBE_ROW_VIEWS: std::cell::RefCell<std::collections::HashMap<usize, Entity<ProbeRowView>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PROBE_ROW_META: std::cell::RefCell<std::collections::HashMap<usize, (u8, bool, f32, f32, f32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn probe_row_view(
+    cx: &mut Context<FileManagerApp>,
+    kind: u8,
+    visible_ix: usize,
+    focused: bool,
+    list_w: f32,
+    cell_w: f32,
+    cell_h: f32,
+) -> Entity<ProbeRowView> {
+    let meta = (kind, focused, list_w, cell_w, cell_h);
+    let existing = PROBE_ROW_VIEWS.with(|m| m.borrow().get(&visible_ix).cloned());
+    if let Some(view) = existing {
+        let changed = PROBE_ROW_META.with(|m| m.borrow().get(&visible_ix) != Some(&meta));
+        if changed {
+            PROBE_ROW_META.with(|m| m.borrow_mut().insert(visible_ix, meta));
+            view.update(cx, |v, cx| {
+                v.kind = kind;
+                v.focused = focused;
+                v.list_w = list_w;
+                v.cell_w = cell_w;
+                v.cell_h = cell_h;
+                cx.notify();
+            });
+        }
+        return view;
+    }
+    let parent = cx.entity();
+    let view = cx.new(|_| ProbeRowView {
+        app: parent,
+        kind,
+        visible_ix,
+        focused,
+        list_w,
+        cell_w,
+        cell_h,
+    });
+    PROBE_ROW_VIEWS.with(|m| m.borrow_mut().insert(visible_ix, view.clone()));
+    PROBE_ROW_META.with(|m| m.borrow_mut().insert(visible_ix, meta));
+    view
 }
 
 impl Render for FileManagerApp {
