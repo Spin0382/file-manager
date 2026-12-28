@@ -202,8 +202,11 @@ fn gio_icon(monitor: &str, themed: &str) -> &'static str {
     if monitor.contains("Network") || monitor.contains("SMB") || monitor.contains("NFS") {
         return "share";
     }
-    if themed.contains("multimedia-player") {
-        return "hard_drive";
+    if themed.contains("multimedia-player") || themed.contains("phone") || themed.contains("mtp") {
+        return "phone";
+    }
+    if themed.contains("optical") || themed.contains("cd") || themed.contains("dvd") {
+        return "disc";
     }
     "hard_drive"
 }
