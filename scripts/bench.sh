@@ -19,7 +19,7 @@ ACTIVE_SECONDS="${BENCH_ACTIVE_SECONDS:-10}"
 ATTACH_PID=""
 
 usage() {
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
