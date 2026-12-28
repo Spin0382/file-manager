@@ -880,6 +880,7 @@ struct RowView {
 
 impl Render for RowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::PROBE_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
@@ -1152,6 +1153,7 @@ impl FileList {
 
 impl Render for FileList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::PROBE_FILELIST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(app_entity) = self.app.upgrade() else {
             return div().size_full().into_any_element();
         };
@@ -4215,6 +4217,7 @@ impl FileManagerApp {
 
 impl Render for FileManagerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::PROBE_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let preview_target = if self.preview_pane {
             let tab = self.tab();
             tab.visible

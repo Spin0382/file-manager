@@ -16,10 +16,33 @@ use gpui_platform::application;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub static PROBE_ROOT: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_FILELIST: AtomicU64 = AtomicU64::new(0);
+pub static PROBE_ROWS: AtomicU64 = AtomicU64::new(0);
+
 fn main() {
+    std::thread::spawn(|| {
+        let mut last = (0u64, 0u64, 0u64);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = (
+                PROBE_ROOT.load(Ordering::Relaxed),
+                PROBE_FILELIST.load(Ordering::Relaxed),
+                PROBE_ROWS.load(Ordering::Relaxed),
+            );
+            eprintln!(
+                "PROBE root={} filelist={} rows={}",
+                now.0 - last.0,
+                now.1 - last.1,
+                now.2 - last.2
+            );
+            last = now;
+        }
+    });
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
