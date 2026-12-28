@@ -1072,10 +1072,8 @@ fn row_view(
 struct FileList {
     app: WeakEntity<FileManagerApp>,
     list_key: Option<(usize, u32)>,
-    last_thumbs: Vec<PathBuf>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     hover_epoch: Rc<Cell<u64>>,
-    last_offset: Cell<f32>,
 }
 
 impl FileList {
@@ -1083,10 +1081,8 @@ impl FileList {
         Self {
             app,
             list_key: None,
-            last_thumbs: Vec::new(),
             rows: Rc::new(RefCell::new(HashMap::new())),
             hover_epoch: Rc::new(Cell::new(0)),
-            last_offset: Cell::new(0.0),
         }
     }
 
@@ -1220,18 +1216,7 @@ impl Render for FileList {
         let app = app_entity.read(cx);
         let p = app.palette;
         let view_mode = app.tab().view_mode;
-        let (
-            len,
-            loading,
-            error,
-            empty,
-            empty_text,
-            list_state,
-            columns,
-            cell_h,
-            width,
-            viewport_h,
-        ) = {
+        let (len, loading, error, empty, empty_text, list_state, columns, cell_h, width) = {
             let tab = app.tab();
             let len = tab.visible.len();
             let loading = tab.loading || tab.search_loading;
@@ -1245,20 +1230,6 @@ impl Render for FileList {
             let width = list_viewport_width(app, window);
             let columns = app.columns_for(view_mode, width).max(1);
             let (_, cell_h) = app.cell_size_for(view_mode);
-            let chrome = CHROME_H
-                + if view_mode == ViewMode::Details {
-                    LIST_HEADER_H
-                } else {
-                    0.0
-                };
-            let viewport_h = {
-                let h = f32::from(tab.list.viewport_bounds().size.height);
-                if h > 0.0 {
-                    h
-                } else {
-                    (f32::from(window.viewport_size().height) - chrome).max(32.0)
-                }
-            };
             (
                 len,
                 loading,
@@ -1269,14 +1240,9 @@ impl Render for FileList {
                 columns,
                 cell_h,
                 width,
-                viewport_h,
             )
         };
-        let row_h = if view_mode.is_icons() {
-            cell_h
-        } else {
-            app.cell_size_for(view_mode).1
-        };
+        let row_h = cell_h;
         let total_rows = if view_mode.is_icons() {
             len.div_ceil(columns)
         } else {
@@ -1295,46 +1261,17 @@ impl Render for FileList {
             };
             list_state.scroll_to_reveal_item(row);
         }
-        let top = list_state.logical_scroll_top();
-        let offset = top.item_ix as f32 * row_h + f32::from(top.offset_in_item);
-        if (offset - self.last_offset.get()).abs() > 0.5 {
-            self.last_offset.set(offset);
-            self.hover_epoch.set(self.hover_epoch.get().wrapping_add(1));
-        }
         {
             let epoch = self.hover_epoch.clone();
             list_state.set_scroll_handler(move |_event, _window, _cx| {
                 epoch.set(epoch.get().wrapping_add(1));
             });
         }
-        let mut thumb_paths: Vec<PathBuf> = Vec::new();
-        if app.settings.previews && len > 0 {
-            let first_row = ((offset / row_h).floor() as usize).min(total_rows.saturating_sub(1));
-            let visible_rows = (viewport_h / row_h).ceil() as usize + 2;
-            let end_row = (first_row + visible_rows).min(total_rows);
-            let (start_ix, end_ix) = if view_mode.is_icons() {
-                ((first_row * columns).min(len), (end_row * columns).min(len))
-            } else {
-                (first_row.min(len), end_row.min(len))
-            };
-            for ix in start_ix..end_ix {
-                let entry = &app.tab().entries[app.tab().visible[ix]];
-                if thumbs::is_previewable(&entry.path) {
-                    thumb_paths.push(entry.path.clone());
-                }
-            }
-        }
         let header = if view_mode == ViewMode::Details {
             Some(self.render_list_header(app, width, cx))
         } else {
             None
         };
-        if thumb_paths != self.last_thumbs {
-            self.last_thumbs = thumb_paths.clone();
-            let _ = self
-                .app
-                .update(cx, |app, cx| app.request_thumbs(&thumb_paths, cx));
-        }
         let app_weak = self.app.clone();
         let rows = self.rows.clone();
         let hover_epoch = self.hover_epoch.clone();
@@ -1413,6 +1350,8 @@ struct ListView {
     app: WeakEntity<FileManagerApp>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     hover_epoch: Rc<Cell<u64>>,
+    last_thumbs: Vec<PathBuf>,
+    last_offset: Cell<f32>,
 }
 
 impl ListView {
@@ -1425,6 +1364,8 @@ impl ListView {
             app,
             rows,
             hover_epoch,
+            last_thumbs: Vec::new(),
+            last_offset: Cell::new(0.0),
         }
     }
 }
@@ -1434,15 +1375,71 @@ impl Render for ListView {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
-        let (list_state, view_mode, columns, cell_h) = {
+        let (list_state, view_mode, columns, cell_h, total_rows, len, viewport_h, offset) = {
             let app = app_entity.read(cx);
             let tab = app.tab();
             let view_mode = tab.view_mode;
             let width = list_viewport_width(app, window);
             let columns = app.columns_for(view_mode, width).max(1);
             let (_, cell_h) = app.cell_size_for(view_mode);
-            (tab.list.clone(), view_mode, columns, cell_h)
+            let len = tab.visible.len();
+            let total_rows = if view_mode.is_icons() {
+                len.div_ceil(columns)
+            } else {
+                len
+            };
+            let chrome = CHROME_H
+                + if view_mode == ViewMode::Details {
+                    LIST_HEADER_H
+                } else {
+                    0.0
+                };
+            let viewport_h = {
+                let h = f32::from(tab.list.viewport_bounds().size.height);
+                if h > 0.0 {
+                    h
+                } else {
+                    (f32::from(window.viewport_size().height) - chrome).max(32.0)
+                }
+            };
+            let list_state = tab.list.clone();
+            let top = list_state.logical_scroll_top();
+            let offset = top.item_ix as f32 * cell_h + f32::from(top.offset_in_item);
+            (
+                list_state, view_mode, columns, cell_h, total_rows, len, viewport_h, offset,
+            )
         };
+        if (offset - self.last_offset.get()).abs() > 0.5 {
+            self.last_offset.set(offset);
+            self.hover_epoch.set(self.hover_epoch.get().wrapping_add(1));
+        }
+        let mut thumb_paths: Vec<PathBuf> = Vec::new();
+        {
+            let app = app_entity.read(cx);
+            if app.settings.previews && len > 0 {
+                let first_row =
+                    ((offset / cell_h).floor() as usize).min(total_rows.saturating_sub(1));
+                let visible_rows = (viewport_h / cell_h).ceil() as usize + 2;
+                let end_row = (first_row + visible_rows).min(total_rows);
+                let (start_ix, end_ix) = if view_mode.is_icons() {
+                    ((first_row * columns).min(len), (end_row * columns).min(len))
+                } else {
+                    (first_row.min(len), end_row.min(len))
+                };
+                for ix in start_ix..end_ix {
+                    let entry = &app.tab().entries[app.tab().visible[ix]];
+                    if thumbs::is_previewable(&entry.path) {
+                        thumb_paths.push(entry.path.clone());
+                    }
+                }
+            }
+        }
+        if thumb_paths != self.last_thumbs {
+            self.last_thumbs = thumb_paths.clone();
+            let _ = self
+                .app
+                .update(cx, |app, cx| app.request_thumbs(&thumb_paths, cx));
+        }
         let app = self.app.clone();
         let rows = self.rows.clone();
         let hover_epoch = self.hover_epoch.clone();
@@ -1653,7 +1650,7 @@ impl Render for ScrollbarView {
                         let Some(drag) = state.as_mut() else {
                             return;
                         };
-                        if now.duration_since(drag.last_notify) >= Duration::from_millis(14) {
+                        if now.duration_since(drag.last_notify) >= Duration::from_millis(20) {
                             drag.last_notify = now;
                             drag.pending = false;
                             true
@@ -1666,7 +1663,7 @@ impl Render for ScrollbarView {
                                 let lv = lv_move.clone();
                                 cx.spawn(async move |cx: &mut AsyncApp| {
                                     cx.background_executor()
-                                        .timer(Duration::from_millis(16))
+                                        .timer(Duration::from_millis(20))
                                         .await;
                                     cx.update(|cx| {
                                         let mut state = drag.borrow_mut();
