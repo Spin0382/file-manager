@@ -9,11 +9,12 @@ use crate::theme::{self, Palette, ThemeMode};
 use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
@@ -112,6 +113,11 @@ impl ThemeChoice {
 pub const SIDEBAR_MIN_WIDTH: f32 = 160.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 360.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
+pub const ICON_SIZE_MIN: f32 = 48.0;
+pub const ICON_SIZE_MAX: f32 = 160.0;
+pub const ICON_SIZE_DEFAULT: f32 = 96.0;
+const FOLDER_CACHE_LIMIT: usize = 32;
+const THUMB_CACHE_LIMIT: usize = 512;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -123,6 +129,7 @@ pub struct Settings {
     pub previews: bool,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
+    pub icon_size: f32,
 }
 
 impl Default for Settings {
@@ -136,6 +143,7 @@ impl Default for Settings {
             previews: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_collapsed: false,
+            icon_size: ICON_SIZE_DEFAULT,
         }
     }
 }
@@ -145,6 +153,25 @@ pub enum ThumbState {
     Loading,
     Ready(Arc<RenderImage>),
     Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub path: PathBuf,
+    pub selected: HashSet<PathBuf>,
+    pub scroll_offset: f32,
+    pub focus: Option<PathBuf>,
+}
+
+impl HistoryEntry {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            selected: HashSet::new(),
+            scroll_offset: 0.0,
+            focus: None,
+        }
+    }
 }
 
 pub struct Tab {
@@ -161,7 +188,7 @@ pub struct Tab {
     pub show_hidden: bool,
     pub show_extensions: bool,
     pub view_mode: ViewMode,
-    pub history: Vec<PathBuf>,
+    pub history: Vec<HistoryEntry>,
     pub history_pos: usize,
     pub loading: bool,
     pub error: Option<String>,
@@ -175,6 +202,10 @@ pub struct Tab {
     search_cancel: Option<Arc<AtomicBool>>,
     folder_entries: Option<Vec<Entry>>,
     pending_select: Option<HashSet<PathBuf>>,
+    pending_focus: Option<PathBuf>,
+    pending_scroll: Option<f32>,
+    folder_cache: HashMap<PathBuf, Vec<Entry>>,
+    folder_cache_order: VecDeque<PathBuf>,
 }
 
 impl Tab {
@@ -193,13 +224,13 @@ impl Tab {
             show_hidden: false,
             show_extensions: true,
             view_mode: ViewMode::Details,
-            history: vec![path],
+            history: vec![HistoryEntry::new(path)],
             history_pos: 0,
             loading: true,
             error: None,
             request: 0,
             scroll: ScrollHandle::new(),
-            search_scope: SearchScope::AllSubfolders,
+            search_scope: SearchScope::CurrentFolder,
             searching: false,
             search_loading: false,
             search_truncated: false,
@@ -207,6 +238,29 @@ impl Tab {
             search_cancel: None,
             folder_entries: None,
             pending_select: None,
+            pending_focus: None,
+            pending_scroll: None,
+            folder_cache: HashMap::new(),
+            folder_cache_order: VecDeque::new(),
+        }
+    }
+
+    fn cache_folder(&mut self, path: PathBuf, entries: Vec<Entry>) {
+        if !self.folder_cache.contains_key(&path) {
+            self.folder_cache_order.push_back(path.clone());
+            while self.folder_cache_order.len() > FOLDER_CACHE_LIMIT {
+                if let Some(old) = self.folder_cache_order.pop_front() {
+                    self.folder_cache.remove(&old);
+                }
+            }
+        }
+        self.folder_cache.insert(path, entries);
+    }
+
+    fn remove_cached_folder(&mut self, path: &Path) {
+        self.folder_cache.remove(path);
+        if let Some(pos) = self.folder_cache_order.iter().position(|p| p == path) {
+            self.folder_cache_order.remove(pos);
         }
     }
 
@@ -578,6 +632,112 @@ fn text_move_end(
     *cursor = len;
 }
 
+fn is_path_word_separator(ch: char) -> bool {
+    ch.is_whitespace() || ch == '/'
+}
+
+fn prev_path_word_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i > 0 {
+        let prev = prev_boundary(text, i);
+        if !text[prev..i].chars().all(is_path_word_separator) {
+            break;
+        }
+        i = prev;
+    }
+    while i > 0 {
+        let prev = prev_boundary(text, i);
+        if text[prev..i].chars().all(is_path_word_separator) {
+            break;
+        }
+        i = prev;
+    }
+    i
+}
+
+fn next_path_word_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i < text.len() {
+        let next = next_boundary(text, i);
+        if !text[i..next].chars().all(is_path_word_separator) {
+            break;
+        }
+        i = next;
+    }
+    while i < text.len() {
+        let next = next_boundary(text, i);
+        if text[i..next].chars().all(is_path_word_separator) {
+            break;
+        }
+        i = next;
+    }
+    i
+}
+
+fn text_move_word(
+    text: &str,
+    cursor: &mut usize,
+    selection: &mut Option<(usize, usize)>,
+    left: bool,
+    shift: bool,
+) {
+    let boundary = |index: usize| {
+        if left {
+            prev_path_word_boundary(text, index)
+        } else {
+            next_path_word_boundary(text, index)
+        }
+    };
+    if shift {
+        match text_selected_range(text, *selection) {
+            Some((start, end)) if (left && *cursor == end) || (!left && *cursor == start) => {
+                let next = boundary(*cursor);
+                *selection = if left {
+                    if next > start {
+                        Some((start, next))
+                    } else {
+                        None
+                    }
+                } else if next < end {
+                    Some((next, end))
+                } else {
+                    None
+                };
+                *cursor = next;
+            }
+            Some((start, end)) => {
+                let next = boundary(*cursor);
+                *selection = if left {
+                    Some((next, end))
+                } else {
+                    Some((start, next))
+                };
+                *cursor = next;
+            }
+            None => {
+                let next = boundary(*cursor);
+                *selection = if left {
+                    if next < *cursor {
+                        Some((next, *cursor))
+                    } else {
+                        None
+                    }
+                } else if *cursor < next {
+                    Some((*cursor, next))
+                } else {
+                    None
+                };
+                *cursor = next;
+            }
+        }
+    } else {
+        *cursor = text_selected_range(text, *selection)
+            .map(|(start, end)| if left { start } else { end })
+            .unwrap_or_else(|| boundary(*cursor));
+        *selection = None;
+    }
+}
+
 impl RenameState {
     fn new(path: PathBuf, text: String, is_dir: bool) -> Self {
         let (start, end) = ops::rename_selection_range(&text, is_dir);
@@ -769,6 +929,106 @@ impl RenameState {
 
 pub struct PathEdit {
     pub text: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+}
+
+impl PathEdit {
+    fn new(text: String) -> Self {
+        let len = text.len();
+        Self {
+            text,
+            cursor: len,
+            selection: if len > 0 { Some((0, len)) } else { None },
+        }
+    }
+
+    fn selected_range(&self) -> Option<(usize, usize)> {
+        text_selected_range(&self.text, self.selection)
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        text_delete_selection(&mut self.text, &mut self.cursor, &mut self.selection)
+    }
+
+    fn insert(&mut self, insert: &str) {
+        text_insert(
+            &mut self.text,
+            &mut self.cursor,
+            &mut self.selection,
+            insert,
+        );
+    }
+
+    fn backspace(&mut self) {
+        text_backspace(&mut self.text, &mut self.cursor, &mut self.selection);
+    }
+
+    fn delete_forward(&mut self) {
+        text_delete_forward(&mut self.text, &mut self.cursor, &mut self.selection);
+    }
+
+    fn delete_word_back(&mut self) {
+        text_delete_word_back(&mut self.text, &mut self.cursor, &mut self.selection);
+    }
+
+    fn delete_word_forward(&mut self) {
+        text_delete_word_forward(&mut self.text, &mut self.cursor, &mut self.selection);
+    }
+
+    fn move_left(&mut self, shift: bool) {
+        text_move_left(&self.text, &mut self.cursor, &mut self.selection, shift);
+    }
+
+    fn move_right(&mut self, shift: bool) {
+        text_move_right(&self.text, &mut self.cursor, &mut self.selection, shift);
+    }
+
+    fn move_word_left(&mut self, shift: bool) {
+        text_move_word(
+            &self.text,
+            &mut self.cursor,
+            &mut self.selection,
+            true,
+            shift,
+        );
+    }
+
+    fn move_word_right(&mut self, shift: bool) {
+        text_move_word(
+            &self.text,
+            &mut self.cursor,
+            &mut self.selection,
+            false,
+            shift,
+        );
+    }
+
+    fn move_home(&mut self, shift: bool) {
+        text_move_home(&self.text, &mut self.cursor, &mut self.selection, shift);
+    }
+
+    fn move_end(&mut self, shift: bool) {
+        text_move_end(&self.text, &mut self.cursor, &mut self.selection, shift);
+    }
+
+    fn select_all(&mut self) {
+        self.selection = if self.text.is_empty() {
+            None
+        } else {
+            Some((0, self.text.len()))
+        };
+        self.cursor = self.text.len();
+    }
+
+    fn set_cursor(&mut self, index: usize) {
+        let mut index = index.min(self.text.len());
+        while !self.text.is_char_boundary(index) {
+            index -= 1;
+        }
+        self.cursor = index;
+        self.selection = None;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -887,12 +1147,75 @@ pub struct OperationProgress {
 #[derive(Clone, Debug, Default)]
 pub struct StatusSummary {
     pub total: usize,
+    pub folders: usize,
+    pub files: usize,
+    pub total_bytes: u64,
+    pub free_bytes: Option<u64>,
     pub selected: usize,
+    pub selected_count: usize,
     pub selected_bytes: u64,
+    pub selected_name: Option<String>,
+    pub selected_size: Option<u64>,
+    pub selected_kind: Option<String>,
+    pub selected_is_dir: bool,
     pub searching: bool,
     pub search_loading: bool,
     pub truncated: bool,
     pub text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StatusCounts {
+    folders: usize,
+    files: usize,
+    total_bytes: u64,
+    selected_count: usize,
+    selected_bytes: u64,
+    selected_name: Option<String>,
+    selected_size: Option<u64>,
+    selected_kind: Option<String>,
+    selected_is_dir: bool,
+}
+
+fn compute_status_counts(
+    entries: &[Entry],
+    visible: &[usize],
+    selected: &HashSet<PathBuf>,
+) -> StatusCounts {
+    let mut counts = StatusCounts::default();
+    for &ix in visible {
+        let Some(entry) = entries.get(ix) else {
+            continue;
+        };
+        if entry.is_dir() {
+            counts.folders += 1;
+        } else {
+            counts.files += 1;
+            counts.total_bytes = counts.total_bytes.saturating_add(entry.size);
+        }
+        if selected.contains(&entry.path) {
+            counts.selected_count += 1;
+            if !entry.is_dir() {
+                counts.selected_bytes = counts.selected_bytes.saturating_add(entry.size);
+            }
+            if counts.selected_count == 1 {
+                counts.selected_name = Some(entry.name.clone());
+                counts.selected_kind = Some(fs::type_label(entry).to_string());
+                counts.selected_is_dir = entry.is_dir();
+                counts.selected_size = if entry.is_dir() {
+                    None
+                } else {
+                    Some(entry.size)
+                };
+            } else {
+                counts.selected_name = None;
+                counts.selected_kind = None;
+                counts.selected_is_dir = false;
+                counts.selected_size = None;
+            }
+        }
+    }
+    counts
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -959,6 +1282,7 @@ pub enum MenuAction {
     Undo,
     Unmount(PathBuf),
     Eject(PathBuf),
+    Mount(String),
     CopyPath(PathBuf),
     NewTab,
     CloseTab,
@@ -1366,6 +1690,7 @@ pub struct FileManagerApp {
     pub settings_open: bool,
     pub thumbs: HashMap<PathBuf, ThumbState>,
     pub preview_image: Option<(PathBuf, Arc<RenderImage>)>,
+    free_space_cache: RefCell<HashMap<PathBuf, (Instant, Option<u64>)>>,
     pub properties: Option<PropertiesState>,
     pub status: Option<String>,
     pub focus_handle: FocusHandle,
@@ -1385,13 +1710,12 @@ pub struct FileManagerApp {
     closed_tabs: Vec<PathBuf>,
     type_ahead: String,
     type_ahead_at: Option<std::time::Instant>,
-    path_edit_cursor: usize,
-    path_edit_selection: Option<(usize, usize)>,
     search_fresh: bool,
     path_edit_fresh: bool,
     next_request: u64,
     next_operation: u64,
     thumb_queue: VecDeque<(PathBuf, u32)>,
+    thumb_order: VecDeque<PathBuf>,
     thumb_worker_running: bool,
     thumbs_dir: Option<PathBuf>,
     preview_request: u64,
@@ -1559,6 +1883,79 @@ fn clamp_sidebar_width(width: f32) -> f32 {
     }
 }
 
+fn clamp_icon_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(ICON_SIZE_MIN, ICON_SIZE_MAX)
+    } else {
+        ICON_SIZE_DEFAULT
+    }
+}
+
+fn icon_size_for_value(icon_size: f32, mode: ViewMode) -> f32 {
+    match mode {
+        ViewMode::LargeIcons => icon_size,
+        ViewMode::MediumIcons => icon_size * 0.67,
+        ViewMode::SmallIcons => icon_size * 0.5,
+        ViewMode::List | ViewMode::Details => 24.0,
+    }
+}
+
+fn cell_size_for_value(icon_size: f32, mode: ViewMode) -> (f32, f32) {
+    if mode.is_icons() {
+        let icon = icon_size_for_value(icon_size, mode);
+        (icon + 24.0, icon + 36.0)
+    } else {
+        mode.cell_size()
+    }
+}
+
+fn columns_for_value(icon_size: f32, mode: ViewMode, viewport_width: f32) -> usize {
+    if !mode.is_icons() {
+        return 1;
+    }
+    let (width, _) = cell_size_for_value(icon_size, mode);
+    if width <= 0.0 {
+        return 1;
+    }
+    ((viewport_width / width).floor() as usize).max(1)
+}
+
+fn entries_equal(a: &[Entry], b: &[Entry]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(left, right)| {
+        left.name == right.name
+            && left.kind == right.kind
+            && left.size == right.size
+            && left.modified == right.modified
+            && left.is_symlink == right.is_symlink
+    })
+}
+
+fn lru_touch(order: &mut VecDeque<PathBuf>, path: &Path) {
+    if let Some(pos) = order.iter().position(|item| item == path)
+        && let Some(item) = order.remove(pos)
+    {
+        order.push_back(item);
+    }
+}
+
+fn lru_insert(order: &mut VecDeque<PathBuf>, path: &Path, limit: usize) -> Option<PathBuf> {
+    if let Some(pos) = order.iter().position(|item| item == path) {
+        if let Some(item) = order.remove(pos) {
+            order.push_back(item);
+        }
+        return None;
+    }
+    order.push_back(path.to_path_buf());
+    if order.len() > limit {
+        order.pop_front()
+    } else {
+        None
+    }
+}
+
 fn parse_settings(content: &str) -> Settings {
     let mut settings = Settings::default();
     for line in content.lines() {
@@ -1610,6 +2007,11 @@ fn parse_settings(content: &str) -> Settings {
                     settings.sidebar_collapsed = value;
                 }
             }
+            "icon_size" => {
+                if let Ok(size) = value.trim().parse::<f32>() {
+                    settings.icon_size = clamp_icon_size(size);
+                }
+            }
             _ => {}
         }
     }
@@ -1618,7 +2020,7 @@ fn parse_settings(content: &str) -> Settings {
 
 fn serialize_settings(settings: &Settings) -> String {
     format!(
-        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\n",
+        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\n",
         settings.theme.as_str(),
         settings.show_hidden,
         settings.show_extensions,
@@ -1627,6 +2029,7 @@ fn serialize_settings(settings: &Settings) -> String {
         settings.previews,
         settings.sidebar_width,
         settings.sidebar_collapsed,
+        settings.icon_size,
     )
 }
 
@@ -1774,7 +2177,7 @@ fn anchor_fallback(anchor: MenuAnchor) -> Point<Pixels> {
 }
 
 fn history_step_state(
-    history: &mut Vec<PathBuf>,
+    history: &mut Vec<HistoryEntry>,
     history_pos: &mut usize,
     forward: bool,
 ) -> Option<PathBuf> {
@@ -1786,7 +2189,7 @@ fn history_step_state(
         let mut target = None;
         let mut i = *history_pos + 1;
         while i < history.len() {
-            if history[i].is_dir() {
+            if history[i].path.is_dir() {
                 target = Some(i);
                 break;
             }
@@ -1807,7 +2210,7 @@ fn history_step_state(
         let mut i = *history_pos;
         while i > 0 {
             i -= 1;
-            if history[i].is_dir() {
+            if history[i].path.is_dir() {
                 target = Some(i);
                 break;
             }
@@ -1824,7 +2227,7 @@ fn history_step_state(
             }
         }
     }
-    history.get(*history_pos).cloned()
+    history.get(*history_pos).map(|entry| entry.path.clone())
 }
 
 impl FileManagerApp {
@@ -1857,6 +2260,7 @@ impl FileManagerApp {
             settings_open: false,
             thumbs: HashMap::new(),
             preview_image: None,
+            free_space_cache: RefCell::new(HashMap::new()),
             properties: None,
             status: None,
             focus_handle,
@@ -1876,25 +2280,42 @@ impl FileManagerApp {
             closed_tabs: Vec::new(),
             type_ahead: String::new(),
             type_ahead_at: None,
-            path_edit_cursor: 0,
-            path_edit_selection: None,
             search_fresh: false,
             path_edit_fresh: false,
             next_request: 0,
             next_operation: 0,
             thumb_queue: VecDeque::new(),
+            thumb_order: VecDeque::new(),
             thumb_worker_running: false,
             thumbs_dir: None,
             preview_request: 0,
             preview_pending: None,
         };
-        app.rebuild_places();
+        app.rebuild_places_fast();
         app.load_tab(0, cx);
+        cx.spawn(async move |this, cx| {
+            let list = cx.background_spawn(async { places::places() }).await;
+            this.update(cx, |app, cx| {
+                app.apply_places(list);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         app
     }
 
     fn rebuild_places(&mut self) {
-        let mut list = places::places();
+        let list = places::places();
+        self.apply_places(list);
+    }
+
+    fn rebuild_places_fast(&mut self) {
+        let list = places::places_fast();
+        self.apply_places(list);
+    }
+
+    fn apply_places(&mut self, mut list: Vec<Place>) {
         let insert_at = list
             .iter()
             .position(|place| matches!(place.kind, PlaceKind::Trash | PlaceKind::Root))
@@ -1940,6 +2361,11 @@ impl FileManagerApp {
         &mut self.tabs[self.active]
     }
 
+    #[allow(dead_code)]
+    pub fn cached_entries(&self, path: &Path) -> Option<&Vec<Entry>> {
+        self.tab().folder_cache.get(path)
+    }
+
     pub(crate) fn rebuild_visible(&mut self, tab_ix: usize) {
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
@@ -1974,12 +2400,14 @@ impl FileManagerApp {
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
         };
-        fs::sort_entries_with(
-            &mut tab.entries,
-            tab.sort_key,
-            tab.sort_asc,
-            tab.folders_first,
-        );
+        if !tab.searching {
+            fs::sort_entries_with(
+                &mut tab.entries,
+                tab.sort_key,
+                tab.sort_asc,
+                tab.folders_first,
+            );
+        }
         let existing: HashSet<PathBuf> = tab.entries.iter().map(|e| e.path.clone()).collect();
         if let Some(pending) = tab.pending_select.take() {
             tab.selected = pending
@@ -1999,6 +2427,19 @@ impl FileManagerApp {
         if tab.focus.is_some_and(|f| f >= tab.visible.len()) {
             tab.focus = None;
         }
+        let pending_focus = tab.pending_focus.take();
+        let pending_scroll = tab.pending_scroll.take();
+        let focus_ix = pending_focus.as_ref().and_then(|path| {
+            tab.visible
+                .iter()
+                .position(|&i| tab.entries[i].path == *path)
+        });
+        if let Some(ix) = focus_ix {
+            tab.focus = Some(ix);
+            if tab.anchor.is_none() {
+                tab.anchor = Some(ix);
+            }
+        }
         let first_selected = tab
             .visible
             .iter()
@@ -2011,16 +2452,33 @@ impl FileManagerApp {
                 if tab.anchor.is_none() {
                     tab.anchor = Some(ix);
                 }
-                scroll_to_index(tab, ix);
+                if let Some(offset) = pending_scroll {
+                    tab.scroll.set_offset(point(px(0.), px(-offset.max(0.0))));
+                } else {
+                    scroll_to_index(tab, ix);
+                }
             }
             None => {
-                tab.anchor = None;
-                tab.focus = None;
+                if focus_ix.is_none() {
+                    tab.anchor = None;
+                    tab.focus = None;
+                }
+                if let Some(offset) = pending_scroll {
+                    tab.scroll.set_offset(point(px(0.), px(-offset.max(0.0))));
+                }
             }
         }
     }
 
     pub(crate) fn load_tab(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        self.load_tab_inner(tab_ix, true, cx);
+    }
+
+    fn load_tab_force(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        self.load_tab_inner(tab_ix, false, cx);
+    }
+
+    fn load_tab_inner(&mut self, tab_ix: usize, use_cache: bool, cx: &mut Context<Self>) {
         if let Some(path) = self.tabs.get(tab_ix).map(|tab| tab.path.clone()) {
             self.sync_thumbs_dir(&path);
         }
@@ -2037,18 +2495,48 @@ impl FileManagerApp {
             return;
         };
         let path = tab.path.clone();
-        tab.loading = true;
-        tab.error = None;
-        tab.searching = false;
-        tab.search_loading = false;
-        tab.search_truncated = false;
-        tab.folder_entries = None;
+        let cached = if use_cache {
+            tab.folder_cache.get(&path).cloned()
+        } else {
+            None
+        };
+        let pending_before = tab.pending_select.clone();
+        let had_cache = cached.is_some();
+        if let Some(entries) = cached {
+            tab.entries = entries;
+            tab.loading = false;
+            tab.error = None;
+            tab.searching = false;
+            tab.search_loading = false;
+            tab.search_truncated = false;
+            tab.folder_entries = None;
+            self.finish_load(tab_ix);
+            if let Some(pending) = pending_before
+                && let Some(tab) = self.tabs.get_mut(tab_ix)
+            {
+                let existing: HashSet<&PathBuf> =
+                    tab.entries.iter().map(|entry| &entry.path).collect();
+                if pending.iter().any(|path| !existing.contains(path)) {
+                    tab.pending_select = Some(pending);
+                }
+            }
+        } else {
+            tab.loading = true;
+            tab.error = None;
+            tab.searching = false;
+            tab.search_loading = false;
+            tab.search_truncated = false;
+            tab.folder_entries = None;
+        }
         self.next_request += 1;
         let request = self.next_request;
-        tab.request = request;
+        if let Some(tab) = self.tabs.get_mut(tab_ix) {
+            tab.request = request;
+        }
+        let path_bg = path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { fs::list_dir(&path) })
+                .background_spawn(async move { fs::list_dir(&path_bg) })
                 .await;
             this.update(cx, |app, cx| {
                 let Some(tab) = app.tabs.get_mut(tab_ix) else {
@@ -2059,7 +2547,17 @@ impl FileManagerApp {
                 }
                 tab.loading = false;
                 match result {
-                    Ok(entries) => {
+                    Ok(mut entries) => {
+                        fs::sort_entries_with(
+                            &mut entries,
+                            tab.sort_key,
+                            tab.sort_asc,
+                            tab.folders_first,
+                        );
+                        if had_cache && entries_equal(&tab.entries, &entries) {
+                            tab.cache_folder(path.clone(), entries);
+                            return;
+                        }
                         if !tab.filter.trim().is_empty() {
                             if tab.searching {
                                 tab.folder_entries = Some(entries);
@@ -2074,20 +2572,26 @@ impl FileManagerApp {
                             tab.error = None;
                             app.finish_load(tab_ix);
                         }
+                        if let Some(tab) = app.tabs.get_mut(tab_ix) {
+                            let sorted = tab.entries.clone();
+                            tab.cache_folder(path.clone(), sorted);
+                        }
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                        cx.notify();
                     }
                     Err(error) => {
+                        tab.remove_cached_folder(&path);
                         tab.entries.clear();
                         tab.visible.clear();
                         tab.selected.clear();
                         tab.anchor = None;
                         tab.focus = None;
                         tab.error = Some(error);
+                        cx.notify();
                     }
                 }
-                unsafe {
-                    libc::malloc_trim(0);
-                }
-                cx.notify();
             })
             .ok();
         })
@@ -2120,9 +2624,30 @@ impl FileManagerApp {
     }
 
     pub(crate) fn reload_active(&mut self, cx: &mut Context<Self>) {
-        self.rebuild_places();
+        self.rebuild_places_fast();
         let active = self.active;
-        self.load_tab(active, cx);
+        self.load_tab_force(active, cx);
+        cx.notify();
+    }
+
+    fn refresh_places_async(&mut self, cx: &mut Context<Self>) {
+        places::invalidate_gio_cache();
+        cx.spawn(async move |this, cx| {
+            let list = cx.background_spawn(async { places::places() }).await;
+            this.update(cx, |app, cx| {
+                app.apply_places(list);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_places_fast();
+        let active = self.active;
+        self.load_tab_force(active, cx);
+        self.refresh_places_async(cx);
         cx.notify();
     }
 
@@ -2155,13 +2680,8 @@ impl FileManagerApp {
         let root = tab.path.clone();
         if scope == SearchScope::CurrentFolder {
             if let Some(folder) = tab.folder_entries.as_ref() {
-                let matches: Vec<Entry> = folder
-                    .iter()
-                    .filter(|entry| {
-                        (show_hidden || !entry.hidden) && search::matches_query(&entry.name, &query)
-                    })
-                    .cloned()
-                    .collect();
+                let location = root.to_string_lossy().into_owned();
+                let matches = search::filter_entries(folder, &query, show_hidden, &location);
                 tab.entries = matches;
                 tab.searching = true;
                 tab.search_loading = false;
@@ -2180,14 +2700,13 @@ impl FileManagerApp {
                 let result = cx
                     .background_spawn(async move {
                         let folder = fs::list_dir(&root_bg)?;
-                        let matches: Vec<Entry> = folder
-                            .into_iter()
-                            .filter(|entry| {
-                                (show_hidden || !entry.hidden)
-                                    && search::matches_query(&entry.name, &query_bg)
-                            })
-                            .collect();
-                        Ok::<Vec<Entry>, String>(matches)
+                        let location = root_bg.to_string_lossy().into_owned();
+                        Ok::<Vec<Entry>, String>(search::filter_entries(
+                            &folder,
+                            &query_bg,
+                            show_hidden,
+                            &location,
+                        ))
                     })
                     .await;
                 this.update(cx, |app, cx| {
@@ -2335,12 +2854,36 @@ impl FileManagerApp {
     pub(crate) fn begin_path_edit(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         let text = self.tab().path.display().to_string();
-        self.path_edit_cursor = text.len();
-        self.path_edit_selection = None;
-        self.path_edit = Some(PathEdit { text });
+        self.path_edit = Some(PathEdit::new(text));
         self.path_edit_fresh = true;
         self.search_active = false;
         self.search_fresh = false;
+        self.menus.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_path_edit(&mut self, cx: &mut Context<Self>) {
+        if self.path_edit.take().is_some() {
+            self.path_edit_fresh = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn blur_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_active {
+            self.search_active = false;
+            self.search_fresh = false;
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn focus_search(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.search_active = true;
+        self.search_fresh = self.tab().filter.trim().is_empty();
         self.menus.clear();
         cx.notify();
     }
@@ -2415,6 +2958,15 @@ impl FileManagerApp {
     }
 
     pub(crate) fn navigate_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.navigate_to_inner(path, None, cx);
+    }
+
+    fn navigate_to_inner(
+        &mut self,
+        path: PathBuf,
+        select: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         self.finish_rename(cx);
         let raw = path.to_string_lossy().into_owned();
         let expanded = if raw == "~"
@@ -2441,6 +2993,7 @@ impl FileManagerApp {
             cx.notify();
             return;
         }
+        self.save_history_state();
         let tab = self.tab_mut();
         tab.cancel_search();
         tab.path = path.clone();
@@ -2453,12 +3006,22 @@ impl FileManagerApp {
         tab.anchor = None;
         tab.focus = None;
         tab.pending_select = None;
+        tab.pending_focus = None;
+        tab.pending_scroll = None;
         tab.error = None;
         tab.scroll.set_offset(point(px(0.), px(0.)));
         tab.history.truncate(tab.history_pos + 1);
-        if tab.history.last() != Some(&path) {
-            tab.history.push(path);
+        if tab.history.last().map(|entry| &entry.path) != Some(&path) {
+            tab.history.push(HistoryEntry::new(path));
             tab.history_pos = tab.history.len() - 1;
+        }
+        if let Some(select) = select {
+            let mut pending = HashSet::new();
+            pending.insert(select.clone());
+            tab.pending_select = Some(pending);
+            if let Some(entry) = tab.history.get_mut(tab.history_pos) {
+                entry.selected.insert(select);
+            }
         }
         self.search_active = false;
         self.search_fresh = false;
@@ -2471,14 +3034,36 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    fn save_history_state(&mut self) {
+        let tab = self.tab_mut();
+        let Some(entry) = tab.history.get_mut(tab.history_pos) else {
+            return;
+        };
+        if entry.path != tab.path {
+            return;
+        }
+        entry.selected = tab.selected.clone();
+        entry.scroll_offset = (-f32::from(tab.scroll.offset().y)).max(0.0);
+        entry.focus = tab.focus.and_then(|ix| {
+            tab.visible
+                .get(ix)
+                .map(|&entry_ix| tab.entries[entry_ix].path.clone())
+        });
+    }
+
     fn history_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.save_history_state();
         let target = {
             let tab = self.tab_mut();
             history_step_state(&mut tab.history, &mut tab.history_pos, forward)
         };
         let Some(path) = target else {
             return;
+        };
+        let restored = {
+            let tab = self.tab();
+            tab.history.get(tab.history_pos).cloned()
         };
         {
             let tab = self.tab_mut();
@@ -2489,12 +3074,16 @@ impl FileManagerApp {
             tab.search_loading = false;
             tab.search_truncated = false;
             tab.folder_entries = None;
-            tab.selected.clear();
+            tab.selected = restored
+                .as_ref()
+                .map(|entry| entry.selected.clone())
+                .unwrap_or_default();
             tab.anchor = None;
             tab.focus = None;
             tab.pending_select = None;
+            tab.pending_focus = restored.as_ref().and_then(|entry| entry.focus.clone());
+            tab.pending_scroll = restored.as_ref().map(|entry| entry.scroll_offset);
             tab.error = None;
-            tab.scroll.set_offset(point(px(0.), px(0.)));
         }
         self.search_active = false;
         self.search_fresh = false;
@@ -2515,10 +3104,11 @@ impl FileManagerApp {
     }
 
     pub(crate) fn go_up(&mut self, cx: &mut Context<Self>) {
-        let Some(parent) = self.tab().path.parent().map(Path::to_path_buf) else {
+        let current = self.tab().path.clone();
+        let Some(parent) = current.parent().map(Path::to_path_buf) else {
             return;
         };
-        self.navigate_to(parent, cx);
+        self.navigate_to_inner(parent, Some(current), cx);
     }
 
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -2780,7 +3370,7 @@ impl FileManagerApp {
                     app.progress = None;
                     app.status = result_status(result);
                     let active = app.active;
-                    app.load_tab(active, cx);
+                    app.load_tab_force(active, cx);
                     cx.notify();
                 }
             })
@@ -3126,7 +3716,7 @@ impl FileManagerApp {
             this.update(cx, |app, cx| {
                 app.status = result_status(result);
                 let active = app.active;
-                app.load_tab(active, cx);
+                app.load_tab_force(active, cx);
                 cx.notify();
             })
             .ok();
@@ -3192,7 +3782,7 @@ impl FileManagerApp {
             this.update(cx, |app, cx| {
                 app.status = result_status(result);
                 let active = app.active;
-                app.load_tab(active, cx);
+                app.load_tab_force(active, cx);
                 cx.notify();
             })
             .ok();
@@ -3421,7 +4011,7 @@ impl FileManagerApp {
         }
         self.status = errors_status(&report.errors);
         let active = self.active;
-        self.load_tab(active, cx);
+        self.load_tab_force(active, cx);
         cx.notify();
     }
 
@@ -3452,7 +4042,7 @@ impl FileManagerApp {
                     Err(error) => app.status = Some(format!("Error: {error}")),
                 }
                 let active = app.active;
-                app.load_tab(active, cx);
+                app.load_tab_force(active, cx);
                 cx.notify();
             })
             .ok();
@@ -3495,15 +4085,15 @@ impl FileManagerApp {
                     if app.tab().path != parent {
                         app.navigate_to(parent, cx);
                     } else {
+                        if !pending.is_empty() {
+                            app.tab_mut().pending_select = Some(pending);
+                        }
                         let active = app.active;
-                        app.load_tab(active, cx);
-                    }
-                    if !pending.is_empty() {
-                        app.tab_mut().pending_select = Some(pending);
+                        app.load_tab_force(active, cx);
                     }
                 } else {
                     let active = app.active;
-                    app.load_tab(active, cx);
+                    app.load_tab_force(active, cx);
                 }
                 cx.notify();
             })
@@ -3664,11 +4254,32 @@ impl FileManagerApp {
         save_settings(&self.settings);
         if !value {
             self.thumbs.clear();
+            self.thumb_order.clear();
             self.thumb_queue.clear();
             self.preview_image = None;
             self.preview_pending = None;
             self.preview_request += 1;
         }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn icon_size_for(&self, mode: ViewMode) -> f32 {
+        icon_size_for_value(self.settings.icon_size, mode)
+    }
+
+    pub(crate) fn cell_size_for(&self, mode: ViewMode) -> (f32, f32) {
+        cell_size_for_value(self.settings.icon_size, mode)
+    }
+
+    pub(crate) fn columns_for(&self, mode: ViewMode, viewport_width: f32) -> usize {
+        columns_for_value(self.settings.icon_size, mode, viewport_width)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_icon_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.settings.icon_size = clamp_icon_size(size);
+        save_settings(&self.settings);
         cx.notify();
     }
 
@@ -3714,28 +4325,32 @@ impl FileManagerApp {
         if self.thumbs_dir.as_deref() == Some(path) {
             return;
         }
-        self.thumbs.clear();
-        self.thumb_queue.clear();
         self.preview_image = None;
         self.preview_pending = None;
         self.preview_request += 1;
         self.thumbs_dir = Some(path.to_path_buf());
     }
 
+    fn thumb_insert(&mut self, path: PathBuf, state: ThumbState) {
+        if let Some(evicted) = lru_insert(&mut self.thumb_order, &path, THUMB_CACHE_LIMIT) {
+            self.thumbs.remove(&evicted);
+        }
+        self.thumbs.insert(path, state);
+    }
+
     pub(crate) fn request_thumbs(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        const MAX_THUMBS: usize = 512;
         if !self.settings.previews {
             return;
         }
         let mut queued = false;
         for path in paths {
-            if self.thumbs.len() >= MAX_THUMBS {
+            if self.thumb_queue.len() >= THUMB_CACHE_LIMIT {
                 break;
             }
-            if !thumbs::is_image(path) || self.thumbs.contains_key(path) {
+            if !thumbs::is_previewable(path) || self.thumbs.contains_key(path) {
                 continue;
             }
-            self.thumbs.insert(path.clone(), ThumbState::Loading);
+            self.thumb_insert(path.clone(), ThumbState::Loading);
             self.thumb_queue
                 .push_back((path.clone(), thumbs::THUMB_SIZE));
             queued = true;
@@ -3772,7 +4387,7 @@ impl FileManagerApp {
                                 ]))),
                                 None => ThumbState::Failed,
                             };
-                        app.thumbs.insert(path, state);
+                        app.thumb_insert(path, state);
                         cx.notify();
                     });
                     if updated.is_err() {
@@ -3804,7 +4419,7 @@ impl FileManagerApp {
             }
             return;
         };
-        if !thumbs::is_image(path) {
+        if !thumbs::is_previewable(path) {
             self.preview_request += 1;
             self.preview_pending = None;
             if self.preview_image.is_some() {
@@ -4095,7 +4710,7 @@ impl FileManagerApp {
         if !self.pinned.contains(&path) {
             self.pinned.push(path);
             save_saved_lists(&self.pinned, &self.favorites);
-            self.rebuild_places();
+            self.rebuild_places_fast();
         }
         self.status = None;
         self.menus.clear();
@@ -4105,7 +4720,7 @@ impl FileManagerApp {
     pub(crate) fn unpin_from_home(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.pinned.retain(|item| item != &path);
         save_saved_lists(&self.pinned, &self.favorites);
-        self.rebuild_places();
+        self.rebuild_places_fast();
         self.status = None;
         self.menus.clear();
         cx.notify();
@@ -4115,7 +4730,7 @@ impl FileManagerApp {
         if !self.favorites.contains(&path) {
             self.favorites.push(path);
             save_saved_lists(&self.pinned, &self.favorites);
-            self.rebuild_places();
+            self.rebuild_places_fast();
         }
         self.status = None;
         self.menus.clear();
@@ -4125,7 +4740,7 @@ impl FileManagerApp {
     pub(crate) fn remove_favorite(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.favorites.retain(|item| item != &path);
         save_saved_lists(&self.pinned, &self.favorites);
-        self.rebuild_places();
+        self.rebuild_places_fast();
         self.status = None;
         self.menus.clear();
         cx.notify();
@@ -4194,11 +4809,12 @@ impl FileManagerApp {
         let history = tab.history.clone();
         let pos = tab.history_pos;
         let mut items = Vec::new();
-        for (ix, path) in history.iter().enumerate().rev() {
+        for (ix, entry) in history.iter().enumerate().rev() {
+            let path = &entry.path;
             let label = if *path == places::home_dir() {
                 "Inicio".to_string()
             } else if *path == Path::new("/") {
-                "Este equipo".to_string()
+                "Sistema de archivos".to_string()
             } else {
                 path.file_name()
                     .and_then(|name| name.to_str())
@@ -4312,17 +4928,56 @@ impl FileManagerApp {
     }
 
     pub fn path_edit_cursor(&self) -> usize {
-        self.path_edit_cursor
+        self.path_edit.as_ref().map(|edit| edit.cursor).unwrap_or(0)
     }
 
     pub fn path_edit_selection(&self) -> Option<(usize, usize)> {
-        self.path_edit_selection
+        self.path_edit.as_ref().and_then(|edit| edit.selection)
+    }
+
+    pub fn set_path_edit_cursor_at(&mut self, byte_index: usize, cx: &mut Context<Self>) {
+        let Some(edit) = self.path_edit.as_mut() else {
+            return;
+        };
+        edit.set_cursor(byte_index);
+        self.path_edit_fresh = false;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_path_edit_cursor_from_click(
+        &mut self,
+        x: f32,
+        char_width: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.path_edit.as_ref() else {
+            return;
+        };
+        let width = if char_width.is_finite() && char_width > 0.0 {
+            char_width
+        } else {
+            7.2
+        };
+        let chars = edit.text.chars().count();
+        let char_index = if x <= 0.0 {
+            0
+        } else {
+            ((x / width).round() as usize).min(chars)
+        };
+        let byte_index = edit
+            .text
+            .char_indices()
+            .nth(char_index)
+            .map(|(index, _)| index)
+            .unwrap_or(edit.text.len());
+        self.set_path_edit_cursor_at(byte_index, cx);
     }
 
     fn page_rows(&self) -> isize {
         let tab = self.tab();
         let viewport_height = f32::from(tab.scroll.bounds().size.height);
-        let row_height = tab.view_mode.row_height();
+        let row_height = self.cell_size_for(tab.view_mode).1;
         if viewport_height <= 0.0 || row_height <= 0.0 {
             return 10;
         }
@@ -4330,13 +4985,13 @@ impl FileManagerApp {
     }
 
     pub(crate) fn move_selection(&mut self, rows: isize, extend: bool, cx: &mut Context<Self>) {
+        let viewport_width = f32::from(self.tab().scroll.bounds().size.width);
+        let columns = self.columns_for(self.tab().view_mode, viewport_width) as isize;
         let tab = self.tab_mut();
         let n = tab.visible.len();
         if n == 0 {
             return;
         }
-        let viewport_width = f32::from(tab.scroll.bounds().size.width);
-        let columns = tab.view_mode.columns(viewport_width) as isize;
         let delta = rows * columns;
         let current = tab.focus.or_else(|| tab.selected_visible_index());
         let next = match current {
@@ -4411,8 +5066,8 @@ impl FileManagerApp {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.search_active = false;
-        self.search_fresh = false;
+        self.cancel_path_edit(cx);
+        self.blur_search(cx);
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return;
         };
@@ -4480,8 +5135,8 @@ impl FileManagerApp {
 
     pub(crate) fn click_empty(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         self.finish_rename(cx);
-        self.search_active = false;
-        self.search_fresh = false;
+        self.cancel_path_edit(cx);
+        self.blur_search(cx);
         if event.button == MouseButton::Right {
             self.open_context_menu(event.position, None, cx);
             return;
@@ -5403,13 +6058,35 @@ impl FileManagerApp {
         };
         let pinned = self.pinned.contains(&place.path);
         let favorite = self.favorites.contains(&place.path);
-        let mut items = vec![
+        let available = !place.path.as_os_str().is_empty();
+        let mountable = !place.mounted
+            && matches!(place.kind, PlaceKind::Device | PlaceKind::Network)
+            && (place.can_mount || place.activation_root.is_some() || place.device.is_some());
+        let mut items = Vec::new();
+        if mountable {
+            items.push(menu_item(
+                "Montar",
+                Some(place.icon),
+                None,
+                MenuAction::Mount(
+                    place
+                        .activation_root
+                        .clone()
+                        .or_else(|| place.device.clone())
+                        .unwrap_or_default(),
+                ),
+                true,
+                false,
+                false,
+            ));
+        }
+        items.extend([
             menu_item(
                 "Abrir",
                 Some(place.icon),
                 None,
                 MenuAction::Open(place.path.clone()),
-                true,
+                available,
                 false,
                 false,
             ),
@@ -5418,7 +6095,7 @@ impl FileManagerApp {
                 Some("add"),
                 None,
                 MenuAction::OpenInNewTab(place.path.clone()),
-                true,
+                available,
                 false,
                 false,
             ),
@@ -5427,7 +6104,7 @@ impl FileManagerApp {
                 Some("square_multiple"),
                 None,
                 MenuAction::OpenInNewWindow(place.path.clone()),
-                true,
+                available,
                 false,
                 false,
             ),
@@ -5436,7 +6113,7 @@ impl FileManagerApp {
                 Some("code"),
                 None,
                 MenuAction::OpenTerminal(place.path.clone()),
-                true,
+                available,
                 false,
                 false,
             ),
@@ -5445,11 +6122,11 @@ impl FileManagerApp {
                 Some("copy"),
                 None,
                 MenuAction::CopyPath(place.path.clone()),
-                true,
+                available,
                 false,
                 true,
             ),
-        ];
+        ]);
         if place.kind == PlaceKind::Trash {
             items.push(menu_item(
                 "Vaciar Papelera de reciclaje",
@@ -5461,10 +6138,12 @@ impl FileManagerApp {
                 true,
             ));
         }
-        if !matches!(
-            place.kind,
-            PlaceKind::Home | PlaceKind::Trash | PlaceKind::Root
-        ) {
+        if available
+            && !matches!(
+                place.kind,
+                PlaceKind::Home | PlaceKind::Trash | PlaceKind::Root
+            )
+        {
             if pinned {
                 items.push(menu_item(
                     "Desanclar de Inicio",
@@ -5535,7 +6214,7 @@ impl FileManagerApp {
             Some("info"),
             None,
             MenuAction::Properties(place.path.clone()),
-            true,
+            available,
             false,
             true,
         ));
@@ -5614,6 +6293,72 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    pub(crate) fn mount_place(&mut self, place_ix: usize, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.menus.clear();
+        let Some(place) = self.places.get(place_ix).cloned() else {
+            return;
+        };
+        if place.mounted && place.path.is_dir() {
+            self.navigate_to(place.path, cx);
+            return;
+        }
+        let target = place
+            .activation_root
+            .clone()
+            .or_else(|| place.device.clone())
+            .unwrap_or_default();
+        self.mount_target(target, cx);
+    }
+
+    fn mount_target(&mut self, target: String, cx: &mut Context<Self>) {
+        if target.is_empty() {
+            self.status = Some("Error: no se pudo montar la unidad".into());
+            cx.notify();
+            return;
+        }
+        self.status = Some("Montando…".into());
+        cx.notify();
+        let target_bg = target.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { places::mount(&target_bg) })
+                .await;
+            this.update(cx, |app, cx| match result {
+                Ok(path) => {
+                    app.status = None;
+                    app.navigate_to(path, cx);
+                    app.refresh_places_async(cx);
+                }
+                Err(_) => {
+                    places::invalidate_gio_cache();
+                    app.rebuild_places();
+                    let mounted_path = app
+                        .places
+                        .iter()
+                        .find(|place| {
+                            place.mounted
+                                && (place.activation_root.as_deref() == Some(target.as_str())
+                                    || place.device.as_deref() == Some(target.as_str()))
+                        })
+                        .map(|place| place.path.clone());
+                    match mounted_path {
+                        Some(path) => {
+                            app.status = None;
+                            app.navigate_to(path, cx);
+                        }
+                        None => {
+                            app.status = Some("Error: no se pudo montar la unidad".into());
+                            cx.notify();
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn unmount_place(&mut self, path: PathBuf, eject: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         self.menus.clear();
@@ -5639,6 +6384,7 @@ impl FileManagerApp {
                 .await;
             this.update(cx, |app, cx| {
                 app.status = result_status(result);
+                places::invalidate_gio_cache();
                 app.rebuild_places();
                 if app.tab().path.starts_with(&path) {
                     app.navigate_to(places::home_dir(), cx);
@@ -5699,16 +6445,16 @@ impl FileManagerApp {
                     if app.tab().path != dir {
                         app.navigate_to(dir, cx);
                     } else {
+                        if !outcome.restored.is_empty() {
+                            let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
+                            app.tab_mut().pending_select = Some(pending);
+                        }
                         let active = app.active;
-                        app.load_tab(active, cx);
-                    }
-                    if !outcome.restored.is_empty() {
-                        let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
-                        app.tab_mut().pending_select = Some(pending);
+                        app.load_tab_force(active, cx);
                     }
                 } else {
                     let active = app.active;
-                    app.load_tab(active, cx);
+                    app.load_tab_force(active, cx);
                 }
                 cx.notify();
             })
@@ -5742,16 +6488,16 @@ impl FileManagerApp {
                     if app.tab().path != dir {
                         app.navigate_to(dir, cx);
                     } else {
+                        if !outcome.restored.is_empty() {
+                            let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
+                            app.tab_mut().pending_select = Some(pending);
+                        }
                         let active = app.active;
-                        app.load_tab(active, cx);
-                    }
-                    if !outcome.restored.is_empty() {
-                        let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
-                        app.tab_mut().pending_select = Some(pending);
+                        app.load_tab_force(active, cx);
                     }
                 } else {
                     let active = app.active;
-                    app.load_tab(active, cx);
+                    app.load_tab_force(active, cx);
                 }
                 cx.notify();
             })
@@ -5763,18 +6509,10 @@ impl FileManagerApp {
     #[allow(dead_code)]
     pub fn status_summary(&self) -> StatusSummary {
         let tab = self.tab();
+        let counts = compute_status_counts(&tab.entries, &tab.visible, &tab.selected);
         let total = tab.visible.len();
-        let mut selected = 0usize;
-        let mut selected_bytes = 0u64;
-        for &ix in &tab.visible {
-            let entry = &tab.entries[ix];
-            if tab.selected.contains(&entry.path) {
-                selected += 1;
-                if !entry.is_dir() {
-                    selected_bytes = selected_bytes.saturating_add(entry.size);
-                }
-            }
-        }
+        let selected = counts.selected_count;
+        let selected_bytes = counts.selected_bytes;
         let mut text = if tab.searching || !tab.filter.trim().is_empty() {
             if tab.search_loading {
                 "Buscando…".to_string()
@@ -5805,13 +6543,40 @@ impl FileManagerApp {
         }
         StatusSummary {
             total,
+            folders: counts.folders,
+            files: counts.files,
+            total_bytes: counts.total_bytes,
+            free_bytes: self.cached_free_bytes(&tab.path),
             selected,
+            selected_count: selected,
             selected_bytes,
+            selected_name: counts.selected_name,
+            selected_size: counts.selected_size,
+            selected_kind: counts.selected_kind,
+            selected_is_dir: counts.selected_is_dir,
             searching: tab.searching,
             search_loading: tab.search_loading,
             truncated: tab.search_truncated,
             text,
         }
+    }
+
+    fn cached_free_bytes(&self, path: &Path) -> Option<u64> {
+        let now = Instant::now();
+        if let Ok(cache) = self.free_space_cache.try_borrow()
+            && let Some((at, value)) = cache.get(path)
+            && now.duration_since(*at) < Duration::from_secs(5)
+        {
+            return *value;
+        }
+        let value = places::free_space(path).map(|(free, _)| free);
+        if let Ok(mut cache) = self.free_space_cache.try_borrow_mut() {
+            if cache.len() > 32 {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), (now, value));
+        }
+        value
     }
 
     pub(crate) fn perform_action(
@@ -5854,7 +6619,7 @@ impl FileManagerApp {
             MenuAction::InvertSelection => self.invert_selection(cx),
             MenuAction::Refresh => {
                 self.finish_rename(cx);
-                self.reload_active(cx);
+                self.refresh_all(cx);
             }
             MenuAction::ToggleHidden => self.toggle_hidden(cx),
             MenuAction::ToggleExtensions => self.toggle_extensions(cx),
@@ -5874,6 +6639,7 @@ impl FileManagerApp {
             MenuAction::Redo => self.redo(cx),
             MenuAction::Unmount(path) => self.unmount_place(path, false, cx),
             MenuAction::Eject(path) => self.unmount_place(path, true, cx),
+            MenuAction::Mount(target) => self.mount_target(target, cx),
             MenuAction::CopyPath(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
                 self.status = None;
@@ -6002,16 +6768,14 @@ impl FileManagerApp {
         if mods.control {
             match key {
                 "a" => {
-                    if let Some(edit) = self.path_edit.as_ref() {
-                        let len = edit.text.len();
-                        self.path_edit_cursor = len;
-                        self.path_edit_selection = if len > 0 { Some((0, len)) } else { None };
+                    if let Some(edit) = self.path_edit.as_mut() {
+                        edit.select_all();
                         self.path_edit_fresh = false;
                     }
                 }
                 "c" | "x" => {
                     let selected = self.path_edit.as_ref().and_then(|edit| {
-                        text_selected_range(&edit.text, self.path_edit_selection)
+                        edit.selected_range()
                             .map(|(start, end)| edit.text[start..end].to_string())
                             .or_else(|| Some(edit.text.clone()))
                     });
@@ -6020,11 +6784,7 @@ impl FileManagerApp {
                         if key == "x"
                             && let Some(edit) = self.path_edit.as_mut()
                         {
-                            text_delete_selection(
-                                &mut edit.text,
-                                &mut self.path_edit_cursor,
-                                &mut self.path_edit_selection,
-                            );
+                            edit.delete_selection();
                             self.path_edit_fresh = false;
                         }
                     }
@@ -6032,54 +6792,61 @@ impl FileManagerApp {
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         let text = text.replace(['\n', '\r'], "");
-                        if self.path_edit_fresh {
-                            if let Some(edit) = self.path_edit.as_mut() {
-                                edit.text.clear();
-                            }
-                            self.path_edit_cursor = 0;
-                            self.path_edit_selection = None;
+                        if self.path_edit_fresh
+                            && let Some(edit) = self.path_edit.as_mut()
+                        {
+                            edit.text.clear();
+                            edit.cursor = 0;
+                            edit.selection = None;
                             self.path_edit_fresh = false;
                         }
                         if let Some(edit) = self.path_edit.as_mut() {
-                            text_insert(
-                                &mut edit.text,
-                                &mut self.path_edit_cursor,
-                                &mut self.path_edit_selection,
-                                &text,
-                            );
+                            edit.insert(&text);
                         }
                     }
+                }
+                "left" | "right" => {
+                    if let Some(edit) = self.path_edit.as_mut() {
+                        if key == "left" {
+                            edit.move_word_left(mods.shift);
+                        } else {
+                            edit.move_word_right(mods.shift);
+                        }
+                    }
+                    self.path_edit_fresh = false;
+                }
+                "home" | "end" => {
+                    if let Some(edit) = self.path_edit.as_mut() {
+                        if key == "home" {
+                            edit.move_home(mods.shift);
+                        } else {
+                            edit.move_end(mods.shift);
+                        }
+                    }
+                    self.path_edit_fresh = false;
                 }
                 "backspace" => {
                     if self.path_edit_fresh {
                         if let Some(edit) = self.path_edit.as_mut() {
                             edit.text.clear();
+                            edit.cursor = 0;
+                            edit.selection = None;
                         }
-                        self.path_edit_cursor = 0;
-                        self.path_edit_selection = None;
                         self.path_edit_fresh = false;
                     } else if let Some(edit) = self.path_edit.as_mut() {
-                        text_delete_word_back(
-                            &mut edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                        );
+                        edit.delete_word_back();
                     }
                 }
                 "delete" => {
                     if self.path_edit_fresh {
                         if let Some(edit) = self.path_edit.as_mut() {
                             edit.text.clear();
+                            edit.cursor = 0;
+                            edit.selection = None;
                         }
-                        self.path_edit_cursor = 0;
-                        self.path_edit_selection = None;
                         self.path_edit_fresh = false;
                     } else if let Some(edit) = self.path_edit.as_mut() {
-                        text_delete_word_forward(
-                            &mut edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                        );
+                        edit.delete_word_forward();
                     }
                 }
                 _ => {}
@@ -6097,32 +6864,20 @@ impl FileManagerApp {
                 if fresh {
                     if let Some(edit) = self.path_edit.as_mut() {
                         edit.text.clear();
+                        edit.cursor = 0;
+                        edit.selection = None;
                     }
-                    self.path_edit_cursor = 0;
-                    self.path_edit_selection = None;
                     self.path_edit_fresh = false;
                     if key == "space"
                         && let Some(edit) = self.path_edit.as_mut()
                     {
-                        text_insert(
-                            &mut edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                            " ",
-                        );
+                        edit.insert(" ");
                     }
                 } else if let Some(edit) = self.path_edit.as_mut() {
                     match key {
-                        "backspace" => text_backspace(
-                            &mut edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                        ),
-                        "delete" => text_delete_forward(
-                            &mut edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                        ),
+                        "backspace" => edit.backspace(),
+                        "delete" => edit.delete_forward(),
+                        "space" => edit.insert(" "),
                         _ => {}
                     }
                 }
@@ -6130,50 +6885,26 @@ impl FileManagerApp {
             "left" | "right" | "home" | "end" => {
                 if let Some(edit) = self.path_edit.as_mut() {
                     match key {
-                        "left" => text_move_left(
-                            &edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                            mods.shift,
-                        ),
-                        "right" => text_move_right(
-                            &edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                            mods.shift,
-                        ),
-                        "home" => text_move_home(
-                            &edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                            mods.shift,
-                        ),
-                        _ => text_move_end(
-                            &edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                            mods.shift,
-                        ),
+                        "left" => edit.move_left(mods.shift),
+                        "right" => edit.move_right(mods.shift),
+                        "home" => edit.move_home(mods.shift),
+                        _ => edit.move_end(mods.shift),
                     }
                 }
+                self.path_edit_fresh = false;
             }
             _ => {
                 if let Some(ch) = Self::text_char(ks) {
                     if fresh {
                         if let Some(edit) = self.path_edit.as_mut() {
                             edit.text.clear();
+                            edit.cursor = 0;
+                            edit.selection = None;
                         }
-                        self.path_edit_cursor = 0;
-                        self.path_edit_selection = None;
                         self.path_edit_fresh = false;
                     }
                     if let Some(edit) = self.path_edit.as_mut() {
-                        text_insert(
-                            &mut edit.text,
-                            &mut self.path_edit_cursor,
-                            &mut self.path_edit_selection,
-                            ch,
-                        );
+                        edit.insert(ch);
                     }
                 }
             }
@@ -6185,7 +6916,6 @@ impl FileManagerApp {
                 .take()
                 .map(|edit| edit.text)
                 .unwrap_or_default();
-            self.path_edit_selection = None;
             let trimmed = text.trim().trim_matches('"').trim();
             if trimmed.is_empty() {
                 cx.notify();
@@ -6197,7 +6927,6 @@ impl FileManagerApp {
         if cancel {
             self.path_edit = None;
             self.path_edit_fresh = false;
-            self.path_edit_selection = None;
         }
         cx.notify();
     }
@@ -6505,7 +7234,7 @@ impl FileManagerApp {
             "f4" => self.open_history_menu(cx),
             "f5" => {
                 self.finish_rename(cx);
-                self.reload_active(cx);
+                self.refresh_all(cx);
             }
             "f10" if mods.shift => self.open_context_menu_keyboard(cx),
             "delete" => {
@@ -6921,6 +7650,10 @@ mod tests {
         assert!(!anchor.align_right);
     }
 
+    fn history_entry(path: &Path) -> HistoryEntry {
+        HistoryEntry::new(path.to_path_buf())
+    }
+
     #[::core::prelude::v1::test]
     fn history_step_skips_and_prunes_missing_folders() {
         let dir = std::env::temp_dir().join(format!("fm-app-history-{}", std::process::id()));
@@ -6935,14 +7668,22 @@ mod tests {
         };
 
         reset();
-        let mut history = vec![a.clone(), b.clone(), c.clone()];
+        let mut history = vec![history_entry(&a), history_entry(&b), history_entry(&c)];
+        history[0].scroll_offset = 12.0;
+        history[0].focus = Some(a.join("hijo"));
+        history[0].selected.insert(a.join("hijo"));
         let mut pos = 2;
         std::fs::remove_dir(&b).unwrap();
         assert_eq!(
             history_step_state(&mut history, &mut pos, false),
             Some(a.clone())
         );
-        assert_eq!(history, vec![a.clone(), c.clone()]);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].path, a);
+        assert_eq!(history[1].path, c);
+        assert_eq!(history[0].scroll_offset, 12.0);
+        assert_eq!(history[0].focus, Some(a.join("hijo")));
+        assert!(history[0].selected.contains(&a.join("hijo")));
         assert_eq!(pos, 0);
         assert_eq!(
             history_step_state(&mut history, &mut pos, true),
@@ -6951,32 +7692,36 @@ mod tests {
         assert_eq!(pos, 1);
 
         reset();
-        let mut history = vec![a.clone(), b.clone(), c.clone()];
+        let mut history = vec![history_entry(&a), history_entry(&b), history_entry(&c)];
         let mut pos = 0;
         std::fs::remove_dir(&b).unwrap();
         assert_eq!(
             history_step_state(&mut history, &mut pos, true),
             Some(c.clone())
         );
-        assert_eq!(history, vec![a.clone(), c.clone()]);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].path, a);
+        assert_eq!(history[1].path, c);
         assert_eq!(pos, 1);
 
         reset();
-        let mut history = vec![a.clone(), b.clone(), c.clone()];
+        let mut history = vec![history_entry(&a), history_entry(&b), history_entry(&c)];
         let mut pos = 2;
         std::fs::remove_dir(&a).unwrap();
         std::fs::remove_dir(&b).unwrap();
         assert_eq!(history_step_state(&mut history, &mut pos, false), None);
-        assert_eq!(history, vec![c.clone()]);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].path, c);
         assert_eq!(pos, 0);
 
         reset();
-        let mut history = vec![a.clone(), b.clone(), c.clone()];
+        let mut history = vec![history_entry(&a), history_entry(&b), history_entry(&c)];
         let mut pos = 0;
         std::fs::remove_dir(&b).unwrap();
         std::fs::remove_dir(&c).unwrap();
         assert_eq!(history_step_state(&mut history, &mut pos, true), None);
-        assert_eq!(history, vec![a.clone()]);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].path, a);
         assert_eq!(pos, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6987,6 +7732,7 @@ mod tests {
         assert_eq!(defaults.theme, ThemeChoice::System);
         assert_eq!(defaults.default_view, ViewMode::Details);
         assert_eq!(defaults.sidebar_width, 240.0);
+        assert_eq!(defaults.icon_size, 96.0);
         assert!(defaults.show_extensions);
         assert!(defaults.folders_first);
         assert!(defaults.previews);
@@ -7002,6 +7748,7 @@ mod tests {
             previews: false,
             sidebar_width: 300.0,
             sidebar_collapsed: true,
+            icon_size: 128.0,
         };
         let parsed = parse_settings(&serialize_settings(&custom));
         assert_eq!(parsed.theme, ThemeChoice::Dark);
@@ -7012,18 +7759,176 @@ mod tests {
         assert!(!parsed.previews);
         assert_eq!(parsed.sidebar_width, 300.0);
         assert!(parsed.sidebar_collapsed);
+        assert_eq!(parsed.icon_size, 128.0);
 
         let parsed = parse_settings(
-            "theme=light\nshow_hidden=1\nsidebar_width=999\nunknown=x\ndefault_view=lista\n",
+            "theme=light\nshow_hidden=1\nsidebar_width=999\nunknown=x\ndefault_view=lista\nicon_size=999\n",
         );
         assert_eq!(parsed.theme, ThemeChoice::Light);
         assert!(parsed.show_hidden);
         assert_eq!(parsed.sidebar_width, 360.0);
         assert_eq!(parsed.default_view, ViewMode::List);
+        assert_eq!(parsed.icon_size, 160.0);
 
-        let parsed = parse_settings("sidebar_width=10\ntheme=oscuro\n");
+        let parsed = parse_settings("sidebar_width=10\ntheme=oscuro\nicon_size=10\n");
         assert_eq!(parsed.sidebar_width, 160.0);
         assert_eq!(parsed.theme, ThemeChoice::Dark);
+        assert_eq!(parsed.icon_size, 48.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn icon_size_metrics_scale_and_clamp() {
+        assert_eq!(clamp_icon_size(10.0), 48.0);
+        assert_eq!(clamp_icon_size(500.0), 160.0);
+        assert_eq!(clamp_icon_size(f32::NAN), 96.0);
+        assert_eq!(clamp_icon_size(120.0), 120.0);
+
+        assert_eq!(icon_size_for_value(100.0, ViewMode::LargeIcons), 100.0);
+        assert!((icon_size_for_value(100.0, ViewMode::MediumIcons) - 67.0).abs() < 0.001);
+        assert_eq!(icon_size_for_value(100.0, ViewMode::SmallIcons), 50.0);
+        assert_eq!(icon_size_for_value(100.0, ViewMode::Details), 24.0);
+
+        assert_eq!(
+            cell_size_for_value(100.0, ViewMode::LargeIcons),
+            (124.0, 136.0)
+        );
+        assert_eq!(
+            cell_size_for_value(100.0, ViewMode::SmallIcons),
+            (74.0, 86.0)
+        );
+        assert_eq!(cell_size_for_value(100.0, ViewMode::List), (240.0, 24.0));
+        assert_eq!(
+            cell_size_for_value(100.0, ViewMode::Details),
+            (0.0, ROW_HEIGHT)
+        );
+
+        assert_eq!(columns_for_value(100.0, ViewMode::LargeIcons, 248.0), 2);
+        assert_eq!(columns_for_value(100.0, ViewMode::LargeIcons, 100.0), 1);
+        assert_eq!(columns_for_value(100.0, ViewMode::Details, 800.0), 1);
+        assert_eq!(columns_for_value(48.0, ViewMode::SmallIcons, 100.0), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn entries_equal_compares_names_dates_sizes_and_kinds() {
+        let mut a = vec![
+            fs::entry_for(PathBuf::from("/tmp/a.txt"), "a.txt".into(), String::new()),
+            fs::entry_for(PathBuf::from("/tmp/b"), "b".into(), String::new()),
+        ];
+        let mut b = a.clone();
+        assert!(entries_equal(&a, &b));
+        b[0].size += 1;
+        assert!(!entries_equal(&a, &b));
+        b = a.clone();
+        b[1].kind = fs::EntryKind::Dir;
+        assert!(!entries_equal(&a, &b));
+        b = a.clone();
+        b[0].modified = Some(SystemTime::UNIX_EPOCH);
+        assert!(!entries_equal(&a, &b));
+        b = a.clone();
+        b.pop();
+        assert!(!entries_equal(&a, &b));
+        a[0].name = "otro.txt".into();
+        assert!(!entries_equal(&a, &b));
+    }
+
+    #[::core::prelude::v1::test]
+    fn lru_order_tracks_recent_paths_and_evicts_oldest() {
+        let mut order = VecDeque::new();
+        let a = PathBuf::from("/a");
+        let b = PathBuf::from("/b");
+        let c = PathBuf::from("/c");
+        let d = PathBuf::from("/d");
+        assert_eq!(lru_insert(&mut order, &a, 3), None);
+        assert_eq!(lru_insert(&mut order, &b, 3), None);
+        assert_eq!(lru_insert(&mut order, &c, 3), None);
+        lru_touch(&mut order, &a);
+        assert_eq!(order, VecDeque::from(vec![b.clone(), c.clone(), a.clone()]));
+        assert_eq!(lru_insert(&mut order, &d, 3), Some(b));
+        assert_eq!(order, VecDeque::from(vec![c, a.clone(), d]));
+        assert_eq!(lru_insert(&mut order, &a, 3), None);
+        assert_eq!(order.len(), 3);
+        assert_eq!(order.back(), Some(&a));
+    }
+
+    #[::core::prelude::v1::test]
+    fn path_edit_supports_selection_words_and_clicks() {
+        let mut edit = PathEdit::new("/home/spin/Documentos".into());
+        assert_eq!(edit.cursor, edit.text.len());
+        assert_eq!(edit.selection, Some((0, edit.text.len())));
+        edit.set_cursor(5);
+        assert_eq!(edit.cursor, 5);
+        assert_eq!(edit.selection, None);
+        edit.insert("X");
+        assert_eq!(edit.text, "/homeX/spin/Documentos");
+        edit.move_word_right(false);
+        assert_eq!(edit.cursor, 11);
+        edit.move_word_left(false);
+        assert_eq!(edit.cursor, 7);
+        edit.move_left(true);
+        assert_eq!(edit.selection, Some((6, 7)));
+        edit.move_right(false);
+        assert_eq!(edit.cursor, 7);
+        assert_eq!(edit.selection, None);
+        edit.select_all();
+        edit.insert("/tmp");
+        assert_eq!(edit.text, "/tmp");
+        edit.move_home(false);
+        edit.delete_forward();
+        assert_eq!(edit.text, "tmp");
+        edit.move_end(false);
+        edit.delete_word_back();
+        assert_eq!(edit.text, "");
+    }
+
+    #[::core::prelude::v1::test]
+    fn status_counts_folders_files_and_selection() {
+        let mut folder = fs::entry_for(
+            PathBuf::from("/tmp/carpeta"),
+            "carpeta".into(),
+            String::new(),
+        );
+        folder.kind = fs::EntryKind::Dir;
+        let file_a = fs::entry_for(PathBuf::from("/tmp/a.txt"), "a.txt".into(), String::new());
+        let mut file_b = fs::entry_for(PathBuf::from("/tmp/b.pdf"), "b.pdf".into(), String::new());
+        file_b.size = 2048;
+        let entries = vec![folder, file_a, file_b];
+        let visible = vec![0, 1, 2];
+        let mut selected = HashSet::new();
+        let counts = compute_status_counts(&entries, &visible, &selected);
+        assert_eq!(counts.folders, 1);
+        assert_eq!(counts.files, 2);
+        assert_eq!(counts.total_bytes, 2048);
+        assert_eq!(counts.selected_count, 0);
+        assert_eq!(counts.selected_name, None);
+        assert_eq!(counts.selected_kind, None);
+        assert!(!counts.selected_is_dir);
+
+        selected.insert(PathBuf::from("/tmp/carpeta"));
+        let counts = compute_status_counts(&entries, &visible, &selected);
+        assert_eq!(counts.selected_count, 1);
+        assert_eq!(counts.selected_name.as_deref(), Some("carpeta"));
+        assert_eq!(counts.selected_kind.as_deref(), Some("carpeta"));
+        assert!(counts.selected_is_dir);
+        assert_eq!(counts.selected_size, None);
+        assert_eq!(counts.selected_bytes, 0);
+
+        selected.clear();
+        selected.insert(PathBuf::from("/tmp/b.pdf"));
+        let counts = compute_status_counts(&entries, &visible, &selected);
+        assert_eq!(counts.selected_name.as_deref(), Some("b.pdf"));
+        assert_eq!(counts.selected_kind.as_deref(), Some("documento PDF"));
+        assert!(!counts.selected_is_dir);
+        assert_eq!(counts.selected_size, Some(2048));
+        assert_eq!(counts.selected_bytes, 2048);
+
+        selected.insert(PathBuf::from("/tmp/a.txt"));
+        let counts = compute_status_counts(&entries, &visible, &selected);
+        assert_eq!(counts.selected_count, 2);
+        assert_eq!(counts.selected_name, None);
+        assert_eq!(counts.selected_kind, None);
+        assert_eq!(counts.selected_size, None);
+        assert!(!counts.selected_is_dir);
+        assert_eq!(counts.selected_bytes, 2048);
     }
 
     #[::core::prelude::v1::test]
