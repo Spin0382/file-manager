@@ -13,28 +13,26 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -C link-arg=-Wl,-z,pack-relative-relocs
 
 jobs:
-  build:
+  check:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-upgrade --no-install-recommends \
             build-essential pkg-config \
             libfontconfig-dev libfreetype-dev libssl-dev \
             libvulkan1 libx11-xcb-dev libxcb1-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
 
-      - name: Rust version
-        run: rustc --version && cargo --version
-
       - uses: Swatinem/rust-cache@v2
         with:
-          key: debug0
+          key: check
 
       - name: Format
         run: cargo fmt --check
@@ -44,6 +42,24 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-upgrade --no-install-recommends \
+            build-essential pkg-config \
+            libfontconfig-dev libfreetype-dev libssl-dev \
+            libvulkan1 libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
 
       - name: Build release
         run: cargo build --release

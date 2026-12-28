@@ -9,6 +9,7 @@ mod ui;
 use gpui::App;
 use gpui_platform::application;
 use std::path::PathBuf;
+use std::time::Duration;
 
 fn main() {
     tune_memory();
@@ -16,6 +17,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             app::init(cx);
+            schedule_heap_trim(cx);
         });
 }
 
@@ -23,8 +25,50 @@ fn tune_memory() {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 1);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TOP_PAD, 0);
     }
+    disable_device_select_layer();
     limit_vulkan_drivers();
+}
+
+fn schedule_heap_trim(cx: &mut App) {
+    let executor = cx.background_executor();
+    executor
+        .spawn(async move {
+            executor.timer(Duration::from_secs(3)).await;
+            trim_heap();
+            loop {
+                executor.timer(Duration::from_secs(30)).await;
+                trim_heap();
+            }
+        })
+        .detach();
+}
+
+fn trim_heap() {
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn disable_device_select_layer() {
+    const LAYER: &str = "VK_LAYER_MESA_device_select";
+    let current = std::env::var("VK_LOADER_LAYERS_DISABLE").unwrap_or_default();
+    if current
+        .split(',')
+        .any(|name| name == LAYER || name == "~all~" || name == "~implicit~")
+    {
+        return;
+    }
+    let value = if current.is_empty() {
+        LAYER.to_string()
+    } else {
+        format!("{current},{LAYER}")
+    };
+    unsafe {
+        std::env::set_var("VK_LOADER_LAYERS_DISABLE", value);
+    }
 }
 
 fn limit_vulkan_drivers() {
