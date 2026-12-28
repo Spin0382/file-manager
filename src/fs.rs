@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -17,8 +18,18 @@ pub struct Entry {
     pub kind: EntryKind,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    #[allow(dead_code)]
+    pub permissions: u32,
+    pub is_symlink: bool,
+    #[allow(dead_code)]
+    pub target: Option<PathBuf>,
     pub ext: String,
     pub hidden: bool,
+    /// Parent folder shown for search results; empty for normal listings.
+    #[allow(dead_code)]
+    pub location: String,
 }
 
 impl Entry {
@@ -31,8 +42,68 @@ impl Entry {
 pub enum SortKey {
     Name,
     Modified,
+    Created,
+    Accessed,
     Type,
     Size,
+}
+
+pub fn entry_for(path: PathBuf, name: String, location: String) -> Entry {
+    let link_meta = fs::symlink_metadata(&path);
+    let is_symlink = link_meta
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let meta = link_meta.or_else(|_| fs::metadata(&path));
+    let (kind, size, modified, created, accessed, permissions) = match meta {
+        Ok(m) => {
+            let kind = if is_symlink {
+                EntryKind::Other
+            } else if m.is_dir() {
+                EntryKind::Dir
+            } else if m.is_file() {
+                EntryKind::File
+            } else {
+                EntryKind::Other
+            };
+            let size = if m.is_dir() { 0 } else { m.len() };
+            (
+                kind,
+                size,
+                m.modified().ok(),
+                m.created().ok(),
+                m.accessed().ok(),
+                m.permissions().mode(),
+            )
+        }
+        Err(_) => (EntryKind::Other, 0, None, None, None, 0),
+    };
+    let target = if is_symlink {
+        fs::read_link(&path).ok()
+    } else {
+        None
+    };
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hidden = name.starts_with('.');
+    Entry {
+        name,
+        path,
+        kind,
+        size,
+        modified,
+        created,
+        accessed,
+        permissions,
+        is_symlink,
+        target,
+        ext,
+        hidden,
+        location,
+    }
 }
 
 pub fn list_dir(path: &Path) -> Result<Vec<Entry>, String> {
@@ -40,60 +111,55 @@ pub fn list_dir(path: &Path) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for item in reader.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        let entry_path = item.path();
-        let meta = fs::metadata(&entry_path).or_else(|_| fs::symlink_metadata(&entry_path));
-        let (kind, size, modified) = match meta {
-            Ok(m) => {
-                let kind = if m.is_dir() {
-                    EntryKind::Dir
-                } else if m.is_file() {
-                    EntryKind::File
-                } else {
-                    EntryKind::Other
-                };
-                let size = if m.is_dir() { 0 } else { m.len() };
-                (kind, size, m.modified().ok())
-            }
-            Err(_) => (EntryKind::Other, 0, None),
-        };
-        let ext = entry_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let hidden = name.starts_with('.');
-        entries.push(Entry {
-            name,
-            path: entry_path,
-            kind,
-            size,
-            modified,
-            ext,
-            hidden,
-        });
+        entries.push(entry_for(item.path(), name, String::new()));
     }
     Ok(entries)
 }
 
+fn direction(ord: Ordering, ascending: bool) -> Ordering {
+    if ascending { ord } else { ord.reverse() }
+}
+
+#[allow(dead_code)]
 pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
+    sort_entries_with(entries, key, ascending, true);
+}
+
+pub fn sort_entries_with(
+    entries: &mut [Entry],
+    key: SortKey,
+    ascending: bool,
+    folders_first: bool,
+) {
     entries.sort_by(|a, b| {
-        let dirs = b.is_dir().cmp(&a.is_dir());
-        if dirs != Ordering::Equal {
-            return dirs;
+        if folders_first {
+            let dirs = b.is_dir().cmp(&a.is_dir());
+            if dirs != Ordering::Equal {
+                return dirs;
+            }
         }
-        let ord = match key {
-            SortKey::Name => natural_cmp(&a.name, &b.name),
-            SortKey::Modified => a.modified.cmp(&b.modified),
-            SortKey::Type => type_label(a)
-                .cmp(type_label(b))
-                .then_with(|| natural_cmp(&a.name, &b.name)),
-            SortKey::Size => a
-                .size
-                .cmp(&b.size)
-                .then_with(|| natural_cmp(&a.name, &b.name)),
+        let primary = match key {
+            SortKey::Name => direction(natural_cmp(&a.name, &b.name), ascending),
+            SortKey::Modified => date_order(a.modified, b.modified, ascending),
+            SortKey::Created => date_order(a.created, b.created, ascending),
+            SortKey::Accessed => date_order(a.accessed, b.accessed, ascending),
+            SortKey::Type => direction(natural_cmp(type_label(a), type_label(b)), ascending),
+            SortKey::Size => direction(a.size.cmp(&b.size), ascending),
         };
-        if ascending { ord } else { ord.reverse() }
+        if primary != Ordering::Equal {
+            return primary;
+        }
+        natural_cmp(&a.name, &b.name)
     });
+}
+
+fn date_order(a: Option<SystemTime>, b: Option<SystemTime>, ascending: bool) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => direction(x.cmp(&y), ascending),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 pub fn visible_indices(entries: &[Entry], query: &str, show_hidden: bool) -> Vec<usize> {
@@ -108,12 +174,26 @@ pub fn visible_indices(entries: &[Entry], query: &str, show_hidden: bool) -> Vec
         .collect()
 }
 
+fn fold_char(c: char) -> char {
+    match c {
+        'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' => 'a',
+        'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'u',
+        'ñ' | 'Ñ' => 'n',
+        'ç' | 'Ç' => 'c',
+        'ý' | 'ÿ' | 'Ý' | 'Ÿ' => 'y',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().flat_map(char::to_lowercase).peekable();
-    let mut bi = b.chars().flat_map(char::to_lowercase).peekable();
+    let mut ai = a.chars().map(fold_char).peekable();
+    let mut bi = b.chars().map(fold_char).peekable();
     loop {
         match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return Ordering::Equal,
+            (None, None) => return a.cmp(b),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(ca), Some(cb)) => {
@@ -145,6 +225,30 @@ fn take_number<I: Iterator<Item = char>>(it: &mut std::iter::Peekable<I>) -> u64
     n
 }
 
+fn group_thousands(digits: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_spanish_number(value: f64, decimals: usize) -> String {
+    let formatted = format!("{value:.decimals$}");
+    let (integer, fraction) = match formatted.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (formatted.as_str(), None),
+    };
+    let grouped = group_thousands(integer);
+    match fraction {
+        Some(fraction) if decimals > 0 => format!("{grouped},{fraction}"),
+        _ => grouped,
+    }
+}
+
 pub fn format_size(bytes: u64) -> String {
     if bytes == 0 {
         return "0 KB".into();
@@ -153,22 +257,29 @@ pub fn format_size(bytes: u64) -> String {
     if b < 1024.0 {
         return "1 KB".into();
     }
-    let units = ["KB", "MB", "GB", "TB"];
+    let units = ["KB", "MB", "GB", "TB", "PB"];
     let mut value = b / 1024.0;
     let mut idx = 0;
     while value >= 1024.0 && idx < units.len() - 1 {
         value /= 1024.0;
         idx += 1;
     }
-    let rounded = (value * 10.0).round() / 10.0;
-    if rounded < 10.0 && rounded.fract() > 0.01 {
-        format!("{rounded:.1} {}", units[idx])
+    let decimals = if value < 10.0 {
+        2
+    } else if value < 100.0 || (value.fract() * 10.0).round() >= 0.5 {
+        1
     } else {
-        format!("{rounded:.0} {}", units[idx])
-    }
+        0
+    };
+    format!("{} {}", format_spanish_number(value, decimals), units[idx])
 }
 
-pub fn format_date(time: SystemTime) -> String {
+#[allow(dead_code)]
+pub fn format_size_grouped(bytes: u64) -> String {
+    format!("{} bytes", group_thousands(&bytes.to_string()))
+}
+
+fn local_tm(time: SystemTime) -> libc::tm {
     let secs = time
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs() as libc::time_t)
@@ -177,6 +288,11 @@ pub fn format_date(time: SystemTime) -> String {
     unsafe {
         libc::localtime_r(&secs, &mut tm);
     }
+    tm
+}
+
+pub fn format_date(time: SystemTime) -> String {
+    let tm = local_tm(time);
     format!(
         "{:02}/{:02}/{:04} {:02}:{:02}",
         tm.tm_mday,
@@ -187,7 +303,24 @@ pub fn format_date(time: SystemTime) -> String {
     )
 }
 
+#[allow(dead_code)]
+pub fn format_date_full(time: SystemTime) -> String {
+    let tm = local_tm(time);
+    format!(
+        "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
+        tm.tm_mday,
+        tm.tm_mon + 1,
+        tm.tm_year + 1900,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
 pub fn type_label(entry: &Entry) -> &'static str {
+    if entry.is_symlink {
+        return "Acceso directo";
+    }
     type_label_for(entry.is_dir(), &entry.ext)
 }
 
@@ -197,9 +330,13 @@ pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
     }
     match ext {
         "pdf" => "Archivo PDF",
-        "txt" | "md" | "log" | "rst" => "Documento de texto",
+        "txt" | "log" | "rst" => "Documento de texto",
         "doc" | "docx" | "odt" => "Documento de Word",
-        "xls" | "xlsx" | "ods" | "csv" => "Hoja de cálculo",
+        "csv" => "Hoja de cálculo CSV",
+        "json" => "Archivo JSON",
+        "md" => "Documento Markdown",
+        "rtf" => "Documento de texto enriquecido",
+        "xls" | "xlsx" | "ods" => "Hoja de cálculo",
         "ppt" | "pptx" | "odp" => "Presentación",
         "png" => "Imagen PNG",
         "jpg" | "jpeg" => "Imagen JPEG",
@@ -215,17 +352,25 @@ pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
         "mov" => "Vídeo MOV",
         "webm" => "Vídeo WebM",
         "zip" => "Carpeta comprimida (en zip)",
-        "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst" => "Archivo comprimido",
+        "7z" => "Archivo 7z",
+        "rar" => "Archivo RAR",
+        "tar" | "gz" | "xz" | "bz2" | "zst" => "Archivo comprimido",
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
-        | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "json" | "toml" | "yaml" | "yml"
-        | "xml" | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "Archivo de código",
+        | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "toml" | "yaml" | "yml" | "xml"
+        | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "Archivo de código",
         "ttf" | "otf" | "woff" | "woff2" => "Archivo de fuente",
         "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" => "Aplicación",
+        "desktop" | "lnk" | "url" => "Acceso directo",
+        "iso" | "img" => "Imagen de disco",
+        "torrent" => "Archivo torrent",
         _ => "Archivo",
     }
 }
 
 pub fn file_icon(entry: &Entry) -> &'static str {
+    if entry.is_symlink {
+        return "app_generic";
+    }
     if entry.is_dir() {
         return "folder";
     }
@@ -245,12 +390,16 @@ pub fn file_icon(entry: &Entry) -> &'static str {
         "txt" | "md" | "log" | "conf" | "cfg" | "ini" | "rst" | "doc" | "docx" | "odt" => {
             "text_description"
         }
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" => "app_generic",
+        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => "app_generic",
+        "iso" | "img" => "hard_drive",
         _ => "document",
     }
 }
 
 pub fn file_icon_color(entry: &Entry, palette: crate::theme::Palette) -> u32 {
+    if entry.is_symlink {
+        return 0x0078D4;
+    }
     if entry.is_dir() {
         return palette.folder_front;
     }
@@ -266,7 +415,7 @@ pub fn file_icon_color(entry: &Entry, palette: crate::theme::Palette) -> u32 {
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
         | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "json" | "toml" | "yaml" | "yml"
         | "xml" | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => 0x0078D4,
-        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" => 0x0078D4,
+        "appimage" | "deb" | "rpm" | "run" | "bin" | "exe" | "msi" | "desktop" => 0x0078D4,
         _ => palette.icon_muted,
     }
 }
@@ -282,8 +431,14 @@ mod tests {
             kind,
             size,
             modified: None,
+            created: None,
+            accessed: None,
+            permissions: 0o644,
+            is_symlink: false,
+            target: None,
             ext: ext.into(),
             hidden: name.starts_with('.'),
+            location: String::new(),
         }
     }
 
@@ -293,6 +448,7 @@ mod tests {
         assert_eq!(natural_cmp("File10", "file2"), Ordering::Greater);
         assert_eq!(natural_cmp("a", "a"), Ordering::Equal);
         assert_eq!(natural_cmp("a", "b"), Ordering::Less);
+        assert_eq!(natural_cmp("a01", "a1"), Ordering::Less);
     }
 
     #[test]
@@ -313,14 +469,64 @@ mod tests {
     }
 
     #[test]
+    fn sort_keeps_unknown_dates_last_and_ties_by_name() {
+        let mut entries = vec![
+            entry("sin-fecha.txt", EntryKind::File, 1, "txt"),
+            entry("viejo.txt", EntryKind::File, 1, "txt"),
+            entry("nuevo.txt", EntryKind::File, 1, "txt"),
+        ];
+        entries[1].modified = Some(SystemTime::UNIX_EPOCH);
+        entries[2].modified = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60));
+        sort_entries(&mut entries, SortKey::Modified, true);
+        assert_eq!(entries[0].name, "viejo.txt");
+        assert_eq!(entries[1].name, "nuevo.txt");
+        assert_eq!(entries[2].name, "sin-fecha.txt");
+        sort_entries(&mut entries, SortKey::Modified, false);
+        assert_eq!(entries[0].name, "nuevo.txt");
+        assert_eq!(entries[1].name, "viejo.txt");
+        assert_eq!(entries[2].name, "sin-fecha.txt");
+
+        let mut by_size = vec![
+            entry("b.txt", EntryKind::File, 5, "txt"),
+            entry("a.txt", EntryKind::File, 5, "txt"),
+            entry("c.txt", EntryKind::File, 9, "txt"),
+        ];
+        sort_entries(&mut by_size, SortKey::Size, false);
+        assert_eq!(by_size[0].name, "c.txt");
+        assert_eq!(by_size[1].name, "a.txt");
+        assert_eq!(by_size[2].name, "b.txt");
+    }
+
+    #[test]
     fn size_format_matches_windows_style() {
         assert_eq!(format_size(0), "0 KB");
         assert_eq!(format_size(500), "1 KB");
-        assert_eq!(format_size(1024), "1 KB");
-        assert_eq!(format_size(1536), "1.5 KB");
-        assert_eq!(format_size(12 * 1024), "12 KB");
-        assert_eq!(format_size(1024 * 1024), "1 MB");
-        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3 GB");
+        assert_eq!(format_size(1024), "1,00 KB");
+        assert_eq!(format_size(1536), "1,50 KB");
+        assert_eq!(format_size(12 * 1024), "12,0 KB");
+        assert_eq!(format_size(1024 * 1024), "1,00 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3,00 GB");
+        assert_eq!(format_size(1000 * 1024), "1.000 KB");
+        assert_eq!(format_size(1000 * 1024 + 512), "1.000,5 KB");
+        assert_eq!(format_size_grouped(1234), "1.234 bytes");
+        assert_eq!(format_size_grouped(42), "42 bytes");
+    }
+
+    #[test]
+    fn accents_sort_with_base_letters_and_new_keys_work() {
+        assert_eq!(natural_cmp("árbol", "barco"), Ordering::Less);
+        assert_eq!(natural_cmp("niño", "nube"), Ordering::Less);
+        assert_eq!(natural_cmp("canción", "casa"), Ordering::Less);
+        let mut entries = vec![
+            entry("b.txt", EntryKind::File, 1, "txt"),
+            entry("a.txt", EntryKind::File, 1, "txt"),
+        ];
+        entries[0].created = Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10));
+        entries[1].created = Some(SystemTime::UNIX_EPOCH);
+        sort_entries(&mut entries, SortKey::Created, true);
+        assert_eq!(entries[0].name, "a.txt");
+        sort_entries_with(&mut entries, SortKey::Name, true, false);
+        assert_eq!(entries[0].name, "a.txt");
     }
 
     #[test]
@@ -347,8 +553,33 @@ mod tests {
         assert_eq!(note.kind, EntryKind::File);
         assert_eq!(note.size, 4);
         assert_eq!(type_label(note), "Documento de texto");
+        assert!(note.location.is_empty());
         let sub = entries.iter().find(|e| e.name == "sub").unwrap();
         assert!(sub.is_dir());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlinks_are_not_followed_for_kind() {
+        let dir = std::env::temp_dir().join(format!("fm-fs-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("target")).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("link")).unwrap();
+        let entries = list_dir(&dir).unwrap();
+        let link = entries.iter().find(|entry| entry.name == "link").unwrap();
+        assert!(link.is_symlink);
+        assert!(!link.is_dir());
+        assert_eq!(type_label(link), "Acceso directo");
+        assert_eq!(link.target.as_deref(), Some(dir.join("target").as_path()));
+        assert_ne!(link.permissions, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn type_labels_cover_new_types() {
+        assert_eq!(type_label_for(false, "csv"), "Hoja de cálculo CSV");
+        assert_eq!(type_label_for(false, "zip"), "Carpeta comprimida (en zip)");
+        assert_eq!(type_label_for(false, "desktop"), "Acceso directo");
+        assert_eq!(type_label_for(true, ""), "Carpeta de archivos");
     }
 }
