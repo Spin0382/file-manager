@@ -55,6 +55,11 @@ if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
 fi
 
 TMP="$(mktemp -d)"
+# Keep the benchmark instance off any running file manager's single-instance
+# socket and away from the user's saved pins/favorites.
+export XDG_RUNTIME_DIR="$TMP/run"
+export XDG_CONFIG_HOME="$TMP/config"
+mkdir -p "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME"
 XEPHYR_PID=""
 APP_PID=""
 cleanup() {
