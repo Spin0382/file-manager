@@ -11,6 +11,7 @@ use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -811,10 +812,81 @@ struct ScrollDrag {
     max_offset: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Details,
+    List,
+    Icon,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RowMeta {
+    kind: RowKind,
+    focused: bool,
+    list_w: f32,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+struct RowCx {
+    app: WeakEntity<FileManagerApp>,
+}
+
+impl RowCx {
+    fn listener<E: ?Sized>(
+        &self,
+        listener: impl Fn(&mut FileManagerApp, &E, &mut Window, &mut Context<FileManagerApp>) + 'static,
+    ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+        let app = self.app.clone();
+        move |event: &E, window: &mut Window, cx: &mut App| {
+            let _ = app.update(cx, |app, cx| listener(app, event, window, cx));
+        }
+    }
+}
+
+struct RowView {
+    app: WeakEntity<FileManagerApp>,
+    kind: RowKind,
+    visible_ix: usize,
+    focused: bool,
+    list_w: f32,
+    cell_w: f32,
+    cell_h: f32,
+}
+
+impl Render for RowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let row_cx = RowCx {
+            app: self.app.clone(),
+        };
+        let (kind, ix, focused, list_w, cell_w, cell_h) = (
+            self.kind,
+            self.visible_ix,
+            self.focused,
+            self.list_w,
+            self.cell_w,
+            self.cell_h,
+        );
+        app_entity.read_with(cx, |app, _| match kind {
+            RowKind::Details => app
+                .render_row(ix, focused, list_w, &row_cx)
+                .into_any_element(),
+            RowKind::List => app.render_list_row(ix, focused, &row_cx).into_any_element(),
+            RowKind::Icon => app
+                .render_icon_cell(ix, cell_w, cell_h, focused, &row_cx)
+                .into_any_element(),
+        })
+    }
+}
+
 struct FileList {
     app: WeakEntity<FileManagerApp>,
     last_offset: f32,
     last_thumbs: Vec<PathBuf>,
+    rows: HashMap<usize, (RowMeta, Entity<RowView>)>,
 }
 
 impl FileList {
@@ -823,7 +895,54 @@ impl FileList {
             app,
             last_offset: 0.0,
             last_thumbs: Vec::new(),
+            rows: HashMap::new(),
         }
+    }
+
+    fn row_view(
+        &mut self,
+        cx: &mut Context<Self>,
+        kind: RowKind,
+        visible_ix: usize,
+        focused: bool,
+        list_w: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Entity<RowView> {
+        let meta = RowMeta {
+            kind,
+            focused,
+            list_w,
+            cell_w,
+            cell_h,
+        };
+        if let Some((old_meta, view)) = self.rows.get(&visible_ix).cloned() {
+            if old_meta == meta {
+                return view;
+            }
+            view.update(cx, |row, cx| {
+                row.kind = kind;
+                row.focused = focused;
+                row.list_w = list_w;
+                row.cell_w = cell_w;
+                row.cell_h = cell_h;
+                cx.notify();
+            });
+            self.rows.insert(visible_ix, (meta, view.clone()));
+            return view;
+        }
+        let app = self.app.clone();
+        let view = cx.new(|_| RowView {
+            app,
+            kind,
+            visible_ix,
+            focused,
+            list_w,
+            cell_w,
+            cell_h,
+        });
+        self.rows.insert(visible_ix, (meta, view.clone()));
+        view
     }
 
     fn render_list_header(&self, app: &FileManagerApp, list_w: f32, cx: &Context<Self>) -> Div {
@@ -946,374 +1065,6 @@ impl FileList {
         }
         el
     }
-
-    fn render_icon_cell(
-        &self,
-        app: &FileManagerApp,
-        visible_ix: usize,
-        cell_w: f32,
-        cell_h: f32,
-        focused: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let p = app.palette;
-        let Some(&entry_ix) = app.tab().visible.get(visible_ix) else {
-            return div().id(("icon-cell", visible_ix));
-        };
-        let entry = &app.tab().entries[entry_ix];
-        let selected = app.tab().selected.contains(&entry.path);
-        let renaming = app.rename.as_ref().is_some_and(|r| r.path == entry.path);
-        let cut = app.is_cut(&entry.path);
-        let name = if !app.tab().show_extensions && !entry.is_dir() {
-            display_name(&entry.name)
-        } else {
-            entry.name.clone()
-        };
-        let glyph = icon_glyph_size(app.tab().view_mode);
-        let thumb = if app.settings.previews && thumbs::is_image(&entry.path) {
-            match app.thumbs.get(&entry.path) {
-                Some(ThumbState::Ready(image)) => Some(image.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let icon_element = match thumb {
-            Some(image) => img(image)
-                .w(px(glyph))
-                .h(px(glyph))
-                .object_fit(ObjectFit::Contain)
-                .into_any_element(),
-            None => file_icon_sized(entry, p, glyph),
-        };
-        let sel_bg = if focused {
-            p.bg_selected
-        } else {
-            p.bg_selected_inactive
-        };
-        div()
-            .id(("icon-cell", visible_ix))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(2.))
-            .w(px(cell_w))
-            .h(px(cell_h))
-            .flex_none()
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(6.))
-            .when(selected, |el| {
-                el.bg(rgb(sel_bg)).border_1().border_color(rgb(if focused {
-                    p.border_selected
-                } else {
-                    p.border_subtle
-                }))
-            })
-            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
-            .when(cut, |el| el.opacity(0.5))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = this
-                        .app
-                        .update(cx, |app, cx| app.click_row(visible_ix, event, cx));
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = this
-                        .app
-                        .update(cx, |app, cx| app.click_row(visible_ix, event, cx));
-                }),
-            )
-            .child(icon_element)
-            .when(renaming, |el| {
-                el.child(rename_box(app.rename.as_ref().unwrap(), p))
-            })
-            .when(!renaming, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .text_xs()
-                        .line_clamp(2)
-                        .child(name),
-                )
-            })
-    }
-
-    fn render_list_row(
-        &self,
-        app: &FileManagerApp,
-        visible_ix: usize,
-        focused: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let p = app.palette;
-        let Some(&entry_ix) = app.tab().visible.get(visible_ix) else {
-            return div().id(("list-row", visible_ix));
-        };
-        let entry = &app.tab().entries[entry_ix];
-        let selected = app.tab().selected.contains(&entry.path);
-        let renaming = app.rename.as_ref().is_some_and(|r| r.path == entry.path);
-        let cut = app.is_cut(&entry.path);
-        let name = if !app.tab().show_extensions && !entry.is_dir() {
-            display_name(&entry.name)
-        } else {
-            entry.name.clone()
-        };
-        let size = if entry.is_dir() {
-            String::new()
-        } else {
-            format_size_es(entry.size)
-        };
-        let location = if app.tab().searching {
-            entry.location.clone()
-        } else {
-            String::new()
-        };
-        let icon_element = file_icon_element(entry, p);
-        let sel_bg = if focused {
-            p.bg_selected
-        } else {
-            p.bg_selected_inactive
-        };
-        div()
-            .id(("list-row", visible_ix))
-            .relative()
-            .flex()
-            .items_center()
-            .h(px(app.tab().view_mode.row_height()))
-            .w_full()
-            .flex_none()
-            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
-            .when(cut, |el| el.opacity(0.5))
-            .when(selected, |el| {
-                el.child(
-                    div()
-                        .id(("list-row-selection", visible_ix))
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .top(px(1.))
-                        .bottom(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgb(sel_bg))
-                        .border_1()
-                        .border_color(rgb(if focused {
-                            p.border_selected
-                        } else {
-                            p.border_subtle
-                        })),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = this
-                        .app
-                        .update(cx, |app, cx| app.click_row(visible_ix, event, cx));
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = this
-                        .app
-                        .update(cx, |app, cx| app.click_row(visible_ix, event, cx));
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_w_0()
-                    .pl(px(8.))
-                    .pr(px(8.))
-                    .child(icon_element)
-                    .when(renaming, |el| {
-                        el.child(rename_box(app.rename.as_ref().unwrap(), p))
-                    })
-                    .when(!renaming, |el| {
-                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
-                    })
-                    .when(!location.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .w(px(180.))
-                                .flex_none()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(p.text_secondary))
-                                .child(location),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(COL_SIZE_W))
-                    .flex_none()
-                    .pr(px(8.))
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgb(p.text_secondary))
-                    .child(size),
-            )
-    }
-
-    fn render_row(
-        &self,
-        app: &FileManagerApp,
-        visible_ix: usize,
-        focused: bool,
-        list_w: f32,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let p = app.palette;
-        let Some(&entry_ix) = app.tab().visible.get(visible_ix) else {
-            return div().id(("row", visible_ix));
-        };
-        let entry = &app.tab().entries[entry_ix];
-        let selected = app.tab().selected.contains(&entry.path);
-        let renaming = app.rename.as_ref().is_some_and(|r| r.path == entry.path);
-        let cut = app.is_cut(&entry.path);
-        let searching = app.tab().searching;
-        let plan = column_plan(list_w, searching);
-        let name = if !app.tab().show_extensions && !entry.is_dir() {
-            display_name(&entry.name)
-        } else {
-            entry.name.clone()
-        };
-        let modified = entry.modified.map(fs::format_date).unwrap_or_default();
-        let type_label = fs::type_label(entry);
-        let size = if entry.is_dir() {
-            String::new()
-        } else {
-            format_size_es(entry.size)
-        };
-        let location = if searching {
-            entry.location.clone()
-        } else {
-            String::new()
-        };
-        let icon_element = file_icon_element(entry, p);
-        let sel_bg = if focused {
-            p.bg_selected
-        } else {
-            p.bg_selected_inactive
-        };
-        div()
-            .id(("row", visible_ix))
-            .relative()
-            .flex()
-            .items_center()
-            .h(px(ROW_HEIGHT))
-            .w_full()
-            .flex_none()
-            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
-            .when(cut, |el| el.opacity(0.5))
-            .when(selected, |el| {
-                el.child(
-                    div()
-                        .id(("row-selection", visible_ix))
-                        .absolute()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .top(px(1.))
-                        .bottom(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgb(sel_bg))
-                        .border_1()
-                        .border_color(rgb(if focused {
-                            p.border_selected
-                        } else {
-                            p.border_subtle
-                        })),
-                )
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = this
-                        .app
-                        .update(cx, |app, cx| app.click_row(visible_ix, event, cx));
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = this
-                        .app
-                        .update(cx, |app, cx| app.click_row(visible_ix, event, cx));
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_w_0()
-                    .pl(px(8.))
-                    .pr(px(8.))
-                    .child(icon_element)
-                    .when(renaming, |el| {
-                        el.child(rename_box(app.rename.as_ref().unwrap(), p))
-                    })
-                    .when(!renaming, |el| {
-                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
-                    }),
-            )
-            .when(plan.location, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_LOCATION_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .truncate()
-                        .text_color(rgb(p.text_secondary))
-                        .child(location),
-                )
-            })
-            .when(plan.modified, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_MODIFIED_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .truncate()
-                        .text_color(rgb(p.text_secondary))
-                        .child(modified),
-                )
-            })
-            .when(plan.kind, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_TYPE_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .truncate()
-                        .text_color(rgb(p.text_secondary))
-                        .child(type_label),
-                )
-            })
-            .when(plan.size, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_SIZE_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .text_right()
-                        .text_color(rgb(p.text_secondary))
-                        .child(size),
-                )
-            })
-    }
 }
 
 impl Render for FileList {
@@ -1412,6 +1163,19 @@ impl Render for FileList {
         let filler = (viewport_h - content_h).max(0.0);
         let previews_on = app.settings.previews;
         let mut thumb_paths: Vec<PathBuf> = Vec::new();
+        if view_mode.is_icons() && previews_on {
+            for ix in (first_row * columns)..(end_row * columns).min(len) {
+                let entry = &app.tab().entries[app.tab().visible[ix]];
+                if thumbs::is_image(&entry.path) {
+                    thumb_paths.push(entry.path.clone());
+                }
+            }
+        }
+        let header = if view_mode == ViewMode::Details {
+            Some(self.render_list_header(app, width, cx))
+        } else {
+            None
+        };
         let mut rows: Vec<AnyElement> = Vec::new();
         if view_mode.is_icons() {
             for row in first_row..end_row {
@@ -1419,14 +1183,8 @@ impl Render for FileList {
                 let end = (start + columns).min(len);
                 let mut cells: Vec<AnyElement> = Vec::new();
                 for ix in start..end {
-                    if previews_on {
-                        let entry = &app.tab().entries[app.tab().visible[ix]];
-                        if thumbs::is_image(&entry.path) {
-                            thumb_paths.push(entry.path.clone());
-                        }
-                    }
                     cells.push(
-                        self.render_icon_cell(app, ix, cell_w, cell_h, focused, cx)
+                        self.row_view(cx, RowKind::Icon, ix, focused, 0.0, cell_w, cell_h)
                             .into_any_element(),
                     );
                 }
@@ -1443,18 +1201,24 @@ impl Render for FileList {
         } else if view_mode == ViewMode::List {
             for ix in first_row..end_row {
                 rows.push(
-                    self.render_list_row(app, ix, focused, cx)
+                    self.row_view(cx, RowKind::List, ix, focused, 0.0, 0.0, 0.0)
                         .into_any_element(),
                 );
             }
         } else {
             for ix in first_row..end_row {
                 rows.push(
-                    self.render_row(app, ix, focused, width, cx)
+                    self.row_view(cx, RowKind::Details, ix, focused, width, 0.0, 0.0)
                         .into_any_element(),
                 );
             }
         }
+        let (vis_start, vis_end) = if view_mode.is_icons() {
+            (first_row * columns, (end_row * columns).min(len))
+        } else {
+            (first_row, end_row)
+        };
+        self.rows.retain(|ix, _| *ix >= vis_start && *ix < vis_end);
         let show_scrollbar = content_h > viewport_h + 1.0;
         let thumb_h = if content_h > 0.0 {
             (viewport_h * viewport_h / content_h)
@@ -1480,11 +1244,6 @@ impl Render for FileList {
             max_offset,
         };
         let scroll_for_track = scroll.clone();
-        let header = if view_mode == ViewMode::Details {
-            Some(self.render_list_header(app, width, cx))
-        } else {
-            None
-        };
         if thumb_paths != self.last_thumbs {
             self.last_thumbs = thumb_paths.clone();
             let _ = self
@@ -1662,6 +1421,354 @@ impl Render for FileList {
 }
 
 impl FileManagerApp {
+    fn render_icon_cell(
+        &self,
+        visible_ix: usize,
+        cell_w: f32,
+        cell_h: f32,
+        focused: bool,
+        cx: &RowCx,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+            return div().id(("icon-cell", visible_ix));
+        };
+        let entry = &self.tab().entries[entry_ix];
+        let selected = self.tab().selected.contains(&entry.path);
+        let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let cut = self.is_cut(&entry.path);
+        let name = if !self.tab().show_extensions && !entry.is_dir() {
+            display_name(&entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let glyph = icon_glyph_size(self.tab().view_mode);
+        let thumb = if self.settings.previews && thumbs::is_image(&entry.path) {
+            match self.thumbs.get(&entry.path) {
+                Some(ThumbState::Ready(image)) => Some(image.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let icon_element = match thumb {
+            Some(image) => img(image)
+                .w(px(glyph))
+                .h(px(glyph))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => file_icon_sized(entry, p, glyph),
+        };
+        let sel_bg = if focused {
+            p.bg_selected
+        } else {
+            p.bg_selected_inactive
+        };
+        div()
+            .id(("icon-cell", visible_ix))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(2.))
+            .w(px(cell_w))
+            .h(px(cell_h))
+            .flex_none()
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .when(selected, |el| {
+                el.bg(rgb(sel_bg)).border_1().border_color(rgb(if focused {
+                    p.border_selected
+                } else {
+                    p.border_subtle
+                }))
+            })
+            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(cut, |el| el.opacity(0.5))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    app.click_row(visible_ix, event, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    app.click_row(visible_ix, event, cx);
+                }),
+            )
+            .child(icon_element)
+            .when(renaming, |el| {
+                el.child(rename_box(self.rename.as_ref().unwrap(), p))
+            })
+            .when(!renaming, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_xs()
+                        .line_clamp(2)
+                        .child(name),
+                )
+            })
+    }
+
+    fn render_list_row(&self, visible_ix: usize, focused: bool, cx: &RowCx) -> Stateful<Div> {
+        let p = self.palette;
+        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+            return div().id(("list-row", visible_ix));
+        };
+        let entry = &self.tab().entries[entry_ix];
+        let selected = self.tab().selected.contains(&entry.path);
+        let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let cut = self.is_cut(&entry.path);
+        let name = if !self.tab().show_extensions && !entry.is_dir() {
+            display_name(&entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let size = if entry.is_dir() {
+            String::new()
+        } else {
+            format_size_es(entry.size)
+        };
+        let location = if self.tab().searching {
+            entry.location.clone()
+        } else {
+            String::new()
+        };
+        let icon_element = file_icon_element(entry, p);
+        let sel_bg = if focused {
+            p.bg_selected
+        } else {
+            p.bg_selected_inactive
+        };
+        div()
+            .id(("list-row", visible_ix))
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(self.tab().view_mode.row_height()))
+            .w_full()
+            .flex_none()
+            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(cut, |el| el.opacity(0.5))
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .id(("list-row-selection", visible_ix))
+                        .absolute()
+                        .left(px(4.))
+                        .right(px(4.))
+                        .top(px(1.))
+                        .bottom(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(sel_bg))
+                        .border_1()
+                        .border_color(rgb(if focused {
+                            p.border_selected
+                        } else {
+                            p.border_subtle
+                        })),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    app.click_row(visible_ix, event, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    app.click_row(visible_ix, event, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .child(icon_element)
+                    .when(renaming, |el| {
+                        el.child(rename_box(self.rename.as_ref().unwrap(), p))
+                    })
+                    .when(!renaming, |el| {
+                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                    })
+                    .when(!location.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w(px(180.))
+                                .flex_none()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(p.text_secondary))
+                                .child(location),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(COL_SIZE_W))
+                    .flex_none()
+                    .pr(px(8.))
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgb(p.text_secondary))
+                    .child(size),
+            )
+    }
+
+    fn render_row(
+        &self,
+        visible_ix: usize,
+        focused: bool,
+        list_w: f32,
+        cx: &RowCx,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+            return div().id(("row", visible_ix));
+        };
+        let entry = &self.tab().entries[entry_ix];
+        let selected = self.tab().selected.contains(&entry.path);
+        let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let cut = self.is_cut(&entry.path);
+        let searching = self.tab().searching;
+        let plan = column_plan(list_w, searching);
+        let name = if !self.tab().show_extensions && !entry.is_dir() {
+            display_name(&entry.name)
+        } else {
+            entry.name.clone()
+        };
+        let modified = entry.modified.map(fs::format_date).unwrap_or_default();
+        let type_label = fs::type_label(entry);
+        let size = if entry.is_dir() {
+            String::new()
+        } else {
+            format_size_es(entry.size)
+        };
+        let location = if searching {
+            entry.location.clone()
+        } else {
+            String::new()
+        };
+        let icon_element = file_icon_element(entry, p);
+        let sel_bg = if focused {
+            p.bg_selected
+        } else {
+            p.bg_selected_inactive
+        };
+        div()
+            .id(("row", visible_ix))
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .w_full()
+            .flex_none()
+            .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_row_hover))))
+            .when(cut, |el| el.opacity(0.5))
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .id(("row-selection", visible_ix))
+                        .absolute()
+                        .left(px(4.))
+                        .right(px(4.))
+                        .top(px(1.))
+                        .bottom(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgb(sel_bg))
+                        .border_1()
+                        .border_color(rgb(if focused {
+                            p.border_selected
+                        } else {
+                            p.border_subtle
+                        })),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    app.click_row(visible_ix, event, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    app.click_row(visible_ix, event, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .child(icon_element)
+                    .when(renaming, |el| {
+                        el.child(rename_box(self.rename.as_ref().unwrap(), p))
+                    })
+                    .when(!renaming, |el| {
+                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                    }),
+            )
+            .when(plan.location, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_LOCATION_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .truncate()
+                        .text_color(rgb(p.text_secondary))
+                        .child(location),
+                )
+            })
+            .when(plan.modified, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_MODIFIED_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .truncate()
+                        .text_color(rgb(p.text_secondary))
+                        .child(modified),
+                )
+            })
+            .when(plan.kind, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_TYPE_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .truncate()
+                        .text_color(rgb(p.text_secondary))
+                        .child(type_label),
+                )
+            })
+            .when(plan.size, |el| {
+                el.child(
+                    div()
+                        .w(px(COL_SIZE_W))
+                        .flex_none()
+                        .px(px(6.))
+                        .text_right()
+                        .text_color(rgb(p.text_secondary))
+                        .child(size),
+                )
+            })
+    }
+
     fn render_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let maximized = window.is_maximized();
@@ -2640,6 +2747,10 @@ impl FileManagerApp {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_center()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
@@ -2651,6 +2762,8 @@ impl FileManagerApp {
         } else {
             children.push(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .p(px(12.))
                     .text_color(rgb(p.text_secondary))
                     .child("Selecciona un elemento para ver la vista previa.")
@@ -3969,7 +4082,10 @@ impl FileManagerApp {
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.close_settings(cx)),
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_settings(cx);
+            }),
         )
     }
 }
@@ -4066,11 +4182,17 @@ impl Render for FileManagerApp {
                         .size_full()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.close_menus(cx)),
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_menus(cx);
+                            }),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(|this, _, _, cx| this.close_menus(cx)),
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_menus(cx);
+                            }),
                         ),
                 )
                 .children(self.render_menus(window, cx))
