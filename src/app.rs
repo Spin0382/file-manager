@@ -53,9 +53,9 @@ impl ViewMode {
     /// The UI should lay out icon views on this grid and list/details rows at this height.
     pub fn cell_size(self) -> (f32, f32) {
         match self {
-            ViewMode::LargeIcons => (104.0, 104.0),
-            ViewMode::MediumIcons => (84.0, 84.0),
-            ViewMode::SmallIcons => (64.0, 64.0),
+            ViewMode::LargeIcons => (120.0, 132.0),
+            ViewMode::MediumIcons => (96.0, 100.0),
+            ViewMode::SmallIcons => (80.0, 84.0),
             ViewMode::List => (240.0, 24.0),
             ViewMode::Details => (0.0, ROW_HEIGHT),
         }
