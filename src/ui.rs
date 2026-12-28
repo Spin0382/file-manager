@@ -3518,9 +3518,33 @@ impl FileManagerApp {
     }
 }
 
+thread_local! {
+    static PROBE_CONTENT_VIEW: std::cell::RefCell<Option<gpui::Entity<ProbeContentPane>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ProbeContentPane {
+    app: gpui::Entity<FileManagerApp>,
+}
+
+impl Render for ProbeContentPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = self.app.clone();
+        app.update(cx, |app, cx| app.render_content(window, cx))
+    }
+}
+
 impl Render for FileManagerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::PROBE_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let content_view = PROBE_CONTENT_VIEW.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            if cell.is_none() {
+                let parent = cx.entity();
+                *cell = Some(cx.new(|_| ProbeContentPane { app: parent }));
+            }
+            cell.clone().unwrap()
+        });
         let p = self.palette;
         let radius = if self.composited { px(8.) } else { px(0.) };
         div()
@@ -3548,7 +3572,7 @@ impl Render for FileManagerApp {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_sidebar(cx))
-                    .child(self.render_content(window, cx)),
+                    .child(content_view),
             )
             .child(self.render_statusbar(cx))
             .when_some(self.properties.as_ref(), |el, props| {
