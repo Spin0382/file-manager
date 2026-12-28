@@ -1341,8 +1341,9 @@ impl Render for FileList {
         let list_view = keyed_view(window, cx, "list-view", || {
             ListView::new(app_weak.clone(), rows.clone(), hover_epoch.clone())
         });
+        let list_view_weak = list_view.downgrade();
         let scrollbar_view = keyed_view(window, cx, "scrollbar-view", || {
-            ScrollbarView::new(app_weak.clone())
+            ScrollbarView::new(app_weak.clone(), list_view_weak.clone())
         });
         let body = div()
             .relative()
@@ -1511,13 +1512,15 @@ struct ScrollbarDragState {
 
 struct ScrollbarView {
     app: WeakEntity<FileManagerApp>,
+    list_view: WeakEntity<ListView>,
     drag: Rc<RefCell<Option<ScrollbarDragState>>>,
 }
 
 impl ScrollbarView {
-    fn new(app: WeakEntity<FileManagerApp>) -> Self {
+    fn new(app: WeakEntity<FileManagerApp>, list_view: WeakEntity<ListView>) -> Self {
         Self {
             app,
+            list_view,
             drag: Rc::new(RefCell::new(None)),
         }
     }
@@ -1574,6 +1577,7 @@ impl Render for ScrollbarView {
         };
         let drag = self.drag.clone();
         let sb_weak = cx.entity().downgrade();
+        let lv_weak = self.list_view.clone();
         let list_for_canvas = list_state.clone();
         let canvas_el = canvas(
             |_, _, _| (),
@@ -1585,6 +1589,9 @@ impl Render for ScrollbarView {
                 let drag_move = drag.clone();
                 let drag_up = drag.clone();
                 let sb = sb_weak.clone();
+                let lv_down = lv_weak.clone();
+                let lv_move = lv_weak.clone();
+                let lv_up = lv_weak.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Bubble
                         || event.button != MouseButton::Left
@@ -1613,6 +1620,9 @@ impl Render for ScrollbarView {
                     if let Some(sb) = sb.upgrade() {
                         sb.update(cx, |_, cx| cx.notify());
                     }
+                    if let Some(lv) = lv_down.upgrade() {
+                        lv.update(cx, |_, cx| cx.notify());
+                    }
                     cx.stop_propagation();
                 });
                 let list = list_for_canvas.clone();
@@ -1636,6 +1646,9 @@ impl Render for ScrollbarView {
                     if let Some(sb) = sb.upgrade() {
                         sb.update(cx, |_, cx| cx.notify());
                     }
+                    if let Some(lv) = lv_move.upgrade() {
+                        lv.update(cx, |_, cx| cx.notify());
+                    }
                 });
                 let list = list_for_canvas.clone();
                 let sb = sb_weak.clone();
@@ -1649,6 +1662,9 @@ impl Render for ScrollbarView {
                     list.scrollbar_drag_ended();
                     if let Some(sb) = sb.upgrade() {
                         sb.update(cx, |_, cx| cx.notify());
+                    }
+                    if let Some(lv) = lv_up.upgrade() {
+                        lv.update(cx, |_, cx| cx.notify());
                     }
                 });
             },
