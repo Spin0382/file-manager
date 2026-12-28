@@ -167,21 +167,7 @@ pub fn extract_zip(archive: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn empty_trash() -> Result<(), String> {
-    let trash_files = crate::places::trash_dir();
-    match Command::new("gio").args(["trash", "--empty"]).output() {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            empty_trash_dir(&trash_files).map_err(|fallback| {
-                if detail.is_empty() {
-                    fallback
-                } else {
-                    format!("{detail}; {fallback}")
-                }
-            })
-        }
-        Err(_) => empty_trash_dir(&trash_files),
-    }
+    empty_trash_dir(&crate::places::trash_dir())
 }
 
 pub fn empty_trash_dir(trash_files: &Path) -> Result<(), String> {

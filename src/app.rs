@@ -3787,6 +3787,8 @@ impl FileManagerApp {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.search_active = false;
+        self.search_fresh = false;
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
             return;
         };
@@ -3854,6 +3856,8 @@ impl FileManagerApp {
 
     pub(crate) fn click_empty(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.search_active = false;
+        self.search_fresh = false;
         if event.button == MouseButton::Right {
             self.open_context_menu(event.position, None, cx);
             return;
@@ -5779,6 +5783,16 @@ impl FileManagerApp {
                     } else {
                         self.next_tab(cx);
                     }
+                }
+                "!" | "@" | "#" | "$" | "%" | "^" | "&" | "*" | "(" => {
+                    let mode = match key {
+                        "!" => ViewMode::LargeIcons,
+                        "@" => ViewMode::MediumIcons,
+                        "#" => ViewMode::SmallIcons,
+                        "$" => ViewMode::List,
+                        _ => ViewMode::Details,
+                    };
+                    self.set_view_mode(mode, cx);
                 }
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                     if mods.shift {

@@ -2285,9 +2285,9 @@ impl FileManagerApp {
             .map(|item| item.target.display().to_string())
             .unwrap_or_else(|| dialog.dest_dir.display().to_string());
         let kind = if item.is_some_and(|item| item.is_dir) {
-            "carpeta"
+            "una carpeta llamada"
         } else {
-            "archivo"
+            "un archivo llamado"
         };
         let count = dialog.conflicts.len();
         let index = (dialog.index + 1).min(count);
@@ -2368,7 +2368,7 @@ impl FileManagerApp {
                             .px_3()
                             .py_3()
                             .child(div().child(format!(
-                                "Ya existe una {kind} llamada «{name}» en la carpeta de destino."
+                                "Ya existe {kind} «{name}» en la carpeta de destino."
                             )))
                             .child(
                                 div()
