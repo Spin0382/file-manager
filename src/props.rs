@@ -1,0 +1,255 @@
+use crate::fs;
+use std::fs as stdfs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug, Default)]
+pub struct DirStats {
+    pub size: u64,
+    pub files: u64,
+    pub folders: u64,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PropertyInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: &'static str,
+    pub location: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub permissions: String,
+    pub permissions_octal: String,
+    pub owner: String,
+    pub owner_id: u32,
+    pub group: String,
+    pub group_id: u32,
+    pub items: Option<u64>,
+    pub files: Option<u64>,
+    pub folders: Option<u64>,
+}
+
+pub fn format_permissions(mode: u32) -> String {
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    let mut chars: Vec<char> = bits
+        .iter()
+        .map(|(bit, ch)| if mode & *bit != 0 { *ch } else { '-' })
+        .collect();
+    if mode & 0o4000 != 0 {
+        chars[2] = if mode & 0o100 != 0 { 's' } else { 'S' };
+    }
+    if mode & 0o2000 != 0 {
+        chars[5] = if mode & 0o010 != 0 { 's' } else { 'S' };
+    }
+    if mode & 0o1000 != 0 {
+        chars[8] = if mode & 0o001 != 0 { 't' } else { 'T' };
+    }
+    chars.into_iter().collect()
+}
+
+fn user_name(uid: u32) -> Option<String> {
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let code = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr().cast::<libc::c_char>(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if code != 0 || result.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+fn group_name(gid: u32) -> Option<String> {
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut entry: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    let code = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &mut entry,
+            buffer.as_mut_ptr().cast::<libc::c_char>(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if code != 0 || result.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.gr_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
+    let meta = stdfs::metadata(path)
+        .or_else(|_| stdfs::symlink_metadata(path))
+        .map_err(|error| format!("No se pudo leer la información: {error}"))?;
+    let is_dir = meta.is_dir();
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string());
+    let location = path
+        .parent()
+        .map(|parent| parent.display().to_string())
+        .unwrap_or_default();
+    let mode = meta.permissions().mode();
+    let uid = meta.uid();
+    let gid = meta.gid();
+    Ok(PropertyInfo {
+        path: path.to_path_buf(),
+        name,
+        kind: fs::type_label_for(is_dir, &ext),
+        location,
+        is_dir,
+        size: if is_dir { None } else { Some(meta.len()) },
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        accessed: meta.accessed().ok(),
+        permissions: format_permissions(mode),
+        permissions_octal: format!("{:04o}", mode & 0o7777),
+        owner: user_name(uid).unwrap_or_else(|| uid.to_string()),
+        owner_id: uid,
+        group: group_name(gid).unwrap_or_else(|| gid.to_string()),
+        group_id: gid,
+        items: None,
+        files: None,
+        folders: None,
+    })
+}
+
+pub fn dir_stats(path: &Path, cancel: &AtomicBool) -> DirStats {
+    let mut stats = DirStats::default();
+    let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
+    let mut checked: u32 = 0;
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            stats.cancelled = true;
+            return stats;
+        }
+        let Ok(reader) = stdfs::read_dir(&dir) else {
+            continue;
+        };
+        for item in reader.flatten() {
+            checked = checked.wrapping_add(1);
+            if checked.is_multiple_of(64) && cancel.load(Ordering::Relaxed) {
+                stats.cancelled = true;
+                return stats;
+            }
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                stats.files += 1;
+            } else if file_type.is_dir() {
+                stats.folders += 1;
+                stack.push(item.path());
+            } else {
+                stats.files += 1;
+                if let Ok(meta) = item.metadata() {
+                    stats.size = stats.size.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fm-props-{tag}-{}", std::process::id()));
+        let _ = stdfs::remove_dir_all(&dir);
+        stdfs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn formats_unix_permissions() {
+        assert_eq!(format_permissions(0o755), "rwxr-xr-x");
+        assert_eq!(format_permissions(0o644), "rw-r--r--");
+        assert_eq!(format_permissions(0o000), "---------");
+        assert_eq!(format_permissions(0o4755), "rwsr-xr-x");
+        assert_eq!(format_permissions(0o4644), "rwSr--r--");
+        assert_eq!(format_permissions(0o2755), "rwxr-sr-x");
+        assert_eq!(format_permissions(0o1777), "rwxrwxrwt");
+        assert_eq!(format_permissions(0o1666), "rw-rw-rwT");
+    }
+
+    #[test]
+    fn collects_file_and_folder_properties() {
+        let dir = temp_dir("collect");
+        let file = dir.join("nota.txt");
+        stdfs::write(&file, b"hola").unwrap();
+        let info = collect(&file).unwrap();
+        assert_eq!(info.name, "nota.txt");
+        assert_eq!(info.kind, "Documento de texto");
+        assert_eq!(info.location, dir.display().to_string());
+        assert!(!info.is_dir);
+        assert_eq!(info.size, Some(4));
+        assert_eq!(info.permissions.len(), 9);
+        assert_eq!(info.permissions_octal.len(), 4);
+        assert!(!info.owner.is_empty());
+        assert!(!info.group.is_empty());
+        assert!(info.modified.is_some());
+
+        let folder = collect(&dir).unwrap();
+        assert!(folder.is_dir);
+        assert_eq!(folder.size, None);
+        assert_eq!(folder.kind, "Carpeta de archivos");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_stats_counts_recursively_without_following_symlinks() {
+        let dir = temp_dir("stats");
+        stdfs::create_dir_all(dir.join("sub")).unwrap();
+        stdfs::write(dir.join("a.txt"), b"abc").unwrap();
+        stdfs::write(dir.join("sub/b.txt"), b"defg").unwrap();
+        stdfs::write(dir.join("sub/c.txt"), b"12345").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("link")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let stats = dir_stats(&dir, &cancel);
+        assert!(!stats.cancelled);
+        assert_eq!(stats.size, 12);
+        assert_eq!(stats.files, 4);
+        assert_eq!(stats.folders, 1);
+
+        let cancelled = AtomicBool::new(true);
+        let stats = dir_stats(&dir, &cancelled);
+        assert!(stats.cancelled);
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+}

@@ -1,8 +1,12 @@
 mod app;
+mod archive;
 mod assets;
 mod fs;
+mod openwith;
 mod ops;
 mod places;
+mod props;
+mod search;
 mod theme;
 mod ui;
 

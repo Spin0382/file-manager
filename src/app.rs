@@ -1,11 +1,78 @@
+use crate::archive::{self, ArchiveFormat};
 use crate::fs::{self, Entry, SortKey};
+use crate::openwith::{self, AppEntry};
 use crate::ops;
-use crate::places::{self, Place};
+use crate::places::{self, Place, PlaceKind};
+use crate::props;
+use crate::search::{self, SearchOptions, SearchScope};
 use crate::theme::{self, Palette};
 use gpui::prelude::*;
 use gpui::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    LargeIcons,
+    MediumIcons,
+    SmallIcons,
+    List,
+    Details,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 5] = [
+        ViewMode::LargeIcons,
+        ViewMode::MediumIcons,
+        ViewMode::SmallIcons,
+        ViewMode::List,
+        ViewMode::Details,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::LargeIcons => "Iconos grandes",
+            ViewMode::MediumIcons => "Iconos medianos",
+            ViewMode::SmallIcons => "Iconos pequeños",
+            ViewMode::List => "Lista",
+            ViewMode::Details => "Detalles",
+        }
+    }
+
+    pub fn is_icons(self) -> bool {
+        matches!(
+            self,
+            ViewMode::LargeIcons | ViewMode::MediumIcons | ViewMode::SmallIcons
+        )
+    }
+
+    /// Canonical cell size (width, height) used by the scroll math in this module.
+    /// The UI should lay out icon views on this grid and list/details rows at this height.
+    pub fn cell_size(self) -> (f32, f32) {
+        match self {
+            ViewMode::LargeIcons => (104.0, 104.0),
+            ViewMode::MediumIcons => (84.0, 84.0),
+            ViewMode::SmallIcons => (64.0, 64.0),
+            ViewMode::List => (240.0, 24.0),
+            ViewMode::Details => (0.0, ROW_HEIGHT),
+        }
+    }
+
+    pub fn row_height(self) -> f32 {
+        self.cell_size().1
+    }
+
+    pub fn columns(self, viewport_width: f32) -> usize {
+        if !self.is_icons() {
+            return 1;
+        }
+        let (width, _) = self.cell_size();
+        ((viewport_width / width).floor() as usize).max(1)
+    }
+}
 
 pub struct Tab {
     pub path: PathBuf,
@@ -13,17 +80,27 @@ pub struct Tab {
     pub visible: Vec<usize>,
     pub selected: HashSet<PathBuf>,
     pub anchor: Option<usize>,
+    pub focus: Option<usize>,
     pub sort_key: SortKey,
     pub sort_asc: bool,
     pub filter: String,
     pub show_hidden: bool,
     pub show_extensions: bool,
+    pub view_mode: ViewMode,
     pub history: Vec<PathBuf>,
     pub history_pos: usize,
     pub loading: bool,
     pub error: Option<String>,
     pub request: u64,
     pub scroll: ScrollHandle,
+    pub search_scope: SearchScope,
+    pub searching: bool,
+    pub search_loading: bool,
+    pub search_truncated: bool,
+    search_request: u64,
+    search_cancel: Option<Arc<AtomicBool>>,
+    folder_entries: Option<Vec<Entry>>,
+    pending_select: Option<HashSet<PathBuf>>,
 }
 
 impl Tab {
@@ -34,17 +111,27 @@ impl Tab {
             visible: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
+            focus: None,
             sort_key: SortKey::Name,
             sort_asc: true,
             filter: String::new(),
             show_hidden: false,
             show_extensions: true,
+            view_mode: ViewMode::Details,
             history: vec![path],
             history_pos: 0,
             loading: true,
             error: None,
             request: 0,
             scroll: ScrollHandle::new(),
+            search_scope: SearchScope::AllSubfolders,
+            searching: false,
+            search_loading: false,
+            search_truncated: false,
+            search_request: 0,
+            search_cancel: None,
+            folder_entries: None,
+            pending_select: None,
         }
     }
 
@@ -53,26 +140,80 @@ impl Tab {
             .iter()
             .position(|&i| self.selected.contains(&self.entries[i].path))
     }
+
+    fn cancel_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.search_request += 1;
+        self.search_loading = false;
+    }
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 pub const ROW_HEIGHT: f32 = 32.0;
 
-fn scroll_to_row(tab: &mut Tab, ix: usize) {
-    let viewport = f32::from(tab.scroll.bounds().size.height);
-    if viewport <= 0.0 {
+fn scroll_to_index(tab: &mut Tab, index: usize) {
+    let viewport_width = f32::from(tab.scroll.bounds().size.width);
+    let viewport_height = f32::from(tab.scroll.bounds().size.height);
+    if viewport_height <= 0.0 {
         return;
     }
+    let (_, cell_height) = tab.view_mode.cell_size();
+    let columns = tab.view_mode.columns(viewport_width);
+    let row = index / columns;
+    let top = row as f32 * cell_height;
+    let bottom = top + cell_height;
     let offset = -f32::from(tab.scroll.offset().y);
-    let top = ix as f32 * ROW_HEIGHT;
-    let bottom = top + ROW_HEIGHT;
     let target = if top < offset {
         top
-    } else if bottom > offset + viewport {
-        bottom - viewport
+    } else if bottom > offset + viewport_height {
+        bottom - viewport_height
     } else {
         return;
     };
     tab.scroll.set_offset(point(px(0.), px(-target.max(0.0))));
+}
+
+fn apply_selection_move(tab: &mut Tab, next: usize, extend: bool) {
+    let path = tab.entries[tab.visible[next]].path.clone();
+    if extend {
+        let anchor = tab.anchor.unwrap_or_else(|| tab.focus.unwrap_or(next));
+        tab.anchor = Some(anchor);
+        let (start, end) = if anchor <= next {
+            (anchor, next)
+        } else {
+            (next, anchor)
+        };
+        let mut selected = HashSet::new();
+        for i in start..=end {
+            if let Some(&entry_ix) = tab.visible.get(i) {
+                selected.insert(tab.entries[entry_ix].path.clone());
+            }
+        }
+        tab.selected = selected;
+    } else {
+        tab.selected.clear();
+        tab.selected.insert(path);
+        tab.anchor = Some(next);
+    }
+    tab.focus = Some(next);
+}
+
+fn resync_focus(tab: &mut Tab) {
+    let first = tab
+        .visible
+        .iter()
+        .position(|&i| tab.selected.contains(&tab.entries[i].path));
+    tab.focus = first;
+    tab.anchor = first;
 }
 
 #[derive(Clone)]
@@ -84,6 +225,204 @@ pub struct Clipboard {
 pub struct RenameState {
     pub path: PathBuf,
     pub text: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+}
+
+fn prev_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    if i >= text.len() {
+        return text.len();
+    }
+    i += 1;
+    while !text.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+impl RenameState {
+    fn new(path: PathBuf, text: String, is_dir: bool) -> Self {
+        let (start, end) = ops::rename_selection_range(&text, is_dir);
+        Self {
+            path,
+            text,
+            cursor: end,
+            selection: Some((start, end)),
+        }
+    }
+
+    fn selected_range(&self) -> Option<(usize, usize)> {
+        self.selection.and_then(|(start, end)| {
+            let start = start.min(self.text.len());
+            let end = end.min(self.text.len());
+            if start < end {
+                Some((start, end))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selected_range() else {
+            self.selection = None;
+            return false;
+        };
+        self.text.replace_range(start..end, "");
+        self.cursor = start;
+        self.selection = None;
+        true
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.delete_selection();
+        let cursor = self.cursor.min(self.text.len());
+        self.text.insert_str(cursor, text);
+        self.cursor = cursor + text.len();
+        self.selection = None;
+    }
+
+    fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor > 0 {
+            let prev = prev_boundary(&self.text, self.cursor);
+            self.text.replace_range(prev..self.cursor, "");
+            self.cursor = prev;
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        if self.cursor < self.text.len() {
+            let next = next_boundary(&self.text, self.cursor);
+            self.text.replace_range(self.cursor..next, "");
+        }
+    }
+
+    fn move_left(&mut self, shift: bool) {
+        if shift {
+            match self.selected_range() {
+                Some((start, end)) if self.cursor == end => {
+                    let next = prev_boundary(&self.text, end);
+                    self.selection = if next > start {
+                        Some((start, next))
+                    } else {
+                        None
+                    };
+                    self.cursor = next;
+                }
+                Some((start, end)) => {
+                    let next = prev_boundary(&self.text, start);
+                    self.selection = Some((next, end));
+                    self.cursor = next;
+                }
+                None => {
+                    let next = prev_boundary(&self.text, self.cursor);
+                    self.selection = if next < self.cursor {
+                        Some((next, self.cursor))
+                    } else {
+                        None
+                    };
+                    self.cursor = next;
+                }
+            }
+        } else {
+            self.cursor = self
+                .selected_range()
+                .map(|(start, _)| start)
+                .unwrap_or_else(|| prev_boundary(&self.text, self.cursor));
+            self.selection = None;
+        }
+    }
+
+    fn move_right(&mut self, shift: bool) {
+        if shift {
+            match self.selected_range() {
+                Some((start, end)) if self.cursor == start => {
+                    let next = next_boundary(&self.text, start);
+                    self.selection = if next < end { Some((next, end)) } else { None };
+                    self.cursor = next;
+                }
+                Some((start, end)) => {
+                    let next = next_boundary(&self.text, end);
+                    self.selection = Some((start, next));
+                    self.cursor = next;
+                }
+                None => {
+                    let next = next_boundary(&self.text, self.cursor);
+                    self.selection = if self.cursor < next {
+                        Some((self.cursor, next))
+                    } else {
+                        None
+                    };
+                    self.cursor = next;
+                }
+            }
+        } else {
+            self.cursor = self
+                .selected_range()
+                .map(|(_, end)| end)
+                .unwrap_or_else(|| next_boundary(&self.text, self.cursor));
+            self.selection = None;
+        }
+    }
+
+    fn move_home(&mut self, shift: bool) {
+        if shift {
+            let end = self
+                .selected_range()
+                .map(|(_, end)| end)
+                .unwrap_or(self.cursor);
+            self.selection = if end > 0 { Some((0, end)) } else { None };
+        } else {
+            self.selection = None;
+        }
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self, shift: bool) {
+        let len = self.text.len();
+        if shift {
+            let start = self
+                .selected_range()
+                .map(|(start, _)| start)
+                .unwrap_or(self.cursor);
+            self.selection = if start < len {
+                Some((start, len))
+            } else {
+                None
+            };
+        } else {
+            self.selection = None;
+        }
+        self.cursor = len;
+    }
+
+    fn select_all(&mut self) {
+        self.selection = if self.text.is_empty() {
+            None
+        } else {
+            Some((0, self.text.len()))
+        };
+        self.cursor = self.text.len();
+    }
 }
 
 pub struct PathEdit {
@@ -91,16 +430,93 @@ pub struct PathEdit {
 }
 
 pub struct PropertiesState {
+    pub path: PathBuf,
     pub name: String,
     pub kind: &'static str,
     pub location: String,
     pub size: Option<u64>,
-    pub modified: Option<std::time::SystemTime>,
+    pub modified: Option<SystemTime>,
+    #[allow(dead_code)]
+    pub created: Option<SystemTime>,
+    #[allow(dead_code)]
+    pub accessed: Option<SystemTime>,
+    #[allow(dead_code)]
+    pub permissions: String,
+    #[allow(dead_code)]
+    pub permissions_octal: String,
+    #[allow(dead_code)]
+    pub owner: String,
+    #[allow(dead_code)]
+    pub owner_id: u32,
+    #[allow(dead_code)]
+    pub group: String,
+    #[allow(dead_code)]
+    pub group_id: u32,
+    #[allow(dead_code)]
+    pub is_dir: bool,
+    #[allow(dead_code)]
+    pub items: Option<u64>,
+    #[allow(dead_code)]
+    pub files: Option<u64>,
+    #[allow(dead_code)]
+    pub folders: Option<u64>,
+    #[allow(dead_code)]
+    pub loading: bool,
+    #[allow(dead_code)]
+    pub multiple: bool,
+    #[allow(dead_code)]
+    pub error: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PropertiesState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct OpenWithState {
+    pub path: PathBuf,
+    pub apps: Vec<AppEntry>,
+    #[allow(dead_code)]
+    pub loading: bool,
+    #[allow(dead_code)]
+    pub error: Option<String>,
+}
+
+pub struct OperationProgress {
+    id: u64,
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+    #[allow(dead_code)]
+    pub current: String,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct StatusSummary {
+    pub total: usize,
+    pub selected: usize,
+    pub selected_bytes: u64,
+    pub searching: bool,
+    pub search_loading: bool,
+    pub truncated: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MenuAnchor {
+    pub bounds: Bounds<Pixels>,
+    pub align_right: bool,
 }
 
 #[derive(Clone)]
 pub enum MenuAction {
     Open(PathBuf),
+    OpenWith(PathBuf),
+    OpenInNewTab(PathBuf),
+    OpenTerminal(PathBuf),
     Cut,
     Copy,
     Paste,
@@ -108,10 +524,14 @@ pub enum MenuAction {
     Share,
     Delete,
     DeletePermanent,
+    RestoreFromTrash,
     NewFolder,
     NewFile,
+    NewCsv,
     Compress,
+    CompressTarGz,
     Extract(PathBuf),
+    ExtractHere(PathBuf),
     Properties(PathBuf),
     SelectAll,
     SelectNone,
@@ -121,6 +541,12 @@ pub enum MenuAction {
     ToggleExtensions,
     EmptyTrash,
     SetSort(SortKey, bool),
+    SetView(ViewMode),
+    SetSearchScope(SearchScope),
+    ClearSearch,
+    Undo,
+    Unmount(PathBuf),
+    Eject(PathBuf),
     CopyPath(PathBuf),
     NewTab,
     CloseTab,
@@ -140,6 +566,116 @@ pub struct MenuItem {
 pub struct Menu {
     pub pos: Point<Pixels>,
     pub items: Vec<MenuItem>,
+    pub anchor: Option<MenuAnchor>,
+}
+
+impl Menu {
+    /// Resolves the menu's top-left corner from its anchor (or fallback position),
+    /// clamping it inside the viewport and flipping above the anchor when needed.
+    #[allow(dead_code)]
+    pub fn resolved_position(
+        &self,
+        viewport: Size<Pixels>,
+        menu_size: Size<Pixels>,
+    ) -> Point<Pixels> {
+        let margin = 4.0f32;
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        let menu_width = f32::from(menu_size.width);
+        let menu_height = f32::from(menu_size.height);
+        let (mut x, mut y) = match self.anchor {
+            Some(anchor) => {
+                let bx = f32::from(anchor.bounds.origin.x);
+                let by = f32::from(anchor.bounds.origin.y);
+                let bw = f32::from(anchor.bounds.size.width);
+                let bh = f32::from(anchor.bounds.size.height);
+                let x = if anchor.align_right {
+                    bx + bw - menu_width
+                } else {
+                    bx
+                };
+                let mut y = by + bh + margin;
+                if y + menu_height > viewport_height - margin && by - menu_height - margin >= margin
+                {
+                    y = by - menu_height - margin;
+                }
+                (x, y)
+            }
+            None => (f32::from(self.pos.x), f32::from(self.pos.y)),
+        };
+        let max_x = (viewport_width - menu_width - margin).max(margin);
+        let max_y = (viewport_height - menu_height - margin).max(margin);
+        x = x.clamp(margin, max_x);
+        y = y.clamp(margin, max_y);
+        point(px(x), px(y))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum UndoAction {
+    Rename { from: PathBuf, to: PathBuf },
+    Move { pairs: Vec<(PathBuf, PathBuf)> },
+    Trash { pairs: Vec<(PathBuf, PathBuf)> },
+    Created { path: PathBuf },
+}
+
+struct UndoOutcome {
+    restored: Vec<PathBuf>,
+    errors: Vec<String>,
+    target_dir: Option<PathBuf>,
+}
+
+fn execute_undo(action: UndoAction) -> UndoOutcome {
+    match action {
+        UndoAction::Rename { from, to } => match ops::undo_rename(&from, &to) {
+            Ok(()) => UndoOutcome {
+                target_dir: from.parent().map(Path::to_path_buf),
+                restored: vec![from],
+                errors: Vec::new(),
+            },
+            Err(error) => UndoOutcome {
+                restored: Vec::new(),
+                errors: vec![error],
+                target_dir: None,
+            },
+        },
+        UndoAction::Move { pairs } => {
+            let (restored, errors) = ops::undo_move(&pairs);
+            let target_dir = restored
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
+            UndoOutcome {
+                restored,
+                errors,
+                target_dir,
+            }
+        }
+        UndoAction::Trash { pairs } => {
+            let (restored, errors) = ops::restore_trash_pairs(&pairs);
+            let target_dir = restored
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf);
+            UndoOutcome {
+                restored,
+                errors,
+                target_dir,
+            }
+        }
+        UndoAction::Created { path } => match ops::undo_created(&path) {
+            Ok(()) => UndoOutcome {
+                restored: Vec::new(),
+                errors: Vec::new(),
+                target_dir: path.parent().map(Path::to_path_buf),
+            },
+            Err(error) => UndoOutcome {
+                restored: Vec::new(),
+                errors: vec![error],
+                target_dir: None,
+            },
+        },
+    }
 }
 
 pub struct FileManagerApp {
@@ -156,7 +692,13 @@ pub struct FileManagerApp {
     pub status: Option<String>,
     pub focus_handle: FocusHandle,
     pub places: Vec<Place>,
+    pub open_with: Option<OpenWithState>,
+    pub progress: Option<OperationProgress>,
+    undo_stack: Vec<UndoAction>,
+    search_fresh: bool,
+    path_edit_fresh: bool,
     next_request: u64,
+    next_operation: u64,
 }
 
 fn compositor_running() -> bool {
@@ -221,6 +763,33 @@ pub fn init(cx: &mut App) {
     cx.activate(true);
 }
 
+fn menu_item(
+    label: &str,
+    icon: Option<&'static str>,
+    shortcut: Option<&'static str>,
+    action: MenuAction,
+    enabled: bool,
+    checked: bool,
+    separator_before: bool,
+) -> MenuItem {
+    MenuItem {
+        label: label.to_string(),
+        icon,
+        shortcut,
+        action,
+        enabled,
+        checked,
+        separator_before,
+    }
+}
+
+fn anchor_fallback(anchor: MenuAnchor) -> Point<Pixels> {
+    point(
+        anchor.bounds.origin.x,
+        anchor.bounds.origin.y + anchor.bounds.size.height + px(4.),
+    )
+}
+
 impl FileManagerApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mode = theme::detect_mode();
@@ -241,7 +810,13 @@ impl FileManagerApp {
             status: None,
             focus_handle,
             places: places::places(),
+            open_with: None,
+            progress: None,
+            undo_stack: Vec::new(),
+            search_fresh: false,
+            path_edit_fresh: false,
             next_request: 0,
+            next_operation: 0,
         };
         app.load_tab(0, cx);
         app
@@ -259,21 +834,97 @@ impl FileManagerApp {
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
         };
-        tab.visible = fs::visible_indices(&tab.entries, &tab.filter, tab.show_hidden);
-        if let Some(anchor) = tab.anchor
-            && anchor >= tab.visible.len()
-        {
+        if tab.filter.trim().is_empty() && tab.searching {
+            tab.cancel_search();
+            tab.searching = false;
+            tab.search_loading = false;
+            tab.search_truncated = false;
+            if let Some(folder) = tab.folder_entries.take() {
+                tab.entries = folder;
+            } else {
+                tab.entries.clear();
+            }
+        }
+        tab.visible = if tab.searching {
+            (0..tab.entries.len())
+                .filter(|&i| tab.show_hidden || !tab.entries[i].hidden)
+                .collect()
+        } else {
+            fs::visible_indices(&tab.entries, &tab.filter, tab.show_hidden)
+        };
+        if tab.anchor.is_some_and(|a| a >= tab.visible.len()) {
             tab.anchor = None;
+        }
+        if tab.focus.is_some_and(|f| f >= tab.visible.len()) {
+            tab.focus = None;
+        }
+    }
+
+    pub(crate) fn finish_load(&mut self, tab_ix: usize) {
+        let Some(tab) = self.tabs.get_mut(tab_ix) else {
+            return;
+        };
+        fs::sort_entries(&mut tab.entries, tab.sort_key, tab.sort_asc);
+        let existing: HashSet<PathBuf> = tab.entries.iter().map(|e| e.path.clone()).collect();
+        if let Some(pending) = tab.pending_select.take() {
+            tab.selected = pending
+                .into_iter()
+                .filter(|p| existing.contains(p))
+                .collect();
+        } else {
+            tab.selected.retain(|p| existing.contains(p));
+        }
+        self.rebuild_visible(tab_ix);
+        let Some(tab) = self.tabs.get_mut(tab_ix) else {
+            return;
+        };
+        if tab.anchor.is_some_and(|a| a >= tab.visible.len()) {
+            tab.anchor = None;
+        }
+        if tab.focus.is_some_and(|f| f >= tab.visible.len()) {
+            tab.focus = None;
+        }
+        let first_selected = tab
+            .visible
+            .iter()
+            .position(|&i| tab.selected.contains(&tab.entries[i].path));
+        match first_selected {
+            Some(ix) => {
+                if tab.focus.is_none() {
+                    tab.focus = Some(ix);
+                }
+                if tab.anchor.is_none() {
+                    tab.anchor = Some(ix);
+                }
+                scroll_to_index(tab, ix);
+            }
+            None => {
+                tab.anchor = None;
+                tab.focus = None;
+            }
         }
     }
 
     pub(crate) fn load_tab(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        let searching = self
+            .tabs
+            .get(tab_ix)
+            .is_some_and(|tab| !tab.filter.trim().is_empty());
+        if searching {
+            self.start_search(tab_ix, cx);
+            self.refresh_folder_cache(tab_ix, cx);
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
         };
         let path = tab.path.clone();
         tab.loading = true;
         tab.error = None;
+        tab.searching = false;
+        tab.search_loading = false;
+        tab.search_truncated = false;
+        tab.folder_entries = None;
         self.next_request += 1;
         let request = self.next_request;
         tab.request = request;
@@ -290,15 +941,28 @@ impl FileManagerApp {
                 }
                 tab.loading = false;
                 match result {
-                    Ok(mut entries) => {
-                        fs::sort_entries(&mut entries, tab.sort_key, tab.sort_asc);
-                        tab.entries = entries;
-                        tab.error = None;
-                        app.rebuild_visible(tab_ix);
+                    Ok(entries) => {
+                        if !tab.filter.trim().is_empty() {
+                            if tab.searching {
+                                tab.folder_entries = Some(entries);
+                            } else {
+                                tab.folder_entries = None;
+                                tab.entries = entries;
+                                tab.error = None;
+                                app.finish_load(tab_ix);
+                            }
+                        } else {
+                            tab.entries = entries;
+                            tab.error = None;
+                            app.finish_load(tab_ix);
+                        }
                     }
                     Err(error) => {
                         tab.entries.clear();
                         tab.visible.clear();
+                        tab.selected.clear();
+                        tab.anchor = None;
+                        tab.focus = None;
                         tab.error = Some(error);
                     }
                 }
@@ -312,9 +976,250 @@ impl FileManagerApp {
         .detach();
     }
 
+    fn refresh_folder_cache(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(tab_ix) else {
+            return;
+        };
+        let path = tab.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { fs::list_dir(&path) })
+                .await;
+            this.update(cx, |app, cx| {
+                let Some(tab) = app.tabs.get_mut(tab_ix) else {
+                    return;
+                };
+                if tab.searching
+                    && let Ok(entries) = result
+                {
+                    tab.folder_entries = Some(entries);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(crate) fn reload_active(&mut self, cx: &mut Context<Self>) {
+        self.places = places::places();
         let active = self.active;
         self.load_tab(active, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_search(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(tab_ix) else {
+            return;
+        };
+        tab.cancel_search();
+        tab.search_request += 1;
+        let request = tab.search_request;
+        let query = tab.filter.trim().to_string();
+        if query.is_empty() {
+            tab.searching = false;
+            tab.search_loading = false;
+            tab.search_truncated = false;
+            if let Some(folder) = tab.folder_entries.take() {
+                tab.entries = folder;
+            }
+            self.rebuild_visible(tab_ix);
+            return;
+        }
+        if !tab.searching && tab.folder_entries.is_none() {
+            tab.folder_entries = Some(std::mem::take(&mut tab.entries));
+        }
+        let scope = tab.search_scope;
+        let show_hidden = tab.show_hidden;
+        let root = tab.path.clone();
+        if scope == SearchScope::CurrentFolder {
+            if let Some(folder) = tab.folder_entries.as_ref() {
+                let matches: Vec<Entry> = folder
+                    .iter()
+                    .filter(|entry| {
+                        (show_hidden || !entry.hidden) && search::matches_query(&entry.name, &query)
+                    })
+                    .cloned()
+                    .collect();
+                tab.entries = matches;
+                tab.searching = true;
+                tab.search_loading = false;
+                tab.search_truncated = false;
+                tab.error = None;
+                self.finish_load(tab_ix);
+                return;
+            }
+            tab.search_loading = true;
+            tab.error = None;
+            let cancel = Arc::new(AtomicBool::new(false));
+            tab.search_cancel = Some(cancel.clone());
+            let root_bg = root.clone();
+            let query_bg = query.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move {
+                        let folder = fs::list_dir(&root_bg)?;
+                        let matches: Vec<Entry> = folder
+                            .into_iter()
+                            .filter(|entry| {
+                                (show_hidden || !entry.hidden)
+                                    && search::matches_query(&entry.name, &query_bg)
+                            })
+                            .collect();
+                        Ok::<Vec<Entry>, String>(matches)
+                    })
+                    .await;
+                this.update(cx, |app, cx| {
+                    let Some(tab) = app.tabs.get_mut(tab_ix) else {
+                        return;
+                    };
+                    if tab.search_request != request
+                        || tab.path != root
+                        || tab.filter.trim() != query.as_str()
+                    {
+                        return;
+                    }
+                    tab.search_loading = false;
+                    match result {
+                        Ok(matches) => {
+                            tab.entries = matches;
+                            tab.searching = true;
+                            tab.search_truncated = false;
+                            tab.error = None;
+                            app.finish_load(tab_ix);
+                        }
+                        Err(error) => {
+                            tab.searching = true;
+                            tab.entries.clear();
+                            tab.error = Some(error);
+                            app.finish_load(tab_ix);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        tab.search_loading = true;
+        tab.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab.search_cancel = Some(cancel.clone());
+        let options = SearchOptions {
+            scope,
+            show_hidden,
+            max_results: search::MAX_RESULTS,
+        };
+        let root_bg = root.clone();
+        let query_bg = query.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result = cx
+                .background_spawn(async move {
+                    search::search_dir(&root_bg, &query_bg, &options, &cancel)
+                })
+                .await;
+            this.update(cx, |app, cx| {
+                let Some(tab) = app.tabs.get_mut(tab_ix) else {
+                    return;
+                };
+                if tab.search_request != request
+                    || tab.path != root
+                    || tab.filter.trim() != query.as_str()
+                {
+                    return;
+                }
+                tab.search_loading = false;
+                match result {
+                    Ok(outcome) if !outcome.cancelled => {
+                        tab.entries = outcome.entries;
+                        tab.searching = true;
+                        tab.search_truncated = outcome.truncated;
+                        tab.error = None;
+                        app.finish_load(tab_ix);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tab.searching = true;
+                        tab.entries.clear();
+                        tab.error = Some(error);
+                        app.finish_load(tab_ix);
+                    }
+                }
+                unsafe {
+                    libc::malloc_trim(0);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let active = self.active;
+        let Some(tab) = self.tabs.get_mut(active) else {
+            return;
+        };
+        tab.filter = query;
+        self.start_search(active, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_search(&mut self, cx: &mut Context<Self>) {
+        let active = self.active;
+        let Some(tab) = self.tabs.get_mut(active) else {
+            return;
+        };
+        tab.cancel_search();
+        tab.filter.clear();
+        tab.searching = false;
+        tab.search_loading = false;
+        tab.search_truncated = false;
+        if let Some(folder) = tab.folder_entries.take() {
+            tab.entries = folder;
+            self.finish_load(active);
+        } else {
+            self.load_tab(active, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        let active = self.active;
+        self.tab_mut().search_scope = scope;
+        self.menu = None;
+        if !self.tab().filter.trim().is_empty() {
+            self.start_search(active, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn begin_search(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.search_active = true;
+        self.search_fresh = true;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.menu = None;
+        cx.notify();
+    }
+
+    pub(crate) fn begin_path_edit(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.path_edit = Some(PathEdit {
+            text: self.tab().path.display().to_string(),
+        });
+        self.path_edit_fresh = true;
+        self.search_active = false;
+        self.search_fresh = false;
+        self.menu = None;
         cx.notify();
     }
 
@@ -330,32 +1235,68 @@ impl FileManagerApp {
             .unwrap_or("")
             .to_string();
         if text.is_empty() || text == original {
+            cx.notify();
             return;
         }
         match ops::rename(&rename.path, &text) {
             Ok(new_path) => {
                 self.status = Some("Renombrado".into());
-                if new_path.parent() == Some(self.tab().path.as_path()) {
-                    let tab = self.tab_mut();
-                    tab.selected.clear();
-                    tab.selected.insert(new_path);
-                    self.reload_active(cx);
-                }
+                self.push_undo(UndoAction::Rename {
+                    from: rename.path.clone(),
+                    to: new_path.clone(),
+                });
+                let mut pending = HashSet::new();
+                pending.insert(new_path);
+                self.tab_mut().pending_select = Some(pending);
+                self.reload_active(cx);
             }
             Err(error) => {
                 self.status = Some(error);
+                self.rename = Some(rename);
             }
         }
+        cx.notify();
+    }
+
+    pub(crate) fn begin_rename(&mut self, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            self.finish_rename(cx);
+            return;
+        }
+        let tab = self.tab();
+        let Some(&ix) = tab
+            .visible
+            .iter()
+            .find(|&&i| tab.selected.contains(&tab.entries[i].path))
+        else {
+            return;
+        };
+        let path = tab.entries[ix].path.clone();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let is_dir = path.is_dir();
+        let tab = self.tab_mut();
+        tab.selected.clear();
+        tab.selected.insert(path.clone());
+        tab.anchor = Some(ix);
+        tab.focus = Some(ix);
+        self.rename = Some(RenameState::new(path, name, is_dir));
+        self.menu = None;
+        self.search_active = false;
+        self.search_fresh = false;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        cx.notify();
     }
 
     pub(crate) fn navigate_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         if path.is_file() {
-            if let Err(error) = ops::open_with_default(&path) {
-                self.status = Some(error);
-            }
-            cx.notify();
+            self.open_with_default_app(&path, cx);
             return;
         }
         if !path.is_dir() {
@@ -364,51 +1305,90 @@ impl FileManagerApp {
             return;
         }
         let tab = self.tab_mut();
+        tab.cancel_search();
         tab.path = path.clone();
         tab.filter.clear();
+        tab.searching = false;
+        tab.search_loading = false;
+        tab.search_truncated = false;
+        tab.folder_entries = None;
         tab.selected.clear();
         tab.anchor = None;
+        tab.focus = None;
+        tab.pending_select = None;
         tab.error = None;
+        tab.scroll.set_offset(point(px(0.), px(0.)));
         tab.history.truncate(tab.history_pos + 1);
         if tab.history.last() != Some(&path) {
             tab.history.push(path);
             tab.history_pos = tab.history.len() - 1;
         }
         self.search_active = false;
+        self.search_fresh = false;
         self.path_edit = None;
+        self.path_edit_fresh = false;
         self.menu = None;
+        self.open_with = None;
         let active = self.active;
         self.load_tab(active, cx);
         cx.notify();
     }
 
     pub(crate) fn go_back(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         if tab.history_pos == 0 {
             return;
         }
         tab.history_pos -= 1;
         tab.path = tab.history[tab.history_pos].clone();
+        tab.cancel_search();
         tab.filter.clear();
+        tab.searching = false;
+        tab.search_loading = false;
+        tab.search_truncated = false;
+        tab.folder_entries = None;
         tab.selected.clear();
         tab.anchor = None;
+        tab.focus = None;
+        tab.pending_select = None;
         tab.error = None;
+        tab.scroll.set_offset(point(px(0.), px(0.)));
+        self.search_active = false;
+        self.search_fresh = false;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.menu = None;
         let active = self.active;
         self.load_tab(active, cx);
         cx.notify();
     }
 
     pub(crate) fn go_forward(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         if tab.history_pos + 1 >= tab.history.len() {
             return;
         }
         tab.history_pos += 1;
         tab.path = tab.history[tab.history_pos].clone();
+        tab.cancel_search();
         tab.filter.clear();
+        tab.searching = false;
+        tab.search_loading = false;
+        tab.search_truncated = false;
+        tab.folder_entries = None;
         tab.selected.clear();
         tab.anchor = None;
+        tab.focus = None;
+        tab.pending_select = None;
         tab.error = None;
+        tab.scroll.set_offset(point(px(0.), px(0.)));
+        self.search_active = false;
+        self.search_fresh = false;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.menu = None;
         let active = self.active;
         self.load_tab(active, cx);
         cx.notify();
@@ -425,12 +1405,16 @@ impl FileManagerApp {
         if path.is_dir() {
             self.navigate_to(path.to_path_buf(), cx);
         } else {
-            match ops::open_with_default(path) {
-                Ok(()) => {}
-                Err(error) => {
-                    self.status = Some(error);
-                    cx.notify();
-                }
+            self.open_with_default_app(path, cx);
+        }
+    }
+
+    pub(crate) fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match openwith::launch_default(path) {
+            Ok(()) => {}
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
             }
         }
     }
@@ -463,158 +1447,408 @@ impl FileManagerApp {
             .collect()
     }
 
-    pub(crate) fn begin_rename(&mut self, cx: &mut Context<Self>) {
-        let paths = self.selected_paths();
-        if paths.len() != 1 {
-            return;
-        }
-        let path = paths[0].clone();
+    #[allow(dead_code)]
+    pub fn is_cut(&self, path: &Path) -> bool {
+        self.clipboard
+            .as_ref()
+            .is_some_and(|clip| clip.cut && clip.paths.iter().any(|candidate| candidate == path))
+    }
+
+    fn after_create(&mut self, path: PathBuf, message: &str, cx: &mut Context<Self>) {
+        self.push_undo(UndoAction::Created { path: path.clone() });
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        self.rename = Some(RenameState { path, text: name });
-        self.menu = None;
-        self.search_active = false;
-        self.path_edit = None;
+        let is_dir = path.is_dir();
+        self.rename = Some(RenameState::new(path.clone(), name, is_dir));
+        self.status = Some(message.to_string());
+        let mut pending = HashSet::new();
+        pending.insert(path);
+        self.tab_mut().pending_select = Some(pending);
+        let active = self.active;
+        self.load_tab(active, cx);
         cx.notify();
+    }
+
+    fn ensure_not_searching(&mut self, cx: &mut Context<Self>) {
+        if !self.tab().filter.trim().is_empty() {
+            self.clear_search(cx);
+        }
     }
 
     pub(crate) fn new_folder(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
         match ops::new_folder(&dir) {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Nueva carpeta")
-                    .to_string();
-                self.rename = Some(RenameState { path, text: name });
-                self.status = Some("Carpeta creada".into());
-                let active = self.active;
-                self.load_tab(active, cx);
-            }
+            Ok(path) => self.after_create(path, "Carpeta creada", cx),
             Err(error) => {
                 self.status = Some(error);
+                cx.notify();
             }
         }
-        cx.notify();
     }
 
     pub(crate) fn new_file(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
         match ops::new_text_file(&dir) {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Nuevo documento de texto.txt")
-                    .to_string();
-                self.rename = Some(RenameState { path, text: name });
-                self.status = Some("Documento creado".into());
-                let active = self.active;
-                self.load_tab(active, cx);
-            }
+            Ok(path) => self.after_create(path, "Documento creado", cx),
             Err(error) => {
                 self.status = Some(error);
+                cx.notify();
             }
         }
+    }
+
+    pub(crate) fn new_csv_file(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.ensure_not_searching(cx);
+        let dir = self.tab().path.clone();
+        match ops::new_csv_file(&dir) {
+            Ok(path) => self.after_create(path, "Hoja de cálculo creada", cx),
+            Err(error) => {
+                self.status = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn run_archive_task<F>(&mut self, label: &'static str, cx: &mut Context<Self>, task: F)
+    where
+        F: FnOnce(archive::ProgressHandle) -> Result<String, String> + Send + 'static,
+    {
+        let progress = archive::progress_handle();
+        let progress_task = progress.clone();
+        self.next_operation += 1;
+        let operation_id = self.next_operation;
+        self.status = Some(label.to_string());
+        self.progress = Some(OperationProgress {
+            id: operation_id,
+            label: label.to_string(),
+            done: 0,
+            total: 0,
+            current: String::new(),
+        });
+        self.menu = None;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (done, total, current) = match progress.lock() {
+                    Ok(state) => (state.done, state.total, state.current.clone()),
+                    Err(_) => (0, 0, String::new()),
+                };
+                let finished = this
+                    .update(cx, |app, cx| {
+                        let active = app
+                            .progress
+                            .as_ref()
+                            .is_some_and(|op| op.id == operation_id);
+                        if active {
+                            if let Some(op) = app.progress.as_mut() {
+                                op.done = done;
+                                op.total = total;
+                                op.current = current;
+                            }
+                            if let Some(op) = app.progress.as_ref() {
+                                let mut text = op.label.clone();
+                                if let Some(percent) = op
+                                    .done
+                                    .min(op.total)
+                                    .saturating_mul(100)
+                                    .checked_div(op.total)
+                                {
+                                    text.push_str(&format!(
+                                        " {percent}% ({}/{})",
+                                        op.done, op.total
+                                    ));
+                                }
+                                app.status = Some(text);
+                            }
+                            cx.notify();
+                        }
+                        !active
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { task(progress_task) })
+                .await;
+            this.update(cx, |app, cx| {
+                if app
+                    .progress
+                    .as_ref()
+                    .is_some_and(|op| op.id == operation_id)
+                {
+                    app.progress = None;
+                    app.status = Some(match result {
+                        Ok(message) => message,
+                        Err(error) => format!("Error: {error}"),
+                    });
+                    let active = app.active;
+                    app.load_tab(active, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn compress_selection(&mut self, cx: &mut Context<Self>) {
+        self.compress_selection_as(ArchiveFormat::Zip, cx);
+    }
+
+    pub(crate) fn compress_selection_tar_gz(&mut self, cx: &mut Context<Self>) {
+        self.compress_selection_as(ArchiveFormat::TarGz, cx);
+    }
+
+    fn compress_selection_as(&mut self, format: ArchiveFormat, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
         }
         let dir = self.tab().path.clone();
-        self.status = Some("Comprimiendo…".into());
-        self.menu = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { ops::compress_zip(&dir, &paths) })
-                .await;
-            this.update(cx, |app, cx| {
-                app.status = Some(match result {
-                    Ok(path) => format!(
-                        "{} creado",
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("ZIP")
-                    ),
-                    Err(error) => format!("Error: {error}"),
-                });
-                let active = app.active;
-                app.load_tab(active, cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.run_archive_task("Comprimiendo…", cx, move |progress| {
+            let archive = archive::compress(&dir, &paths, format, &progress)?;
+            Ok(format!(
+                "{} creado",
+                archive
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Archivo")
+            ))
+        });
     }
 
-    pub(crate) fn extract_selection(&mut self, archive: PathBuf, cx: &mut Context<Self>) {
-        self.status = Some("Extrayendo…".into());
-        self.menu = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { ops::extract_zip(&archive) })
-                .await;
-            this.update(cx, |app, cx| {
-                app.status = Some(match result {
-                    Ok(path) => format!(
-                        "Extraído en {}",
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("carpeta")
-                    ),
-                    Err(error) => format!("Error: {error}"),
-                });
-                let active = app.active;
-                app.load_tab(active, cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    pub(crate) fn extract_selection(
+        &mut self,
+        archive_path: PathBuf,
+        here: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
+        let label = if here {
+            "Extrayendo aquí…"
+        } else {
+            "Extrayendo…"
+        };
+        self.run_archive_task(label, cx, move |progress| {
+            if here {
+                archive::extract_here(&archive_path, &progress)?;
+                Ok("Extraído aquí".to_string())
+            } else {
+                let dest = archive::extract_all(&archive_path, &progress)?;
+                Ok(format!(
+                    "Extraído en {}",
+                    dest.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("carpeta")
+                ))
+            }
+        });
     }
 
     pub(crate) fn open_properties(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let meta = std::fs::metadata(&path).ok();
-        let is_dir = path.is_dir();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        let location = path
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        self.properties = Some(PropertiesState {
-            name,
-            kind: fs::type_label_for(is_dir, &ext),
-            location,
-            size: if is_dir {
-                None
-            } else {
-                meta.as_ref().map(|m| m.len())
-            },
-            modified: meta.and_then(|m| m.modified().ok()),
-        });
+        self.finish_rename(cx);
         self.menu = None;
+        match props::collect(&path) {
+            Ok(info) => {
+                let is_dir = info.is_dir;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.properties = Some(PropertiesState {
+                    path: path.clone(),
+                    name: info.name,
+                    kind: info.kind,
+                    location: info.location,
+                    size: info.size,
+                    modified: info.modified,
+                    created: info.created,
+                    accessed: info.accessed,
+                    permissions: info.permissions,
+                    permissions_octal: info.permissions_octal,
+                    owner: info.owner,
+                    owner_id: info.owner_id,
+                    group: info.group,
+                    group_id: info.group_id,
+                    is_dir,
+                    items: None,
+                    files: None,
+                    folders: None,
+                    loading: is_dir,
+                    multiple: false,
+                    error: None,
+                    cancel: cancel.clone(),
+                });
+                if is_dir {
+                    let target = path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let stats = cx
+                            .background_spawn(async move { props::dir_stats(&target, &cancel) })
+                            .await;
+                        this.update(cx, |app, cx| {
+                            if let Some(state) = app.properties.as_mut()
+                                && state.path == path
+                                && !stats.cancelled
+                            {
+                                state.loading = false;
+                                state.size = Some(stats.size);
+                                state.items = Some(stats.files + stats.folders);
+                                state.files = Some(stats.files);
+                                state.folders = Some(stats.folders);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+            }
+            Err(error) => {
+                self.status = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_properties_for_selection(&mut self, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        match paths.len() {
+            0 => {
+                let current = self.tab().path.clone();
+                self.open_properties(current, cx);
+            }
+            1 => self.open_properties(paths[0].clone(), cx),
+            _ => {
+                let mut total = 0u64;
+                let mut modified: Option<SystemTime> = None;
+                let first_location = paths[0]
+                    .parent()
+                    .map(|parent| parent.display().to_string())
+                    .unwrap_or_default();
+                let mut same_location = true;
+                for path in &paths {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        if meta.is_file() {
+                            total = total.saturating_add(meta.len());
+                        }
+                        if let Ok(time) = meta.modified() {
+                            modified = Some(match modified {
+                                Some(previous) => previous.max(time),
+                                None => time,
+                            });
+                        }
+                    }
+                    let location = path
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default();
+                    if location != first_location {
+                        same_location = false;
+                    }
+                }
+                let location = if same_location {
+                    first_location
+                } else {
+                    "Varias ubicaciones".to_string()
+                };
+                self.finish_rename(cx);
+                self.menu = None;
+                self.properties = Some(PropertiesState {
+                    path: PathBuf::new(),
+                    name: format!("{} elementos seleccionados", paths.len()),
+                    kind: "Varios tipos",
+                    location,
+                    size: Some(total),
+                    modified,
+                    created: None,
+                    accessed: None,
+                    permissions: String::new(),
+                    permissions_octal: String::new(),
+                    owner: String::new(),
+                    owner_id: 0,
+                    group: String::new(),
+                    group_id: 0,
+                    is_dir: false,
+                    items: Some(paths.len() as u64),
+                    files: None,
+                    folders: None,
+                    loading: false,
+                    multiple: true,
+                    error: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn open_with_dialog(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.menu = None;
+        self.open_with = Some(OpenWithState {
+            path: path.clone(),
+            apps: Vec::new(),
+            loading: true,
+            error: None,
+        });
+        cx.notify();
+        let lookup = path.clone();
+        cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_spawn(async move { openwith::apps_for(&lookup) })
+                .await;
+            this.update(cx, |app, cx| {
+                if let Some(state) = app.open_with.as_mut()
+                    && state.path == path
+                {
+                    state.loading = false;
+                    if apps.is_empty() {
+                        state.error =
+                            Some("No se encontraron aplicaciones para este archivo".into());
+                    } else {
+                        state.apps = apps;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn choose_open_with(&mut self, app_id: &str, cx: &mut Context<Self>) {
+        let Some(state) = self.open_with.as_ref() else {
+            return;
+        };
+        let path = state.path.clone();
+        let Some(entry) = state.apps.iter().find(|app| app.id == app_id).cloned() else {
+            return;
+        };
+        self.open_with = None;
+        match openwith::launch(&entry, &path) {
+            Ok(()) => self.status = Some(format!("Abriendo con {}", entry.name)),
+            Err(error) => self.status = Some(format!("Error: {error}")),
+        }
         cx.notify();
     }
 
     pub(crate) fn delete_selection_permanent(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -626,10 +1860,23 @@ impl FileManagerApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
+                    let trash_files = places::trash_dir();
+                    let mut errors = Vec::new();
                     for path in &paths {
-                        ops::remove_path(path)?;
+                        let outcome = if path.starts_with(&trash_files) {
+                            ops::remove_from_trash(path)
+                        } else {
+                            ops::remove_path(path)
+                        };
+                        if let Err(error) = outcome {
+                            errors.push(error);
+                        }
                     }
-                    Ok::<(), String>(())
+                    if errors.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(errors.join("; "))
+                    }
                 })
                 .await;
             this.update(cx, |app, cx| {
@@ -651,14 +1898,17 @@ impl FileManagerApp {
     }
 
     pub(crate) fn select_none(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         tab.selected.clear();
         tab.anchor = None;
+        tab.focus = None;
         self.menu = None;
         cx.notify();
     }
 
     pub(crate) fn invert_selection(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         let visible: Vec<PathBuf> = tab
             .visible
@@ -673,11 +1923,13 @@ impl FileManagerApp {
         }
         tab.selected = selected;
         tab.anchor = None;
+        tab.focus = None;
         self.menu = None;
         cx.notify();
     }
 
     pub(crate) fn toggle_extensions(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let show = !self.tab().show_extensions;
         self.tab_mut().show_extensions = show;
         self.menu = None;
@@ -685,6 +1937,7 @@ impl FileManagerApp {
     }
 
     pub(crate) fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         self.status = Some("Vaciando papelera…".into());
         self.menu = None;
         cx.notify();
@@ -705,6 +1958,7 @@ impl FileManagerApp {
     }
 
     pub(crate) fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -720,29 +1974,114 @@ impl FileManagerApp {
     }
 
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let Some(clip) = self.clipboard.clone() else {
             return;
         };
         let dest = self.tab().path.clone();
         let cut = clip.cut;
         let paths = clip.paths;
-        let n = paths.len();
         self.status = Some(if cut { "Moviendo…" } else { "Copiando…" }.into());
+        self.menu = None;
+        cx.notify();
+        let paths_bg = paths.clone();
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_spawn(async move { ops::copy_into_report(&paths_bg, &dest, cut) })
+                .await;
+            this.update(cx, |app, cx| {
+                if cut && !report.moved.is_empty() {
+                    app.push_undo(UndoAction::Move {
+                        pairs: report.moved.clone(),
+                    });
+                }
+                if cut {
+                    if report.errors.is_empty() {
+                        app.clipboard = None;
+                    } else {
+                        let failed: Vec<PathBuf> =
+                            paths.iter().filter(|path| path.exists()).cloned().collect();
+                        app.clipboard = if failed.is_empty() {
+                            None
+                        } else {
+                            Some(Clipboard {
+                                paths: failed,
+                                cut: true,
+                            })
+                        };
+                    }
+                }
+                let mut message = format!(
+                    "{} {} {}",
+                    report.done,
+                    if report.done == 1 {
+                        "elemento"
+                    } else {
+                        "elementos"
+                    },
+                    if cut { "movido" } else { "copiado" }
+                );
+                if report.skipped > 0 {
+                    message.push_str(&format!(" ({} sin cambios)", report.skipped));
+                }
+                if !report.errors.is_empty() {
+                    message = format!("Error: {}", report.errors.join("; "));
+                }
+                app.status = Some(message);
+                let active = app.active;
+                app.load_tab(active, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let in_trash = self.tab().path.starts_with(places::trash_dir());
+        let n = paths.len();
+        self.status = Some("Eliminando…".into());
+        self.menu = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { ops::copy_into(&paths, &dest, cut) })
+                .background_spawn(async move {
+                    if in_trash {
+                        let mut errors = Vec::new();
+                        for path in &paths {
+                            if let Err(error) = ops::remove_from_trash(path) {
+                                errors.push(error);
+                            }
+                        }
+                        if errors.is_empty() {
+                            Ok(Vec::new())
+                        } else {
+                            Err(errors.join("; "))
+                        }
+                    } else {
+                        ops::trash(&paths)
+                    }
+                })
                 .await;
             this.update(cx, |app, cx| {
                 match result {
-                    Ok(_) => {
-                        if cut {
-                            app.clipboard = None;
+                    Ok(pairs) => {
+                        if !in_trash && !pairs.is_empty() {
+                            app.push_undo(UndoAction::Trash { pairs });
                         }
                         app.status = Some(format!(
                             "{n} {} {}",
                             if n == 1 { "elemento" } else { "elementos" },
-                            if cut { "movido" } else { "copiado" }
+                            if in_trash {
+                                "eliminado"
+                            } else {
+                                "movido a la papelera"
+                            }
                         ));
                     }
                     Err(error) => app.status = Some(format!("Error: {error}")),
@@ -756,43 +2095,60 @@ impl FileManagerApp {
         .detach();
     }
 
-    pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restore_selection(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
         }
-        let in_trash = self.tab().path == places::trash_dir();
         let n = paths.len();
-        self.status = Some("Eliminando…".into());
+        self.status = Some("Restaurando…".into());
+        self.menu = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if in_trash {
-                        for path in &paths {
-                            ops::remove_path(path)?;
+                    let mut restored = Vec::new();
+                    let mut errors = Vec::new();
+                    for path in &paths {
+                        match ops::restore_from_trash(path) {
+                            Ok(original) => restored.push(original),
+                            Err(error) => errors.push(error),
                         }
-                        Ok(())
-                    } else {
-                        ops::trash(&paths)
                     }
+                    (restored, errors)
                 })
                 .await;
             this.update(cx, |app, cx| {
-                app.status = Some(match result {
-                    Ok(()) => format!(
-                        "{n} {} {}",
+                let (restored, errors) = result;
+                if errors.is_empty() {
+                    app.status = Some(format!(
+                        "{n} {} restaurado{}",
                         if n == 1 { "elemento" } else { "elementos" },
-                        if in_trash {
-                            "eliminado"
-                        } else {
-                            "movido a la papelera"
-                        }
-                    ),
-                    Err(error) => format!("Error: {error}"),
-                });
-                let active = app.active;
-                app.load_tab(active, cx);
+                        if n == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    app.status = Some(format!("Error: {}", errors.join("; ")));
+                }
+                let pending: HashSet<PathBuf> = restored.iter().cloned().collect();
+                if let Some(parent) = restored
+                    .first()
+                    .and_then(|path| path.parent())
+                    .map(Path::to_path_buf)
+                {
+                    if app.tab().path != parent {
+                        app.navigate_to(parent, cx);
+                    } else {
+                        let active = app.active;
+                        app.load_tab(active, cx);
+                    }
+                    if !pending.is_empty() {
+                        app.tab_mut().pending_select = Some(pending);
+                    }
+                } else {
+                    let active = app.active;
+                    app.load_tab(active, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -801,6 +2157,7 @@ impl FileManagerApp {
     }
 
     pub(crate) fn share_selection(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let paths: Vec<String> = self
             .selected_paths()
             .iter()
@@ -815,18 +2172,23 @@ impl FileManagerApp {
     }
 
     pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         let selected: HashSet<PathBuf> = tab
             .visible
             .iter()
             .map(|&i| tab.entries[i].path.clone())
             .collect();
+        let has_items = !selected.is_empty();
         tab.selected = selected;
-        tab.anchor = Some(0);
+        tab.anchor = if has_items { Some(0) } else { None };
+        tab.focus = if has_items { Some(0) } else { None };
+        self.menu = None;
         cx.notify();
     }
 
     pub(crate) fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         if tab.sort_key == key {
             tab.sort_asc = !tab.sort_asc;
@@ -838,28 +2200,72 @@ impl FileManagerApp {
         fs::sort_entries(&mut tab.entries, sort_key, sort_asc);
         let active = self.active;
         self.rebuild_visible(active);
+        resync_focus(self.tab_mut());
         self.menu = None;
         cx.notify();
     }
 
     pub(crate) fn set_sort(&mut self, key: SortKey, asc: bool, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let tab = self.tab_mut();
         tab.sort_key = key;
         tab.sort_asc = asc;
         fs::sort_entries(&mut tab.entries, key, asc);
         let active = self.active;
         self.rebuild_visible(active);
+        resync_focus(self.tab_mut());
         self.menu = None;
         cx.notify();
     }
 
+    pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.tab_mut().view_mode = mode;
+        self.menu = None;
+        let tab = self.tab_mut();
+        if let Some(ix) = tab.focus.or_else(|| tab.selected_visible_index()) {
+            scroll_to_index(tab, ix);
+        } else {
+            tab.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cycle_view_mode(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let current = self.tab().view_mode;
+        let modes = ViewMode::ALL;
+        let index = modes
+            .iter()
+            .position(|mode| *mode == current)
+            .unwrap_or(modes.len() - 1);
+        let next = (index as isize + delta).rem_euclid(modes.len() as isize) as usize;
+        self.set_view_mode(modes[next], cx);
+    }
+
     pub(crate) fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         let show_hidden = !self.tab().show_hidden;
         self.tab_mut().show_hidden = show_hidden;
-        let active = self.active;
-        self.rebuild_visible(active);
         self.menu = None;
+        let active = self.active;
+        if !self.tab().filter.trim().is_empty() {
+            self.start_search(active, cx);
+        } else {
+            self.rebuild_visible(active);
+            resync_focus(self.tab_mut());
+        }
         cx.notify();
+    }
+
+    fn copy_view_settings(&self, tab: &mut Tab) {
+        let current = self.tab();
+        tab.view_mode = current.view_mode;
+        tab.sort_key = current.sort_key;
+        tab.sort_asc = current.sort_asc;
+        tab.show_hidden = current.show_hidden;
+        tab.show_extensions = current.show_extensions;
+        tab.search_scope = current.search_scope;
     }
 
     pub(crate) fn select_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -870,21 +2276,61 @@ impl FileManagerApp {
         self.active = ix;
         self.menu = None;
         self.search_active = false;
+        self.search_fresh = false;
         self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.open_with = None;
         cx.notify();
+    }
+
+    pub(crate) fn select_tab_number(&mut self, number: usize, cx: &mut Context<Self>) {
+        if number == 0 || self.tabs.is_empty() {
+            return;
+        }
+        let index = if number >= 9 {
+            self.tabs.len() - 1
+        } else {
+            number - 1
+        };
+        if index < self.tabs.len() {
+            self.select_tab(index, cx);
+        }
     }
 
     pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
-        self.tabs.push(Tab::new(places::home_dir()));
+        let mut tab = Tab::new(places::home_dir());
+        self.copy_view_settings(&mut tab);
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.menu = None;
+        self.search_active = false;
+        self.search_fresh = false;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        let active = self.active;
+        self.load_tab(active, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_in_new_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        let mut tab = Tab::new(path);
+        self.copy_view_settings(&mut tab);
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.menu = None;
+        self.search_active = false;
+        self.search_fresh = false;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
         let active = self.active;
         self.load_tab(active, cx);
         cx.notify();
     }
 
     pub(crate) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         if self.tabs.len() <= 1 {
             window.remove_window();
             return;
@@ -899,32 +2345,60 @@ impl FileManagerApp {
             self.active -= 1;
         }
         self.menu = None;
+        self.search_active = false;
+        self.search_fresh = false;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.open_with = None;
         cx.notify();
     }
 
     pub(crate) fn next_tab(&mut self, cx: &mut Context<Self>) {
         if self.tabs.len() > 1 {
+            self.finish_rename(cx);
             self.active = (self.active + 1) % self.tabs.len();
             self.menu = None;
+            self.search_active = false;
+            self.search_fresh = false;
+            self.path_edit = None;
+            self.path_edit_fresh = false;
             cx.notify();
         }
     }
 
     pub(crate) fn prev_tab(&mut self, cx: &mut Context<Self>) {
         if self.tabs.len() > 1 {
+            self.finish_rename(cx);
             self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
             self.menu = None;
+            self.search_active = false;
+            self.search_fresh = false;
+            self.path_edit = None;
+            self.path_edit_fresh = false;
             cx.notify();
         }
     }
 
-    pub(crate) fn move_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+    fn page_rows(&self) -> isize {
+        let tab = self.tab();
+        let viewport_height = f32::from(tab.scroll.bounds().size.height);
+        let row_height = tab.view_mode.row_height();
+        if viewport_height <= 0.0 || row_height <= 0.0 {
+            return 10;
+        }
+        ((viewport_height / row_height).floor() as isize).max(1)
+    }
+
+    pub(crate) fn move_selection(&mut self, rows: isize, extend: bool, cx: &mut Context<Self>) {
         let tab = self.tab_mut();
         let n = tab.visible.len();
         if n == 0 {
             return;
         }
-        let current = tab.selected_visible_index();
+        let viewport_width = f32::from(tab.scroll.bounds().size.width);
+        let columns = tab.view_mode.columns(viewport_width) as isize;
+        let delta = rows * columns;
+        let current = tab.focus.or_else(|| tab.selected_visible_index());
         let next = match current {
             Some(i) => (i as isize + delta).clamp(0, n as isize - 1) as usize,
             None => {
@@ -935,26 +2409,46 @@ impl FileManagerApp {
                 }
             }
         };
-        let path = tab.entries[tab.visible[next]].path.clone();
-        if extend {
-            let anchor = tab.anchor.unwrap_or(next);
-            tab.anchor = Some(anchor);
-            let (a, b) = if anchor <= next {
-                (anchor, next)
-            } else {
-                (next, anchor)
-            };
-            let mut selected = HashSet::new();
-            for i in a..=b {
-                selected.insert(tab.entries[tab.visible[i]].path.clone());
+        apply_selection_move(tab, next, extend);
+        scroll_to_index(tab, next);
+        cx.notify();
+    }
+
+    pub(crate) fn move_selection_horizontal(
+        &mut self,
+        dx: isize,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tab().view_mode.is_icons() {
+            if !extend && dx < 0 {
+                self.go_up(cx);
+            } else if !extend && dx > 0 {
+                let selected = self.selected_paths();
+                if selected.len() == 1 && selected[0].is_dir() {
+                    self.navigate_to(selected[0].clone(), cx);
+                }
             }
-            tab.selected = selected;
-        } else {
-            tab.selected.clear();
-            tab.selected.insert(path);
-            tab.anchor = Some(next);
+            return;
         }
-        scroll_to_row(tab, next);
+        let tab = self.tab_mut();
+        let n = tab.visible.len();
+        if n == 0 {
+            return;
+        }
+        let current = tab.focus.or_else(|| tab.selected_visible_index());
+        let next = match current {
+            Some(i) => (i as isize + dx).clamp(0, n as isize - 1) as usize,
+            None => {
+                if dx >= 0 {
+                    0
+                } else {
+                    n - 1
+                }
+            }
+        };
+        apply_selection_move(tab, next, extend);
+        scroll_to_index(tab, next);
         cx.notify();
     }
 
@@ -965,26 +2459,8 @@ impl FileManagerApp {
             return;
         }
         let next = if first { 0 } else { n - 1 };
-        let path = tab.entries[tab.visible[next]].path.clone();
-        if extend {
-            let anchor = tab.anchor.unwrap_or(next);
-            tab.anchor = Some(anchor);
-            let (a, b) = if anchor <= next {
-                (anchor, next)
-            } else {
-                (next, anchor)
-            };
-            let mut selected = HashSet::new();
-            for i in a..=b {
-                selected.insert(tab.entries[tab.visible[i]].path.clone());
-            }
-            tab.selected = selected;
-        } else {
-            tab.selected.clear();
-            tab.selected.insert(path);
-            tab.anchor = Some(next);
-        }
-        scroll_to_row(tab, next);
+        apply_selection_move(tab, next, extend);
+        scroll_to_index(tab, next);
         cx.notify();
     }
 
@@ -999,13 +2475,22 @@ impl FileManagerApp {
             return;
         };
         let path = self.tab().entries[entry_ix].path.clone();
+        if let Some(rename) = self.rename.as_ref() {
+            if rename.path != path {
+                self.finish_rename(cx);
+            } else if event.button == MouseButton::Right || event.click_count >= 2 {
+                self.finish_rename(cx);
+                return;
+            }
+        }
         if event.button == MouseButton::Right {
-            if !self.tab().selected.contains(&path) {
-                let tab = self.tab_mut();
+            let tab = self.tab_mut();
+            if !tab.selected.contains(&path) {
                 tab.selected.clear();
                 tab.selected.insert(path.clone());
                 tab.anchor = Some(visible_ix);
             }
+            tab.focus = Some(visible_ix);
             self.open_context_menu(event.position, Some(path), cx);
             return;
         }
@@ -1014,42 +2499,45 @@ impl FileManagerApp {
             tab.selected.clear();
             tab.selected.insert(path.clone());
             tab.anchor = Some(visible_ix);
+            tab.focus = Some(visible_ix);
+            self.menu = None;
             self.open_path(&path, cx);
             return;
-        }
-        if self.rename.as_ref().is_some_and(|r| r.path != path) {
-            self.finish_rename(cx);
         }
         let tab = self.tab_mut();
         if event.modifiers.shift {
             let anchor = tab.anchor.unwrap_or(visible_ix);
-            let (a, b) = if anchor <= visible_ix {
+            let (start, end) = if anchor <= visible_ix {
                 (anchor, visible_ix)
             } else {
                 (visible_ix, anchor)
             };
             let mut selected = HashSet::new();
-            for i in a..=b {
+            for i in start..=end {
                 if let Some(&ei) = tab.visible.get(i) {
                     selected.insert(tab.entries[ei].path.clone());
                 }
             }
             tab.selected = selected;
+            tab.focus = Some(visible_ix);
         } else if event.modifiers.control {
             if !tab.selected.remove(&path) {
                 tab.selected.insert(path.clone());
             }
             tab.anchor = Some(visible_ix);
+            tab.focus = Some(visible_ix);
         } else {
             tab.selected.clear();
             tab.selected.insert(path);
             tab.anchor = Some(visible_ix);
+            tab.focus = Some(visible_ix);
         }
         self.menu = None;
         cx.notify();
     }
 
     pub(crate) fn click_empty(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         if event.button == MouseButton::Right {
             self.open_context_menu(event.position, None, cx);
             return;
@@ -1057,6 +2545,7 @@ impl FileManagerApp {
         let tab = self.tab_mut();
         tab.selected.clear();
         tab.anchor = None;
+        tab.focus = None;
         self.menu = None;
         cx.notify();
     }
@@ -1067,406 +2556,939 @@ impl FileManagerApp {
         target: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.open_context_menu_at(None, pos, target, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_context_menu_anchored(
+        &mut self,
+        anchor: MenuAnchor,
+        target: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = anchor_fallback(anchor);
+        self.open_context_menu_at(Some(anchor), pos, target, cx);
+    }
+
+    pub(crate) fn open_context_menu_keyboard(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        let target = self.selected_paths().into_iter().next();
+        self.open_context_menu_at(None, point(px(320.), px(220.)), target, cx);
+    }
+
+    fn open_context_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        target: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let has_clip = self.clipboard.is_some();
         let show_hidden = self.tab().show_hidden;
         let show_extensions = self.tab().show_extensions;
         let selected = self.selected_paths();
+        let in_trash = self.tab().path.starts_with(places::trash_dir())
+            || target
+                .as_ref()
+                .is_some_and(|path| path.starts_with(places::trash_dir()));
         let mut items = Vec::new();
         if let Some(path) = target {
             let is_dir = path.is_dir();
-            let is_zip = !is_dir
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-            items.push(MenuItem {
-                label: "Abrir".into(),
-                icon: Some(if is_dir { "folder_open" } else { "document" }),
-                shortcut: Some("Entrar"),
-                action: MenuAction::Open(path.clone()),
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Cortar".into(),
-                icon: Some("cut"),
-                shortcut: Some("Ctrl+X"),
-                action: MenuAction::Cut,
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
-            items.push(MenuItem {
-                label: "Copiar".into(),
-                icon: Some("copy"),
-                shortcut: Some("Ctrl+C"),
-                action: MenuAction::Copy,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Renombrar".into(),
-                icon: Some("rename"),
-                shortcut: Some("F2"),
-                action: MenuAction::Rename,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Compartir".into(),
-                icon: Some("share"),
-                shortcut: None,
-                action: MenuAction::Share,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Eliminar".into(),
-                icon: Some("delete"),
-                shortcut: Some("Supr"),
-                action: MenuAction::Delete,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Comprimir en ZIP".into(),
-                icon: Some("archive"),
-                shortcut: None,
-                action: MenuAction::Compress,
-                enabled: !selected.is_empty(),
-                checked: false,
-                separator_before: true,
-            });
-            if is_zip {
-                items.push(MenuItem {
-                    label: "Extraer todo".into(),
-                    icon: Some("folder_open"),
-                    shortcut: None,
-                    action: MenuAction::Extract(path.clone()),
-                    enabled: true,
-                    checked: false,
-                    separator_before: false,
-                });
+            let is_archive = !is_dir && ArchiveFormat::from_path(&path).is_some();
+            items.push(menu_item(
+                "Abrir",
+                Some(if is_dir { "folder_open" } else { "document" }),
+                Some("Entrar"),
+                MenuAction::Open(path.clone()),
+                true,
+                false,
+                false,
+            ));
+            if !is_dir {
+                items.push(menu_item(
+                    "Abrir con...",
+                    Some("app_generic"),
+                    None,
+                    MenuAction::OpenWith(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
             }
-            items.push(MenuItem {
-                label: "Copiar ruta".into(),
-                icon: Some("copy"),
-                shortcut: None,
-                action: MenuAction::CopyPath(path.clone()),
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
-            items.push(MenuItem {
-                label: "Eliminar permanentemente".into(),
-                icon: Some("delete"),
-                shortcut: Some("Mayús+Supr"),
-                action: MenuAction::DeletePermanent,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Propiedades".into(),
-                icon: Some("info"),
-                shortcut: Some("Alt+Entrar"),
-                action: MenuAction::Properties(path),
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
+            if is_dir {
+                items.push(menu_item(
+                    "Abrir en nueva pestaña",
+                    Some("add"),
+                    None,
+                    MenuAction::OpenInNewTab(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Abrir en terminal",
+                    Some("code"),
+                    None,
+                    MenuAction::OpenTerminal(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+            }
+            if in_trash {
+                items.push(menu_item(
+                    "Restaurar",
+                    Some("arrow_clockwise"),
+                    None,
+                    MenuAction::RestoreFromTrash,
+                    true,
+                    false,
+                    true,
+                ));
+            }
+            items.push(menu_item(
+                "Cortar",
+                Some("cut"),
+                Some("Ctrl+X"),
+                MenuAction::Cut,
+                true,
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                "Copiar",
+                Some("copy"),
+                Some("Ctrl+C"),
+                MenuAction::Copy,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Renombrar",
+                Some("rename"),
+                Some("F2"),
+                MenuAction::Rename,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Compartir",
+                Some("share"),
+                None,
+                MenuAction::Share,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Eliminar",
+                Some("delete"),
+                Some("Supr"),
+                MenuAction::Delete,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Comprimir en ZIP",
+                Some("archive"),
+                None,
+                MenuAction::Compress,
+                !selected.is_empty(),
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                "Comprimir en tar.gz",
+                Some("archive"),
+                None,
+                MenuAction::CompressTarGz,
+                !selected.is_empty(),
+                false,
+                false,
+            ));
+            if is_archive {
+                items.push(menu_item(
+                    "Extraer todo",
+                    Some("folder_open"),
+                    None,
+                    MenuAction::Extract(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Extraer aquí",
+                    Some("folder_open"),
+                    None,
+                    MenuAction::ExtractHere(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+            }
+            items.push(menu_item(
+                "Copiar ruta",
+                Some("copy"),
+                None,
+                MenuAction::CopyPath(path.clone()),
+                true,
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                "Eliminar permanentemente",
+                Some("delete"),
+                Some("Mayús+Supr"),
+                MenuAction::DeletePermanent,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Propiedades",
+                Some("info"),
+                Some("Alt+Entrar"),
+                MenuAction::Properties(path),
+                true,
+                false,
+                true,
+            ));
         } else {
             let current = self.tab().path.clone();
-            items.push(MenuItem {
-                label: "Nueva carpeta".into(),
-                icon: Some("folder_add"),
-                shortcut: Some("Ctrl+Mayús+N"),
-                action: MenuAction::NewFolder,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Documento de texto".into(),
-                icon: Some("document"),
-                shortcut: None,
-                action: MenuAction::NewFile,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Pegar".into(),
-                icon: Some("clipboard_paste"),
-                shortcut: Some("Ctrl+V"),
-                action: MenuAction::Paste,
-                enabled: has_clip,
-                checked: false,
-                separator_before: true,
-            });
-            items.push(MenuItem {
-                label: "Seleccionar todo".into(),
-                icon: Some("checkmark"),
-                shortcut: Some("Ctrl+A"),
-                action: MenuAction::SelectAll,
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
-            items.push(MenuItem {
-                label: "Actualizar".into(),
-                icon: Some("arrow_clockwise"),
-                shortcut: Some("F5"),
-                action: MenuAction::Refresh,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Mostrar archivos ocultos".into(),
-                icon: Some("eye"),
-                shortcut: None,
-                action: MenuAction::ToggleHidden,
-                enabled: true,
-                checked: show_hidden,
-                separator_before: true,
-            });
-            items.push(MenuItem {
-                label: "Mostrar extensiones".into(),
-                icon: Some("eye"),
-                shortcut: None,
-                action: MenuAction::ToggleExtensions,
-                enabled: true,
-                checked: show_extensions,
-                separator_before: false,
-            });
-            items.push(MenuItem {
-                label: "Propiedades".into(),
-                icon: Some("info"),
-                shortcut: None,
-                action: MenuAction::Properties(current),
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
+            items.push(menu_item(
+                "Nueva carpeta",
+                Some("folder_add"),
+                Some("Ctrl+Mayús+N"),
+                MenuAction::NewFolder,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Documento de texto",
+                Some("document"),
+                None,
+                MenuAction::NewFile,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Hoja de cálculo CSV",
+                Some("table"),
+                None,
+                MenuAction::NewCsv,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Pegar",
+                Some("clipboard_paste"),
+                Some("Ctrl+V"),
+                MenuAction::Paste,
+                has_clip,
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                "Abrir en terminal",
+                Some("code"),
+                None,
+                MenuAction::OpenTerminal(current.clone()),
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Seleccionar todo",
+                Some("checkmark"),
+                Some("Ctrl+A"),
+                MenuAction::SelectAll,
+                true,
+                false,
+                true,
+            ));
+            items.push(menu_item(
+                "Actualizar",
+                Some("arrow_clockwise"),
+                Some("F5"),
+                MenuAction::Refresh,
+                true,
+                false,
+                false,
+            ));
+            items.push(menu_item(
+                "Mostrar archivos ocultos",
+                Some("eye"),
+                None,
+                MenuAction::ToggleHidden,
+                true,
+                show_hidden,
+                true,
+            ));
+            items.push(menu_item(
+                "Mostrar extensiones",
+                Some("eye"),
+                None,
+                MenuAction::ToggleExtensions,
+                true,
+                show_extensions,
+                false,
+            ));
+            items.push(menu_item(
+                "Propiedades",
+                Some("info"),
+                None,
+                MenuAction::Properties(current),
+                true,
+                false,
+                true,
+            ));
         }
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu { pos, items, anchor });
         cx.notify();
     }
 
     pub(crate) fn open_new_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_new_menu_at(None, pos, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_new_menu_anchored(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
+        let pos = anchor_fallback(anchor);
+        self.open_new_menu_at(Some(anchor), pos, cx);
+    }
+
+    fn open_new_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
         let items = vec![
-            MenuItem {
-                label: "Carpeta".into(),
-                icon: Some("folder_add"),
-                shortcut: Some("Ctrl+Mayús+N"),
-                action: MenuAction::NewFolder,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            },
-            MenuItem {
-                label: "Documento de texto".into(),
-                icon: Some("document"),
-                shortcut: None,
-                action: MenuAction::NewFile,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            },
+            menu_item(
+                "Carpeta",
+                Some("folder_add"),
+                Some("Ctrl+Mayús+N"),
+                MenuAction::NewFolder,
+                true,
+                false,
+                false,
+            ),
+            menu_item(
+                "Documento de texto",
+                Some("document"),
+                None,
+                MenuAction::NewFile,
+                true,
+                false,
+                false,
+            ),
+            menu_item(
+                "Hoja de cálculo CSV",
+                Some("table"),
+                None,
+                MenuAction::NewCsv,
+                true,
+                false,
+                false,
+            ),
         ];
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu { pos, items, anchor });
         cx.notify();
     }
 
     pub(crate) fn open_sort_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_sort_menu_at(None, pos, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_sort_menu_anchored(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
+        let pos = anchor_fallback(anchor);
+        self.open_sort_menu_at(Some(anchor), pos, cx);
+    }
+
+    fn open_sort_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
         let tab = self.tab();
         let (key, asc) = (tab.sort_key, tab.sort_asc);
-        let item = |label: &str,
-                    icon: Option<&'static str>,
-                    action: MenuAction,
-                    checked: bool,
-                    separator_before: bool| MenuItem {
-            label: label.into(),
-            icon,
-            shortcut: None,
-            action,
-            enabled: true,
-            checked,
-            separator_before,
-        };
         let items = vec![
-            item(
+            menu_item(
                 "Nombre",
                 Some("arrow_sort"),
+                None,
                 MenuAction::SetSort(SortKey::Name, true),
+                true,
                 key == SortKey::Name,
                 false,
             ),
-            item(
+            menu_item(
                 "Fecha de modificación",
                 Some("arrow_sort"),
+                None,
                 MenuAction::SetSort(SortKey::Modified, true),
+                true,
                 key == SortKey::Modified,
                 false,
             ),
-            item(
+            menu_item(
                 "Tipo",
                 Some("arrow_sort"),
+                None,
                 MenuAction::SetSort(SortKey::Type, true),
+                true,
                 key == SortKey::Type,
                 false,
             ),
-            item(
+            menu_item(
                 "Tamaño",
                 Some("arrow_sort"),
+                None,
                 MenuAction::SetSort(SortKey::Size, true),
+                true,
                 key == SortKey::Size,
                 false,
             ),
-            item(
+            menu_item(
                 "Ascendente",
                 Some("chevron_up"),
+                None,
                 MenuAction::SetSort(key, true),
+                true,
                 asc,
                 true,
             ),
-            item(
+            menu_item(
                 "Descendente",
                 Some("chevron_down"),
+                None,
                 MenuAction::SetSort(key, false),
+                true,
                 !asc,
                 false,
             ),
         ];
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu { pos, items, anchor });
         cx.notify();
     }
 
     pub(crate) fn open_view_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let show_hidden = self.tab().show_hidden;
-        let show_extensions = self.tab().show_extensions;
-        let items = vec![
-            MenuItem {
-                label: "Detalles".into(),
-                icon: Some("text_description"),
-                shortcut: None,
-                action: MenuAction::Noop,
-                enabled: true,
-                checked: true,
-                separator_before: false,
-            },
-            MenuItem {
-                label: "Mostrar archivos ocultos".into(),
-                icon: Some("eye"),
-                shortcut: None,
-                action: MenuAction::ToggleHidden,
-                enabled: true,
-                checked: show_hidden,
-                separator_before: true,
-            },
-            MenuItem {
-                label: "Mostrar extensiones".into(),
-                icon: Some("eye"),
-                shortcut: None,
-                action: MenuAction::ToggleExtensions,
-                enabled: true,
-                checked: show_extensions,
-                separator_before: false,
-            },
-        ];
-        self.menu = Some(Menu { pos, items });
+        self.open_view_menu_at(None, pos, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_view_menu_anchored(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
+        let pos = anchor_fallback(anchor);
+        self.open_view_menu_at(Some(anchor), pos, cx);
+    }
+
+    fn open_view_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
+        let tab = self.tab();
+        let current = tab.view_mode;
+        let show_hidden = tab.show_hidden;
+        let show_extensions = tab.show_extensions;
+        let mut items = Vec::new();
+        for mode in ViewMode::ALL {
+            let icon = match mode {
+                ViewMode::Details => "text_description",
+                ViewMode::List => "document",
+                _ => "image",
+            };
+            items.push(menu_item(
+                mode.label(),
+                Some(icon),
+                None,
+                MenuAction::SetView(mode),
+                true,
+                mode == current,
+                false,
+            ));
+        }
+        items.push(menu_item(
+            "Mostrar archivos ocultos",
+            Some("eye"),
+            None,
+            MenuAction::ToggleHidden,
+            true,
+            show_hidden,
+            true,
+        ));
+        items.push(menu_item(
+            "Mostrar extensiones",
+            Some("eye"),
+            None,
+            MenuAction::ToggleExtensions,
+            true,
+            show_extensions,
+            false,
+        ));
+        self.menu = Some(Menu { pos, items, anchor });
         cx.notify();
     }
 
     pub(crate) fn open_more_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_more_menu_at(None, pos, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_more_menu_anchored(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
+        let pos = anchor_fallback(anchor);
+        self.open_more_menu_at(Some(anchor), pos, cx);
+    }
+
+    fn open_more_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
         let selected = self.selected_paths();
-        let in_trash = self.tab().path == places::trash_dir();
+        let in_trash = self.tab().path.starts_with(places::trash_dir());
+        let current = self.tab().path.clone();
+        let has_undo = !self.undo_stack.is_empty();
         let mut items = vec![
-            MenuItem {
-                label: "Seleccionar todo".into(),
-                icon: Some("checkmark"),
-                shortcut: Some("Ctrl+A"),
-                action: MenuAction::SelectAll,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            },
-            MenuItem {
-                label: "Nada".into(),
-                icon: Some("dismiss"),
-                shortcut: None,
-                action: MenuAction::SelectNone,
-                enabled: !selected.is_empty(),
-                checked: false,
-                separator_before: false,
-            },
-            MenuItem {
-                label: "Invertir selección".into(),
-                icon: Some("checkmark_circle"),
-                shortcut: None,
-                action: MenuAction::InvertSelection,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            },
-            MenuItem {
-                label: "Actualizar".into(),
-                icon: Some("arrow_clockwise"),
-                shortcut: Some("F5"),
-                action: MenuAction::Refresh,
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            },
-            MenuItem {
-                label: "Nueva pestaña".into(),
-                icon: Some("add"),
-                shortcut: Some("Ctrl+T"),
-                action: MenuAction::NewTab,
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            },
-            MenuItem {
-                label: "Cerrar pestaña".into(),
-                icon: Some("dismiss"),
-                shortcut: Some("Ctrl+W"),
-                action: MenuAction::CloseTab,
-                enabled: true,
-                checked: false,
-                separator_before: false,
-            },
+            menu_item(
+                "Deshacer",
+                Some("arrow_left"),
+                Some("Ctrl+Z"),
+                MenuAction::Undo,
+                has_undo,
+                false,
+                false,
+            ),
+            menu_item(
+                "Seleccionar todo",
+                Some("checkmark"),
+                Some("Ctrl+A"),
+                MenuAction::SelectAll,
+                true,
+                false,
+                true,
+            ),
+            menu_item(
+                "Nada",
+                Some("dismiss"),
+                None,
+                MenuAction::SelectNone,
+                !selected.is_empty(),
+                false,
+                false,
+            ),
+            menu_item(
+                "Invertir selección",
+                Some("checkmark_circle"),
+                None,
+                MenuAction::InvertSelection,
+                true,
+                false,
+                false,
+            ),
+            menu_item(
+                "Actualizar",
+                Some("arrow_clockwise"),
+                Some("F5"),
+                MenuAction::Refresh,
+                true,
+                false,
+                true,
+            ),
+            menu_item(
+                "Nueva pestaña",
+                Some("add"),
+                Some("Ctrl+T"),
+                MenuAction::NewTab,
+                true,
+                false,
+                true,
+            ),
+            menu_item(
+                "Cerrar pestaña",
+                Some("dismiss"),
+                Some("Ctrl+W"),
+                MenuAction::CloseTab,
+                true,
+                false,
+                false,
+            ),
         ];
-        if selected.len() == 1 {
-            items.push(MenuItem {
-                label: "Propiedades".into(),
-                icon: Some("info"),
-                shortcut: Some("Alt+Entrar"),
-                action: MenuAction::Properties(selected[0].clone()),
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
+        let props_target = if selected.len() == 1 {
+            Some(selected[0].clone())
+        } else if selected.is_empty() {
+            Some(current)
+        } else {
+            None
+        };
+        if let Some(target) = props_target {
+            items.push(menu_item(
+                "Propiedades",
+                Some("info"),
+                Some("Alt+Entrar"),
+                MenuAction::Properties(target),
+                true,
+                false,
+                true,
+            ));
         }
         if in_trash {
-            items.push(MenuItem {
-                label: "Vaciar papelera".into(),
-                icon: Some("delete"),
-                shortcut: None,
-                action: MenuAction::EmptyTrash,
-                enabled: true,
-                checked: false,
-                separator_before: true,
-            });
+            items.push(menu_item(
+                "Vaciar papelera",
+                Some("delete"),
+                None,
+                MenuAction::EmptyTrash,
+                true,
+                false,
+                true,
+            ));
         }
-        self.menu = Some(Menu { pos, items });
+        self.menu = Some(Menu { pos, items, anchor });
         cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_search_options_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_search_options_menu_at(None, pos, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_search_options_menu_anchored(
+        &mut self,
+        anchor: MenuAnchor,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = anchor_fallback(anchor);
+        self.open_search_options_menu_at(Some(anchor), pos, cx);
+    }
+
+    fn open_search_options_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.tab();
+        let scope = tab.search_scope;
+        let has_query = !tab.filter.trim().is_empty();
+        let items = vec![
+            menu_item(
+                SearchScope::AllSubfolders.label(),
+                Some("search"),
+                None,
+                MenuAction::SetSearchScope(SearchScope::AllSubfolders),
+                true,
+                scope == SearchScope::AllSubfolders,
+                false,
+            ),
+            menu_item(
+                SearchScope::CurrentFolder.label(),
+                Some("folder"),
+                None,
+                MenuAction::SetSearchScope(SearchScope::CurrentFolder),
+                true,
+                scope == SearchScope::CurrentFolder,
+                false,
+            ),
+            menu_item(
+                "Borrar búsqueda",
+                Some("dismiss"),
+                Some("Esc"),
+                MenuAction::ClearSearch,
+                has_query,
+                false,
+                true,
+            ),
+        ];
+        self.menu = Some(Menu { pos, items, anchor });
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_place_menu(
+        &mut self,
+        pos: Point<Pixels>,
+        place_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_place_menu_at(None, pos, place_ix, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_place_menu_anchored(
+        &mut self,
+        anchor: MenuAnchor,
+        place_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = anchor_fallback(anchor);
+        self.open_place_menu_at(Some(anchor), pos, place_ix, cx);
+    }
+
+    fn open_place_menu_at(
+        &mut self,
+        anchor: Option<MenuAnchor>,
+        pos: Point<Pixels>,
+        place_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
+        let Some(place) = self.places.get(place_ix).cloned() else {
+            return;
+        };
+        let mut items = vec![
+            menu_item(
+                "Abrir",
+                Some(place.icon),
+                None,
+                MenuAction::Open(place.path.clone()),
+                true,
+                false,
+                false,
+            ),
+            menu_item(
+                "Abrir en nueva pestaña",
+                Some("add"),
+                None,
+                MenuAction::OpenInNewTab(place.path.clone()),
+                true,
+                false,
+                false,
+            ),
+            menu_item(
+                "Abrir en terminal",
+                Some("code"),
+                None,
+                MenuAction::OpenTerminal(place.path.clone()),
+                true,
+                false,
+                false,
+            ),
+        ];
+        if place.kind == PlaceKind::Trash {
+            items.push(menu_item(
+                "Vaciar papelera",
+                Some("delete"),
+                None,
+                MenuAction::EmptyTrash,
+                true,
+                false,
+                true,
+            ));
+        }
+        if place.can_eject {
+            items.push(menu_item(
+                "Expulsar",
+                Some("hard_drive"),
+                None,
+                MenuAction::Eject(place.path.clone()),
+                true,
+                false,
+                true,
+            ));
+        }
+        if place.can_unmount {
+            items.push(menu_item(
+                "Desmontar",
+                Some("hard_drive"),
+                None,
+                MenuAction::Unmount(place.path.clone()),
+                true,
+                false,
+                place.can_eject,
+            ));
+        }
+        items.push(menu_item(
+            "Propiedades",
+            Some("info"),
+            None,
+            MenuAction::Properties(place.path.clone()),
+            true,
+            false,
+            true,
+        ));
+        self.menu = Some(Menu { pos, items, anchor });
+        cx.notify();
+    }
+
+    pub(crate) fn open_terminal_at(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.menu = None;
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(places::home_dir)
+        };
+        match ops::open_terminal(&dir) {
+            Ok(()) => self.status = Some("Terminal abierta".into()),
+            Err(error) => self.status = Some(format!("Error: {error}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn unmount_place(&mut self, path: PathBuf, eject: bool, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.menu = None;
+        self.status = Some(
+            if eject {
+                "Expulsando…"
+            } else {
+                "Desmontando…"
+            }
+            .into(),
+        );
+        cx.notify();
+        let target = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if eject {
+                        places::eject(&target)
+                    } else {
+                        places::unmount(&target)
+                    }
+                })
+                .await;
+            this.update(cx, |app, cx| {
+                app.status = Some(match result {
+                    Ok(()) => {
+                        if eject {
+                            "Unidad expulsada".into()
+                        } else {
+                            "Unidad desmontada".into()
+                        }
+                    }
+                    Err(error) => format!("Error: {error}"),
+                });
+                app.places = places::places();
+                if app.tab().path.starts_with(&path) {
+                    app.navigate_to(places::home_dir(), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn push_undo(&mut self, action: UndoAction) {
+        const MAX_UNDO: usize = 20;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(action);
+    }
+
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        let Some(action) = self.undo_stack.pop() else {
+            self.status = Some("No hay nada que deshacer".into());
+            cx.notify();
+            return;
+        };
+        self.status = Some("Deshaciendo…".into());
+        self.menu = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { execute_undo(action) })
+                .await;
+            this.update(cx, |app, cx| {
+                if outcome.errors.is_empty() {
+                    app.status = Some("Deshecho".into());
+                } else {
+                    app.status = Some(format!("Error: {}", outcome.errors.join("; ")));
+                }
+                if let Some(dir) = outcome.target_dir.clone() {
+                    if app.tab().path != dir {
+                        app.navigate_to(dir, cx);
+                    } else {
+                        let active = app.active;
+                        app.load_tab(active, cx);
+                    }
+                    if !outcome.restored.is_empty() {
+                        let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
+                        app.tab_mut().pending_select = Some(pending);
+                    }
+                } else {
+                    let active = app.active;
+                    app.load_tab(active, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    pub fn status_summary(&self) -> StatusSummary {
+        let tab = self.tab();
+        let total = tab.visible.len();
+        let mut selected = 0usize;
+        let mut selected_bytes = 0u64;
+        for &ix in &tab.visible {
+            let entry = &tab.entries[ix];
+            if tab.selected.contains(&entry.path) {
+                selected += 1;
+                if !entry.is_dir() {
+                    selected_bytes = selected_bytes.saturating_add(entry.size);
+                }
+            }
+        }
+        let mut text = if tab.searching || !tab.filter.trim().is_empty() {
+            if tab.search_loading {
+                "Buscando…".to_string()
+            } else if tab.search_truncated {
+                format!("{total} resultados (búsqueda truncada)")
+            } else {
+                format!(
+                    "{total} {}",
+                    if total == 1 {
+                        "resultado"
+                    } else {
+                        "resultados"
+                    }
+                )
+            }
+        } else if selected == 0 {
+            format!(
+                "{total} {}",
+                if total == 1 { "elemento" } else { "elementos" }
+            )
+        } else if selected == 1 {
+            "1 elemento seleccionado".to_string()
+        } else {
+            format!("{selected} elementos seleccionados")
+        };
+        if selected > 0 && selected_bytes > 0 {
+            text.push_str(&format!("  {} ", fs::format_size(selected_bytes)));
+        }
+        StatusSummary {
+            total,
+            selected,
+            selected_bytes,
+            searching: tab.searching,
+            search_loading: tab.search_loading,
+            truncated: tab.search_truncated,
+            text,
+        }
     }
 
     pub(crate) fn perform_action(
@@ -1477,6 +3499,9 @@ impl FileManagerApp {
     ) {
         match action {
             MenuAction::Open(path) => self.open_path(&path, cx),
+            MenuAction::OpenWith(path) => self.open_with_dialog(path, cx),
+            MenuAction::OpenInNewTab(path) => self.open_in_new_tab(path, cx),
+            MenuAction::OpenTerminal(path) => self.open_terminal_at(path, cx),
             MenuAction::Cut => self.copy_selection(true, cx),
             MenuAction::Copy => self.copy_selection(false, cx),
             MenuAction::Paste => self.paste(cx),
@@ -1484,19 +3509,36 @@ impl FileManagerApp {
             MenuAction::Share => self.share_selection(cx),
             MenuAction::Delete => self.delete_selection(cx),
             MenuAction::DeletePermanent => self.delete_selection_permanent(cx),
+            MenuAction::RestoreFromTrash => self.restore_selection(cx),
             MenuAction::NewFolder => self.new_folder(cx),
             MenuAction::NewFile => self.new_file(cx),
+            MenuAction::NewCsv => self.new_csv_file(cx),
             MenuAction::Compress => self.compress_selection(cx),
-            MenuAction::Extract(path) => self.extract_selection(path, cx),
+            MenuAction::CompressTarGz => self.compress_selection_tar_gz(cx),
+            MenuAction::Extract(path) => self.extract_selection(path, false, cx),
+            MenuAction::ExtractHere(path) => self.extract_selection(path, true, cx),
             MenuAction::Properties(path) => self.open_properties(path, cx),
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::SelectNone => self.select_none(cx),
             MenuAction::InvertSelection => self.invert_selection(cx),
-            MenuAction::Refresh => self.reload_active(cx),
+            MenuAction::Refresh => {
+                self.finish_rename(cx);
+                self.reload_active(cx);
+            }
             MenuAction::ToggleHidden => self.toggle_hidden(cx),
             MenuAction::ToggleExtensions => self.toggle_extensions(cx),
             MenuAction::EmptyTrash => self.empty_trash(cx),
             MenuAction::SetSort(key, asc) => self.set_sort(key, asc, cx),
+            MenuAction::SetView(mode) => self.set_view_mode(mode, cx),
+            MenuAction::SetSearchScope(scope) => self.set_search_scope(scope, cx),
+            MenuAction::ClearSearch => {
+                self.clear_search(cx);
+                self.search_active = false;
+                self.search_fresh = false;
+            }
+            MenuAction::Undo => self.undo(cx),
+            MenuAction::Unmount(path) => self.unmount_place(path, false, cx),
+            MenuAction::Eject(path) => self.unmount_place(path, true, cx),
             MenuAction::CopyPath(path) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
                 self.status = Some("Ruta copiada".into());
@@ -1522,15 +3564,236 @@ impl FileManagerApp {
         Some(ch)
     }
 
+    fn handle_rename_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        if mods.control {
+            match key {
+                "a" => {
+                    if let Some(rename) = self.rename.as_mut() {
+                        rename.select_all();
+                    }
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text.replace(['\n', '\r'], " ");
+                        if let Some(rename) = self.rename.as_mut() {
+                            rename.insert(&text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        let mut commit = false;
+        let mut cancel = false;
+        if let Some(rename) = self.rename.as_mut() {
+            match key {
+                "enter" => commit = true,
+                "escape" => cancel = true,
+                "backspace" => rename.backspace(),
+                "delete" => rename.delete_forward(),
+                "left" => rename.move_left(mods.shift),
+                "right" => rename.move_right(mods.shift),
+                "home" => rename.move_home(mods.shift),
+                "end" => rename.move_end(mods.shift),
+                "space" => rename.insert(" "),
+                _ => {
+                    if let Some(ch) = Self::text_char(ks) {
+                        rename.insert(ch);
+                    }
+                }
+            }
+        }
+        if commit {
+            self.finish_rename(cx);
+        }
+        if cancel {
+            self.rename = None;
+        }
+        cx.notify();
+    }
+
+    fn handle_path_edit_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        if mods.control {
+            match key {
+                "a" => self.path_edit_fresh = true,
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text.replace(['\n', '\r'], "");
+                        if let Some(edit) = self.path_edit.as_mut() {
+                            if self.path_edit_fresh {
+                                edit.text.clear();
+                                self.path_edit_fresh = false;
+                            }
+                            edit.text.push_str(&text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        let mut commit = false;
+        let mut cancel = false;
+        let fresh = self.path_edit_fresh;
+        if let Some(edit) = self.path_edit.as_mut() {
+            match key {
+                "enter" => commit = true,
+                "escape" => cancel = true,
+                "backspace" => {
+                    if fresh {
+                        edit.text.clear();
+                    } else {
+                        edit.text.pop();
+                    }
+                    self.path_edit_fresh = false;
+                }
+                "delete" => {
+                    if fresh {
+                        edit.text.clear();
+                    }
+                    self.path_edit_fresh = false;
+                }
+                "space" => {
+                    if fresh {
+                        edit.text.clear();
+                    }
+                    edit.text.push(' ');
+                    self.path_edit_fresh = false;
+                }
+                _ => {
+                    if let Some(ch) = Self::text_char(ks) {
+                        if fresh {
+                            edit.text.clear();
+                        }
+                        edit.text.push_str(ch);
+                        self.path_edit_fresh = false;
+                    }
+                }
+            }
+        }
+        if commit {
+            self.path_edit_fresh = false;
+            let text = self
+                .path_edit
+                .take()
+                .map(|edit| edit.text)
+                .unwrap_or_default();
+            let trimmed = text.trim().trim_matches('"').trim();
+            if trimmed.is_empty() {
+                cx.notify();
+                return;
+            }
+            let path = ops::resolve_path_input(trimmed, &places::home_dir());
+            self.navigate_to(path, cx);
+        }
+        if cancel {
+            self.path_edit = None;
+            self.path_edit_fresh = false;
+        }
+        cx.notify();
+    }
+
+    fn handle_search_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        if mods.control {
+            match key {
+                "a" | "f" | "e" => self.search_fresh = true,
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text.replace(['\n', '\r'], " ");
+                        let mut query = if self.search_fresh {
+                            String::new()
+                        } else {
+                            self.tab().filter.clone()
+                        };
+                        self.search_fresh = false;
+                        query.push_str(&text);
+                        self.set_search_query(query, cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        match key {
+            "escape" => {
+                if !self.tab().filter.trim().is_empty() {
+                    self.clear_search(cx);
+                    self.search_active = true;
+                    self.search_fresh = true;
+                } else {
+                    self.search_active = false;
+                    self.search_fresh = false;
+                }
+            }
+            "enter" => {
+                self.search_active = false;
+                self.search_fresh = false;
+            }
+            "backspace" => {
+                if self.search_fresh {
+                    self.search_fresh = false;
+                    self.set_search_query(String::new(), cx);
+                } else {
+                    let mut query = self.tab().filter.clone();
+                    query.pop();
+                    self.set_search_query(query, cx);
+                }
+            }
+            "space" => {
+                let mut query = if self.search_fresh {
+                    String::new()
+                } else {
+                    self.tab().filter.clone()
+                };
+                self.search_fresh = false;
+                query.push(' ');
+                self.set_search_query(query, cx);
+            }
+            "up" => self.move_selection(-1, mods.shift, cx),
+            "down" => self.move_selection(1, mods.shift, cx),
+            _ => {
+                if let Some(ch) = Self::text_char(ks) {
+                    let mut query = if self.search_fresh {
+                        String::new()
+                    } else {
+                        self.tab().filter.clone()
+                    };
+                    self.search_fresh = false;
+                    query.push_str(ch);
+                    self.set_search_query(query, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let key = ks.key.as_str();
         let mods = ks.modifiers;
+
+        if self.open_with.is_some() {
+            if matches!(key, "escape" | "enter") {
+                self.open_with = None;
+                cx.notify();
+            }
+            return;
+        }
 
         if self.properties.is_some() {
             if matches!(key, "escape" | "enter") {
@@ -1541,94 +3804,17 @@ impl FileManagerApp {
         }
 
         if self.rename.is_some() {
-            let mut commit = false;
-            let mut cancel = false;
-            if let Some(rename) = self.rename.as_mut() {
-                match key {
-                    "enter" => commit = true,
-                    "escape" => cancel = true,
-                    "backspace" => {
-                        rename.text.pop();
-                    }
-                    "space" => rename.text.push(' '),
-                    _ => {
-                        if let Some(ch) = Self::text_char(ks) {
-                            rename.text.push_str(ch);
-                        }
-                    }
-                }
-            }
-            if commit {
-                self.finish_rename(cx);
-            }
-            if cancel {
-                self.rename = None;
-            }
-            cx.notify();
+            self.handle_rename_key(ks, cx);
             return;
         }
 
         if self.path_edit.is_some() {
-            let mut commit = false;
-            let mut cancel = false;
-            if let Some(edit) = self.path_edit.as_mut() {
-                match key {
-                    "enter" => commit = true,
-                    "escape" => cancel = true,
-                    "backspace" => {
-                        edit.text.pop();
-                    }
-                    "space" => edit.text.push(' '),
-                    _ => {
-                        if let Some(ch) = Self::text_char(ks) {
-                            edit.text.push_str(ch);
-                        }
-                    }
-                }
-            }
-            if commit {
-                let text = self.path_edit.take().map(|e| e.text).unwrap_or_default();
-                self.navigate_to(PathBuf::from(text), cx);
-            }
-            if cancel {
-                self.path_edit = None;
-            }
-            cx.notify();
+            self.handle_path_edit_key(ks, cx);
             return;
         }
 
         if self.search_active {
-            match key {
-                "escape" => {
-                    self.search_active = false;
-                    self.tab_mut().filter.clear();
-                    let active = self.active;
-                    self.rebuild_visible(active);
-                }
-                "enter" => {
-                    self.search_active = false;
-                }
-                "backspace" => {
-                    self.tab_mut().filter.pop();
-                    let active = self.active;
-                    self.rebuild_visible(active);
-                }
-                "space" => {
-                    self.tab_mut().filter.push(' ');
-                    let active = self.active;
-                    self.rebuild_visible(active);
-                }
-                "up" => self.move_selection(-1, mods.shift, cx),
-                "down" => self.move_selection(1, mods.shift, cx),
-                _ => {
-                    if let Some(ch) = Self::text_char(ks) {
-                        self.tab_mut().filter.push_str(ch);
-                        let active = self.active;
-                        self.rebuild_visible(active);
-                    }
-                }
-            }
-            cx.notify();
+            self.handle_search_key(ks, cx);
             return;
         }
 
@@ -1638,30 +3824,39 @@ impl FileManagerApp {
                 "x" => self.copy_selection(true, cx),
                 "v" => self.paste(cx),
                 "a" => self.select_all(cx),
-                "l" => {
-                    self.path_edit = Some(PathEdit {
-                        text: self.tab().path.display().to_string(),
-                    });
-                    self.search_active = false;
-                    self.menu = None;
-                }
-                "f" => {
-                    self.search_active = true;
-                    self.path_edit = None;
-                    self.menu = None;
-                }
+                "z" => self.undo(cx),
+                "l" => self.begin_path_edit(cx),
+                "f" | "e" => self.begin_search(cx),
                 "t" => self.new_tab(cx),
                 "w" => {
                     let active = self.active;
-                    self.close_tab(active, _window, cx);
+                    self.close_tab(active, window, cx);
                 }
-                "r" => self.reload_active(cx),
+                "r" => {
+                    self.finish_rename(cx);
+                    self.reload_active(cx);
+                }
                 "n" if mods.shift => self.new_folder(cx),
                 "tab" => {
                     if mods.shift {
                         self.prev_tab(cx);
                     } else {
                         self.next_tab(cx);
+                    }
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+                    if mods.shift {
+                        let mode = match key {
+                            "1" => ViewMode::LargeIcons,
+                            "2" => ViewMode::MediumIcons,
+                            "3" => ViewMode::SmallIcons,
+                            "4" => ViewMode::List,
+                            _ => ViewMode::Details,
+                        };
+                        self.set_view_mode(mode, cx);
+                    } else {
+                        let number = key.parse::<usize>().unwrap_or(1);
+                        self.select_tab_number(number, cx);
                     }
                 }
                 _ => {}
@@ -1675,12 +3870,8 @@ impl FileManagerApp {
                 "left" => self.go_back(cx),
                 "right" => self.go_forward(cx),
                 "up" => self.go_up(cx),
-                "enter" => {
-                    let paths = self.selected_paths();
-                    if paths.len() == 1 {
-                        self.open_properties(paths[0].clone(), cx);
-                    }
-                }
+                "d" => self.begin_path_edit(cx),
+                "enter" => self.open_properties_for_selection(cx),
                 _ => {}
             }
             cx.notify();
@@ -1690,13 +3881,28 @@ impl FileManagerApp {
         match key {
             "up" => self.move_selection(-1, mods.shift, cx),
             "down" => self.move_selection(1, mods.shift, cx),
-            "pageup" => self.move_selection(-10, mods.shift, cx),
-            "pagedown" => self.move_selection(10, mods.shift, cx),
+            "left" => self.move_selection_horizontal(-1, mods.shift, cx),
+            "right" => self.move_selection_horizontal(1, mods.shift, cx),
+            "pageup" => {
+                let rows = self.page_rows();
+                self.move_selection(-rows, mods.shift, cx);
+            }
+            "pagedown" => {
+                let rows = self.page_rows();
+                self.move_selection(rows, mods.shift, cx);
+            }
             "home" => self.select_edge(true, mods.shift, cx),
             "end" => self.select_edge(false, mods.shift, cx),
             "enter" => self.open_selected(cx),
             "backspace" => self.go_back(cx),
             "f2" => self.begin_rename(cx),
+            "f3" => self.begin_search(cx),
+            "f4" => self.begin_path_edit(cx),
+            "f5" => {
+                self.finish_rename(cx);
+                self.reload_active(cx);
+            }
+            "f10" if mods.shift => self.open_context_menu_keyboard(cx),
             "delete" => {
                 if mods.shift {
                     self.delete_selection_permanent(cx);
@@ -1704,26 +3910,27 @@ impl FileManagerApp {
                     self.delete_selection(cx);
                 }
             }
-            "f5" => self.reload_active(cx),
             "escape" => {
-                self.menu = None;
-                let tab = self.tab_mut();
-                tab.selected.clear();
-                tab.anchor = None;
+                if self.menu.is_some() {
+                    self.menu = None;
+                } else if !self.tab().filter.is_empty() {
+                    self.clear_search(cx);
+                } else {
+                    let tab = self.tab_mut();
+                    tab.selected.clear();
+                    tab.anchor = None;
+                    tab.focus = None;
+                }
             }
             _ => {
-                if !mods.shift
-                    && !mods.platform
-                    && !mods.function
+                if !mods.function
                     && let Some(ch) = Self::text_char(ks)
                     && ch.chars().count() == 1
+                    && !ch.trim().is_empty()
                 {
                     self.search_active = true;
-                    let tab = self.tab_mut();
-                    tab.filter.clear();
-                    tab.filter.push_str(ch);
-                    let active = self.active;
-                    self.rebuild_visible(active);
+                    self.search_fresh = false;
+                    self.set_search_query(ch.to_string(), cx);
                 }
             }
         }
@@ -1734,5 +3941,159 @@ impl FileManagerApp {
 impl Focusable for FileManagerApp {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_modes_expose_layout_metrics() {
+        assert_eq!(ViewMode::ALL.len(), 5);
+        assert_eq!(ViewMode::Details.label(), "Detalles");
+        assert_eq!(ViewMode::LargeIcons.label(), "Iconos grandes");
+        assert!(ViewMode::LargeIcons.is_icons());
+        assert!(!ViewMode::List.is_icons());
+        assert!(!ViewMode::Details.is_icons());
+        assert_eq!(ViewMode::Details.row_height(), ROW_HEIGHT);
+        assert_eq!(ViewMode::Details.columns(800.0), 1);
+        assert_eq!(ViewMode::List.columns(800.0), 1);
+        assert_eq!(ViewMode::LargeIcons.columns(208.0), 2);
+        assert_eq!(ViewMode::LargeIcons.columns(10.0), 1);
+        assert_eq!(ViewMode::MediumIcons.columns(168.0), 2);
+        assert_eq!(ViewMode::SmallIcons.columns(128.0), 2);
+    }
+
+    #[test]
+    fn menu_position_anchors_clamps_and_flips() {
+        let viewport = size(px(1000.), px(600.));
+        let menu_size = size(px(220.), px(200.));
+        let anchor = MenuAnchor {
+            bounds: Bounds::new(point(px(100.), px(40.)), size(px(80.), px(30.))),
+            align_right: false,
+        };
+        let menu = Menu {
+            pos: point(px(0.), px(0.)),
+            items: Vec::new(),
+            anchor: Some(anchor),
+        };
+        let pos = menu.resolved_position(viewport, menu_size);
+        assert_eq!(f32::from(pos.x), 100.0);
+        assert_eq!(f32::from(pos.y), 74.0);
+
+        let right_anchor = MenuAnchor {
+            bounds: Bounds::new(point(px(900.), px(40.)), size(px(80.), px(30.))),
+            align_right: true,
+        };
+        let menu = Menu {
+            pos: point(px(0.), px(0.)),
+            items: Vec::new(),
+            anchor: Some(right_anchor),
+        };
+        let pos = menu.resolved_position(viewport, menu_size);
+        assert_eq!(f32::from(pos.x), 760.0);
+
+        let bottom_anchor = MenuAnchor {
+            bounds: Bounds::new(point(px(100.), px(500.)), size(px(80.), px(30.))),
+            align_right: false,
+        };
+        let menu = Menu {
+            pos: point(px(0.), px(0.)),
+            items: Vec::new(),
+            anchor: Some(bottom_anchor),
+        };
+        let pos = menu.resolved_position(viewport, menu_size);
+        assert_eq!(f32::from(pos.y), 296.0);
+
+        let free_menu = Menu {
+            pos: point(px(990.), px(590.)),
+            items: Vec::new(),
+            anchor: None,
+        };
+        let pos = free_menu.resolved_position(viewport, menu_size);
+        assert_eq!(f32::from(pos.x), 776.0);
+        assert_eq!(f32::from(pos.y), 396.0);
+    }
+
+    #[test]
+    fn rename_state_selects_stem_and_edits() {
+        let mut state = RenameState::new(PathBuf::from("/tmp/foto.png"), "foto.png".into(), false);
+        assert_eq!(state.selection, Some((0, 4)));
+        assert_eq!(state.cursor, 4);
+        state.insert("x");
+        assert_eq!(state.text, "x.png");
+        assert_eq!(state.cursor, 1);
+        assert_eq!(state.selection, None);
+
+        state.insert("hola");
+        assert_eq!(state.text, "xhola.png");
+        state.backspace();
+        assert_eq!(state.text, "xhol.png");
+        state.move_left(false);
+        state.move_left(false);
+        state.delete_forward();
+        assert_eq!(state.text, "xhl.png");
+        state.move_home(false);
+        state.insert("A");
+        assert_eq!(state.text, "Axhl.png");
+        state.move_end(false);
+        state.insert("!");
+        assert_eq!(state.text, "Axhl.png!");
+        state.select_all();
+        assert_eq!(state.selection, Some((0, state.text.len())));
+        state.insert("nuevo.txt");
+        assert_eq!(state.text, "nuevo.txt");
+
+        let mut folder = RenameState::new(
+            PathBuf::from("/tmp/carpeta.vieja"),
+            "carpeta.vieja".into(),
+            true,
+        );
+        assert_eq!(folder.selection, Some((0, 13)));
+        folder.move_left(true);
+        assert_eq!(folder.selection, Some((0, 12)));
+        folder.move_right(true);
+        assert_eq!(folder.selection, Some((0, 13)));
+        folder.move_home(false);
+        assert_eq!(folder.cursor, 0);
+        folder.move_end(true);
+        assert_eq!(folder.selection, Some((0, 13)));
+    }
+
+    #[test]
+    fn undo_actions_restore_files() {
+        let dir = std::env::temp_dir().join(format!("fm-app-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        std::fs::write(&a, b"hola").unwrap();
+        let b = ops::rename(&a, "b.txt").unwrap();
+        let outcome = execute_undo(UndoAction::Rename {
+            from: a.clone(),
+            to: b.clone(),
+        });
+        assert!(outcome.errors.is_empty());
+        assert_eq!(outcome.restored, vec![a.clone()]);
+        assert!(a.exists());
+        assert!(!b.exists());
+
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let report = ops::copy_into_report(std::slice::from_ref(&a), &dest, true);
+        let outcome = execute_undo(UndoAction::Move {
+            pairs: report.moved,
+        });
+        assert!(outcome.errors.is_empty());
+        assert!(a.exists());
+        assert!(!dest.join("a.txt").exists());
+
+        let created = ops::new_folder(&dir).unwrap();
+        let outcome = execute_undo(UndoAction::Created {
+            path: created.clone(),
+        });
+        assert!(outcome.errors.is_empty());
+        assert!(!created.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
