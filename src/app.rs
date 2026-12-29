@@ -4356,14 +4356,14 @@ impl FileManagerApp {
             (Some(own), Some(text)) => text.trim() != own.trim(),
             _ => false,
         };
-        if self.clipboard.is_none() || external_replaced {
-            if let Some(text) = system_text {
-                let (paths, cut) = ops::parse_clipboard_paths(&text);
-                if !paths.is_empty() {
-                    self.clipboard = Some(Clipboard { paths, cut });
-                } else if external_replaced {
-                    self.clipboard = None;
-                }
+        if (self.clipboard.is_none() || external_replaced)
+            && let Some(text) = system_text
+        {
+            let (paths, cut) = ops::parse_clipboard_paths(&text);
+            if !paths.is_empty() {
+                self.clipboard = Some(Clipboard { paths, cut });
+            } else if external_replaced {
+                self.clipboard = None;
             }
         }
         let Some(clip) = self.clipboard.clone() else {
