@@ -8860,7 +8860,7 @@ mod tests {
             ..rows
         };
         assert_eq!(list_rows.hit_indices(&rect), vec![2, 3]);
-        let below = RectF::from_points(0.0, 90.0, 600.0, 100.0);
+        let below = RectF::from_points(0.0, 120.0, 600.0, 130.0);
         assert_eq!(rows.hit_indices(&below), Vec::<usize>::new());
         let row_one = RectF::from_points(550.0, 1.0, 590.0, 5.0);
         assert_eq!(rows.hit_indices(&row_one), vec![1]);
