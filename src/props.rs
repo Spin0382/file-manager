@@ -40,8 +40,13 @@ pub struct PropertyInfo {
 
 pub fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
     let permissions = stdfs::Permissions::from_mode(mode & 0o7777);
-    stdfs::set_permissions(path, permissions)
-        .map_err(|error| format!("No se pudieron cambiar los permisos: {error}"))
+    stdfs::set_permissions(path, permissions).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            "No se pudieron cambiar los permisos: permiso denegado".to_string()
+        } else {
+            format!("No se pudieron cambiar los permisos: {error}")
+        }
+    })
 }
 
 pub fn format_permissions(mode: u32) -> String {

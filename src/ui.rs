@@ -573,8 +573,7 @@ fn props_row(label: &'static str, p: Palette, value: impl IntoElement) -> Div {
         .flex()
         .items_start()
         .gap(px(12.))
-        .min_h(px(24.))
-        .py(px(2.))
+        .py(px(1.))
         .child(
             div()
                 .w(px(112.))
@@ -3459,8 +3458,15 @@ impl FileManagerApp {
             )
     }
 
-    fn render_properties(&self, props: &PropertiesState, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_properties(
+        &self,
+        props: &PropertiesState,
+        viewport_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = self.palette;
+        let reserved = if props.error.is_some() { 290.0 } else { 220.0 };
+        let content_max_h = (viewport_h - reserved).clamp(200.0, 560.0);
         let size = if props.loading {
             "Calculando…".to_string()
         } else {
@@ -3590,7 +3596,7 @@ impl FileManagerApp {
                 div()
                     .flex()
                     .items_center()
-                    .h(px(20.))
+                    .h(px(18.))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -3650,7 +3656,7 @@ impl FileManagerApp {
                 let mut row = div()
                     .flex()
                     .items_center()
-                    .h(px(28.))
+                    .h(px(26.))
                     .child(div().flex_1().text_sm().child(label));
                 for (col_ix, (bit, tip)) in [(0o4u32, tips[0]), (0o2, tips[1]), (0o1, tips[2])]
                     .into_iter()
@@ -3729,8 +3735,8 @@ impl FileManagerApp {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .mt(px(4.))
-                            .py(px(3.))
+                            .mt(px(2.))
+                            .py(px(2.))
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.bg_menu_hover)))
@@ -3800,8 +3806,8 @@ impl FileManagerApp {
                 .items_center()
                 .gap(px(14.))
                 .px(px(20.))
-                .pb(px(12.))
-                .child(props_icon(props.icon, props.is_dir, 52., p, cx))
+                .pb(px(10.))
+                .child(props_icon(props.icon, props.is_dir, 48., p, cx))
                 .child(
                     div()
                         .flex()
@@ -3832,10 +3838,10 @@ impl FileManagerApp {
                 .id("props-content")
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(8.))
                 .px(px(20.))
-                .py(px(10.))
-                .max_h(px(400.))
+                .py(px(8.))
+                .max_h(px(content_max_h))
                 .overflow_y_scroll()
                 .children(content)
                 .into_any_element(),
@@ -3873,7 +3879,7 @@ impl FileManagerApp {
                 .justify_end()
                 .gap(px(8.))
                 .px(px(20.))
-                .py(px(14.))
+                .py(px(12.))
                 .flex_none()
                 .border_t_1()
                 .border_color(rgb(p.separator))
@@ -4928,6 +4934,7 @@ impl Render for FileManagerApp {
             move || StatusbarView { app: weak }
         });
         let p = self.palette;
+        let viewport_h = f32::from(window.viewport_size().height);
         let radius = if self.composited { px(8.) } else { px(0.) };
         div()
             .id("root")
@@ -4989,7 +4996,7 @@ impl Render for FileManagerApp {
             )
             .child(statusbar_view)
             .when_some(self.properties.as_ref(), |el, props| {
-                el.child(self.render_properties(props, cx))
+                el.child(self.render_properties(props, viewport_h, cx))
             })
             .when_some(self.open_with.as_ref(), |el, state| {
                 el.child(self.render_open_with(state, cx))
