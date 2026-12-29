@@ -4344,12 +4344,26 @@ impl FileManagerApp {
 
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
-        if self.clipboard.is_none()
-            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-        {
-            let (paths, cut) = ops::parse_clipboard_paths(&text);
-            if !paths.is_empty() {
-                self.clipboard = Some(Clipboard { paths, cut });
+        let own_text = self.clipboard.as_ref().map(|clip| {
+            clip.paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let system_text = cx.read_from_clipboard().and_then(|item| item.text());
+        let external_replaced = match (&own_text, &system_text) {
+            (Some(own), Some(text)) => text.trim() != own.trim(),
+            _ => false,
+        };
+        if self.clipboard.is_none() || external_replaced {
+            if let Some(text) = system_text {
+                let (paths, cut) = ops::parse_clipboard_paths(&text);
+                if !paths.is_empty() {
+                    self.clipboard = Some(Clipboard { paths, cut });
+                } else if external_replaced {
+                    self.clipboard = None;
+                }
             }
         }
         let Some(clip) = self.clipboard.clone() else {
