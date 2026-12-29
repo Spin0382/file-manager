@@ -216,7 +216,7 @@ fn file_thumb(
     thumbs: &HashMap<PathBuf, ThumbState>,
     previews: bool,
 ) -> Option<AnyElement> {
-    if !previews || !thumbs::is_previewable(&entry.path) {
+    if !previews {
         return None;
     }
     match thumbs.get(&entry.path) {
@@ -1534,9 +1534,10 @@ impl Render for ScrollbarView {
             self.last_offset.set(offset);
             self.hover_epoch.set(self.hover_epoch.get().wrapping_add(1));
         }
-        let mut thumb_paths: Vec<PathBuf> = Vec::new();
+        let mut thumbs_changed = false;
         {
             let app = app_entity.read(cx);
+            let tab = app.tab();
             if app.settings.previews && len > 0 {
                 let first_row =
                     ((offset / row_h).floor() as usize).min(total_rows.saturating_sub(1));
@@ -1547,19 +1548,45 @@ impl Render for ScrollbarView {
                 } else {
                     (first_row.min(len), end_row.min(len))
                 };
+                let mut seen = 0usize;
                 for ix in start_ix..end_ix {
-                    let entry = &app.tab().entries[app.tab().visible[ix]];
+                    let entry = &tab.entries[tab.visible[ix]];
                     if thumbs::is_previewable(&entry.path) {
-                        thumb_paths.push(entry.path.clone());
+                        if self
+                            .last_thumbs
+                            .get(seen)
+                            .is_none_or(|path| path != &entry.path)
+                        {
+                            thumbs_changed = true;
+                            break;
+                        }
+                        seen += 1;
                     }
                 }
+                if !thumbs_changed && seen != self.last_thumbs.len() {
+                    thumbs_changed = true;
+                }
+                if thumbs_changed {
+                    let mut paths = Vec::with_capacity(end_ix.saturating_sub(start_ix));
+                    for ix in start_ix..end_ix {
+                        let entry = &tab.entries[tab.visible[ix]];
+                        if thumbs::is_previewable(&entry.path) {
+                            paths.push(entry.path.clone());
+                        }
+                    }
+                    self.last_thumbs = paths;
+                }
+            } else if !self.last_thumbs.is_empty() {
+                self.last_thumbs.clear();
+                thumbs_changed = true;
             }
         }
-        if thumb_paths != self.last_thumbs {
-            self.last_thumbs = thumb_paths.clone();
+        if thumbs_changed {
+            let paths = std::mem::take(&mut self.last_thumbs);
             let _ = self
                 .app
-                .update(cx, |app, cx| app.request_thumbs(&thumb_paths, cx));
+                .update(cx, |app, cx| app.request_thumbs(&paths, cx));
+            self.last_thumbs = paths;
         }
         let content_h = max_offset + viewport_h;
         let show_scrollbar = max_offset > 1.0;

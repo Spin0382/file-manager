@@ -119,7 +119,7 @@ pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
 const FOLDER_CACHE_LIMIT: usize = 32;
-const THUMB_CACHE_LIMIT: usize = 512;
+const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -1705,12 +1705,16 @@ pub struct FileManagerApp {
     path_edit_fresh: bool,
     next_request: u64,
     next_operation: u64,
-    thumb_queue: VecDeque<(PathBuf, u32)>,
+    thumb_queue: VecDeque<PathBuf>,
     thumb_order: VecDeque<PathBuf>,
     thumb_worker_running: bool,
+    thumb_last_notify: Option<Instant>,
+    thumb_dirty: bool,
     thumbs_dir: Option<PathBuf>,
     preview_request: u64,
     preview_pending: Option<PathBuf>,
+    preview_cancel: Option<Arc<AtomicBool>>,
+    preview_failed: Option<PathBuf>,
 }
 
 fn compositor_running() -> bool {
@@ -2270,9 +2274,13 @@ impl FileManagerApp {
             thumb_queue: VecDeque::new(),
             thumb_order: VecDeque::new(),
             thumb_worker_running: false,
+            thumb_last_notify: None,
+            thumb_dirty: false,
             thumbs_dir: None,
             preview_request: 0,
             preview_pending: None,
+            preview_cancel: None,
+            preview_failed: None,
         };
         app.rebuild_places_fast();
         app.load_tab(0, cx);
@@ -2476,7 +2484,7 @@ impl FileManagerApp {
 
     fn load_tab_inner(&mut self, tab_ix: usize, use_cache: bool, cx: &mut Context<Self>) {
         if let Some(path) = self.tabs.get(tab_ix).map(|tab| tab.path.clone()) {
-            self.sync_thumbs_dir(&path);
+            self.sync_thumbs_dir(&path, cx);
         }
         let searching = self
             .tabs
@@ -4250,12 +4258,8 @@ impl FileManagerApp {
         self.settings.previews = value;
         save_settings(&self.settings);
         if !value {
-            self.thumbs.clear();
-            self.thumb_order.clear();
-            self.thumb_queue.clear();
-            self.preview_image = None;
-            self.preview_pending = None;
-            self.preview_request += 1;
+            self.clear_thumbs(cx);
+            self.clear_preview(cx);
         }
         cx.notify();
     }
@@ -4318,21 +4322,52 @@ impl FileManagerApp {
         tab.view_mode = self.settings.default_view;
     }
 
-    fn sync_thumbs_dir(&mut self, path: &Path) {
+    fn clear_thumbs(&mut self, cx: &mut Context<Self>) {
+        self.thumb_queue.clear();
+        self.thumb_order.clear();
+        self.thumb_last_notify = None;
+        self.thumb_dirty = false;
+        let thumbs = std::mem::take(&mut self.thumbs);
+        let mut freed = false;
+        for (_, state) in thumbs {
+            if let ThumbState::Ready(image) = state {
+                cx.drop_image(image, None);
+                freed = true;
+            }
+        }
+        if freed {
+            let executor = cx.background_executor().clone();
+            let timer_executor = executor.clone();
+            executor
+                .spawn(async move {
+                    timer_executor.timer(Duration::from_millis(50)).await;
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                })
+                .detach();
+        }
+    }
+
+    fn clear_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_request += 1;
+        self.preview_pending = None;
+        self.preview_failed = None;
+        if let Some(cancel) = self.preview_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some((_, image)) = self.preview_image.take() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn sync_thumbs_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.thumbs_dir.as_deref() == Some(path) {
             return;
         }
-        self.preview_image = None;
-        self.preview_pending = None;
-        self.preview_request += 1;
         self.thumbs_dir = Some(path.to_path_buf());
-    }
-
-    fn thumb_insert(&mut self, path: PathBuf, state: ThumbState) {
-        if let Some(evicted) = lru_insert(&mut self.thumb_order, &path, THUMB_CACHE_LIMIT) {
-            self.thumbs.remove(&evicted);
-        }
-        self.thumbs.insert(path, state);
+        self.clear_thumbs(cx);
+        self.clear_preview(cx);
     }
 
     pub(crate) fn request_thumbs(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -4340,17 +4375,36 @@ impl FileManagerApp {
             return;
         }
         let mut queued = false;
+        let mut visible_count = 0usize;
         for path in paths {
-            if self.thumb_queue.len() >= THUMB_CACHE_LIMIT {
-                break;
-            }
-            if !thumbs::is_previewable(path) || self.thumbs.contains_key(path) {
+            if !thumbs::is_previewable(path) {
                 continue;
             }
-            self.thumb_insert(path.clone(), ThumbState::Loading);
-            self.thumb_queue
-                .push_back((path.clone(), thumbs::THUMB_SIZE));
-            queued = true;
+            if !self.thumbs.contains_key(path) {
+                self.thumbs.insert(path.clone(), ThumbState::Loading);
+                self.thumb_queue.push_back(path.clone());
+                queued = true;
+            }
+            let _ = lru_insert(&mut self.thumb_order, path, usize::MAX);
+            visible_count += 1;
+        }
+        while self.thumb_order.len() > visible_count {
+            let Some(evicted) = self.thumb_order.pop_front() else {
+                break;
+            };
+            let Some(state) = self.thumbs.remove(&evicted) else {
+                continue;
+            };
+            match state {
+                ThumbState::Ready(image) => cx.drop_image(image, None),
+                ThumbState::Loading => {
+                    self.thumb_queue
+                        .retain(|queued_path| queued_path != &evicted);
+                }
+                ThumbState::Failed => {
+                    self.thumbs.insert(evicted, ThumbState::Failed);
+                }
+            }
         }
         if queued && !self.thumb_worker_running {
             self.thumb_worker_running = true;
@@ -4366,26 +4420,39 @@ impl FileManagerApp {
                     let Ok(job) = job else {
                         break;
                     };
-                    let Some((path, max_side)) = job else {
+                    let Some(path) = job else {
                         break;
                     };
                     let load_path = path.clone();
                     let result = cx
-                        .background_spawn(async move { thumbs::load_thumb(&load_path, max_side) })
+                        .background_spawn(async move {
+                            thumbs::load_thumb(&load_path, thumbs::THUMB_SIZE)
+                        })
                         .await;
                     let updated = this.update(cx, |app, cx| {
-                        if !app.settings.previews || !app.thumbs.contains_key(&path) {
-                            return;
-                        }
-                        let state =
-                            match result {
+                        if app.settings.previews
+                            && matches!(app.thumbs.get(&path), Some(ThumbState::Loading))
+                        {
+                            let state = match result {
                                 Some(rgba) => ThumbState::Ready(Arc::new(RenderImage::new([
                                     image::Frame::new(to_bgra(rgba)),
                                 ]))),
                                 None => ThumbState::Failed,
                             };
-                        app.thumb_insert(path, state);
-                        cx.notify();
+                            app.thumbs.insert(path, state);
+                            app.thumb_dirty = true;
+                        }
+                        let flush = app.thumb_dirty
+                            && (app.thumb_queue.is_empty()
+                                || match app.thumb_last_notify {
+                                    Some(last) => last.elapsed() >= THUMB_NOTIFY_INTERVAL,
+                                    None => true,
+                                });
+                        if flush {
+                            app.thumb_dirty = false;
+                            app.thumb_last_notify = Some(Instant::now());
+                            cx.notify();
+                        }
                     });
                     if updated.is_err() {
                         break;
@@ -4394,63 +4461,53 @@ impl FileManagerApp {
             })
             .detach();
         }
-        cx.notify();
     }
 
     pub(crate) fn request_preview(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
-        if !self.settings.previews {
-            self.preview_request += 1;
-            self.preview_pending = None;
-            if self.preview_image.is_some() {
-                self.preview_image = None;
-                cx.notify();
-            }
-            return;
-        }
-        let Some(path) = path else {
-            self.preview_request += 1;
-            self.preview_pending = None;
-            if self.preview_image.is_some() {
-                self.preview_image = None;
+        let Some(path) = path.filter(|path| self.settings.previews && thumbs::is_previewable(path))
+        else {
+            let had_preview = self.preview_image.is_some();
+            self.clear_preview(cx);
+            if had_preview {
                 cx.notify();
             }
             return;
         };
-        if !thumbs::is_previewable(path) {
-            self.preview_request += 1;
-            self.preview_pending = None;
-            if self.preview_image.is_some() {
-                self.preview_image = None;
-                cx.notify();
-            }
-            return;
-        }
         if self
             .preview_image
             .as_ref()
             .is_some_and(|(current, _)| current == path)
             || self.preview_pending.as_deref() == Some(path)
+            || self.preview_failed.as_deref() == Some(path)
         {
             return;
         }
-        self.preview_request += 1;
+        self.clear_preview(cx);
         let request = self.preview_request;
-        self.preview_image = None;
         self.preview_pending = Some(path.to_path_buf());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview_cancel = Some(cancel.clone());
         let target = path.to_path_buf();
         let load_path = target.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { thumbs::load_thumb(&load_path, thumbs::PREVIEW_SIZE) },
-                )
+                .background_spawn(async move {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    thumbs::load_thumb(&load_path, thumbs::PREVIEW_SIZE)
+                })
                 .await;
             this.update(cx, |app, cx| {
                 if app.preview_request != request || !app.settings.previews {
                     return;
                 }
                 app.preview_pending = None;
+                app.preview_cancel = None;
+                if result.is_none() {
+                    app.preview_failed = Some(target.clone());
+                }
                 app.preview_image = result.map(|rgba| {
                     (
                         target,
@@ -4488,7 +4545,7 @@ impl FileManagerApp {
         self.path_edit_fresh = false;
         self.open_with = None;
         let path = self.tab().path.clone();
-        self.sync_thumbs_dir(&path);
+        self.sync_thumbs_dir(&path, cx);
         cx.notify();
     }
 
@@ -4683,7 +4740,7 @@ impl FileManagerApp {
             self.path_edit = None;
             self.path_edit_fresh = false;
             let path = self.tab().path.clone();
-            self.sync_thumbs_dir(&path);
+            self.sync_thumbs_dir(&path, cx);
             cx.notify();
         }
     }
@@ -4698,7 +4755,7 @@ impl FileManagerApp {
             self.path_edit = None;
             self.path_edit_fresh = false;
             let path = self.tab().path.clone();
-            self.sync_thumbs_dir(&path);
+            self.sync_thumbs_dir(&path, cx);
             cx.notify();
         }
     }
@@ -4751,6 +4808,9 @@ impl FileManagerApp {
 
     pub(crate) fn toggle_preview_pane(&mut self, cx: &mut Context<Self>) {
         self.preview_pane = !self.preview_pane;
+        if !self.preview_pane {
+            self.clear_preview(cx);
+        }
         self.menus.clear();
         cx.notify();
     }
