@@ -5,10 +5,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use image::{RgbaImage, imageops};
+use image::RgbaImage;
 
 pub const THUMB_SIZE: u32 = 128;
-pub const PREVIEW_SIZE: u32 = 640;
+pub const PREVIEW_SIZE: u32 = 320;
 
 const MAGIC: &[u8; 4] = b"FMTH";
 const SOURCE_MAGIC: &[u8; 4] = b"FMSR";
@@ -21,10 +21,9 @@ pub fn is_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
         return false;
     };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
-    )
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]
+        .iter()
+        .any(|image_ext| ext.eq_ignore_ascii_case(image_ext))
 }
 
 pub fn is_pdf(path: &Path) -> bool {
@@ -112,7 +111,7 @@ fn file_stamp(meta: &fs::Metadata) -> (i64, u32, u64) {
 }
 
 fn read_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<RgbaImage> {
-    let bytes = fs::read(path).ok()?;
+    let mut bytes = fs::read(path).ok()?;
     let header = decode_header(&bytes)?;
     if header.mtime_secs != stamp.0 || header.mtime_nanos != stamp.1 || header.size != stamp.2 {
         return None;
@@ -123,7 +122,8 @@ fn read_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<RgbaImage> {
     if bytes.len() - HEADER_LEN != expected {
         return None;
     }
-    RgbaImage::from_raw(header.width, header.height, bytes[HEADER_LEN..].to_vec())
+    bytes.drain(..HEADER_LEN);
+    RgbaImage::from_raw(header.width, header.height, bytes)
 }
 
 fn write_cache(path: &Path, header: &Header, rgba: &RgbaImage) {
@@ -163,7 +163,7 @@ fn encode_source_header(stamp: (i64, u32, u64)) -> [u8; SOURCE_HEADER_LEN] {
 }
 
 fn read_source_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<Vec<u8>> {
-    let bytes = fs::read(path).ok()?;
+    let mut bytes = fs::read(path).ok()?;
     if bytes.len() <= SOURCE_HEADER_LEN || &bytes[..4] != SOURCE_MAGIC {
         return None;
     }
@@ -173,7 +173,8 @@ fn read_source_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<Vec<u8>> {
     if (mtime_secs, mtime_nanos, size) != stamp {
         return None;
     }
-    Some(bytes[SOURCE_HEADER_LEN..].to_vec())
+    bytes.drain(..SOURCE_HEADER_LEN);
+    Some(bytes)
 }
 
 fn write_source_cache(path: &Path, stamp: (i64, u32, u64), data: &[u8]) {
@@ -221,13 +222,13 @@ fn fit_dims(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     }
 }
 
-fn resize_rgba(rgba: RgbaImage, max_side: u32) -> RgbaImage {
-    let (width, height) = rgba.dimensions();
+fn resize_decoded(decoded: image::DynamicImage, max_side: u32) -> RgbaImage {
+    let (width, height) = (decoded.width(), decoded.height());
     let (new_width, new_height) = fit_dims(width, height, max_side);
     if (new_width, new_height) == (width, height) {
-        rgba
+        decoded.into_rgba8()
     } else {
-        imageops::thumbnail(&rgba, new_width, new_height)
+        decoded.thumbnail_exact(new_width, new_height).into_rgba8()
     }
 }
 
@@ -246,15 +247,15 @@ fn load_thumb_with_cache(path: &Path, max_side: u32, cache_root: &Path) -> Optio
         return Some(image);
     }
     let decoded = if is_image(path) {
-        image::open(path).ok()?.to_rgba8()
+        image::open(path).ok()?
     } else if is_pdf(path) {
-        load_pdf_image(path, stamp, cache_root)?
+        image::DynamicImage::ImageRgba8(load_pdf_image(path, stamp, cache_root)?)
     } else if is_appimage(path) {
-        load_appimage_image(path, stamp, cache_root)?
+        image::DynamicImage::ImageRgba8(load_appimage_image(path, stamp, cache_root)?)
     } else {
         return None;
     };
-    let resized = resize_rgba(decoded, max_side);
+    let resized = resize_decoded(decoded, max_side);
     let (width, height) = resized.dimensions();
     let header = Header {
         mtime_secs: stamp.0,
