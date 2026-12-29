@@ -560,10 +560,6 @@ fn detail_row_w(label: &'static str, value: String, label_w: f32, p: Palette) ->
         .child(div().flex_1().min_w_0().child(value))
 }
 
-fn detail_row(label: &'static str, value: String, p: Palette) -> Div {
-    detail_row_w(label, value, 110.0, p)
-}
-
 fn props_section_title(p: Palette, title: &'static str) -> Div {
     div()
         .text_xs()
