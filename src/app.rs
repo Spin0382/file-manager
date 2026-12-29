@@ -3795,10 +3795,11 @@ impl FileManagerApp {
         self.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let check_path = path.clone();
             let result = cx
                 .background_spawn(async move {
                     let output = child.wait_with_output();
-                    openwith::check_default_status(output, &path)
+                    openwith::check_default_status(output, &check_path)
                 })
                 .await;
             this.update(cx, |app, cx| {
