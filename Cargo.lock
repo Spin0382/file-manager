@@ -1639,7 +1639,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.24"
-source = "git+https://github.com/Spin0382/gpui-fast-patched?rev=f49ae11fd4269e9fb8f3feffdf21df3c82c40929#f49ae11fd4269e9fb8f3feffdf21df3c82c40929"
+source = "git+https://github.com/Spin0382/gpui-fast-patched?rev=80280b9ff73ab971b89f6352f9df0296b451c7bc#80280b9ff73ab971b89f6352f9df0296b451c7bc"
 dependencies = [
  "accesskit",
  "anyhow",

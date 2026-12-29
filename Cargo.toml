@@ -23,4 +23,4 @@ strip = true
 debug = 0
 
 [patch.crates-io]
-gpui-fast = { git = "https://github.com/Spin0382/gpui-fast-patched", rev = "f49ae11fd4269e9fb8f3feffdf21df3c82c40929" }
+gpui-fast = { git = "https://github.com/Spin0382/gpui-fast-patched", rev = "80280b9ff73ab971b89f6352f9df0296b451c7bc" }

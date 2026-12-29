@@ -1866,8 +1866,8 @@ impl Render for ScrollbarView {
             0.0
         };
         let drag = self.drag.clone();
-        let sb_weak = cx.entity().downgrade();
-        let lv_weak = self.list_view.clone();
+        let sb_id = cx.entity_id();
+        let lv_id = self.list_view.entity_id();
         let list_for_canvas = list_state.clone();
         let canvas_el = canvas(
             |_, _, _| (),
@@ -1878,11 +1878,7 @@ impl Render for ScrollbarView {
                 let drag_down = drag.clone();
                 let drag_move = drag.clone();
                 let drag_up = drag.clone();
-                let sb = sb_weak.clone();
-                let lv_down = lv_weak.clone();
-                let lv_move = lv_weak.clone();
-                let lv_up = lv_weak.clone();
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
                         || event.button != MouseButton::Left
                         || !show_scrollbar
@@ -1902,6 +1898,7 @@ impl Render for ScrollbarView {
                             pending: false,
                         });
                         list.scrollbar_drag_started();
+                        window.capture_mouse_events();
                     } else if travel > 0.0 && max_offset > 0.0 {
                         let ratio = (((y - track_top) - thumb_h / 2.0) / travel).clamp(0.0, 1.0);
                         let target = ratio * max_offset;
@@ -1909,102 +1906,85 @@ impl Render for ScrollbarView {
                     } else {
                         return;
                     }
-                    if let Some(sb) = sb.upgrade() {
-                        sb.update(cx, |_, cx| cx.notify());
-                    }
-                    if let Some(lv) = lv_down.upgrade() {
-                        lv.update(cx, |_, cx| cx.notify());
-                    }
+                    cx.notify(sb_id);
+                    cx.notify(lv_id);
                     cx.stop_propagation();
                 });
                 let list = list_for_canvas.clone();
-                let sb = sb_weak.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
-                    if phase != DispatchPhase::Capture {
-                        return;
-                    }
-                    let Some(grab_offset) =
-                        drag_move.borrow().as_ref().map(|state| state.grab_offset)
-                    else {
-                        return;
-                    };
-                    if travel <= 0.0 || max_offset <= 0.0 {
-                        return;
-                    }
-                    let y = f32::from(event.position.y);
-                    let ratio = ((y - grab_offset - track_top) / travel).clamp(0.0, 1.0);
-                    let target = ratio * max_offset;
-                    list.set_offset_from_scrollbar(point(px(0.), px(-target)));
-                    let now = Instant::now();
-                    let should_notify = {
-                        let mut state = drag_move.borrow_mut();
-                        let Some(drag) = state.as_mut() else {
+                window.on_captured_mouse_event(
+                    move |event: &MouseMoveEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(grab_offset) =
+                            drag_move.borrow().as_ref().map(|state| state.grab_offset)
+                        else {
                             return;
                         };
-                        if now.duration_since(drag.last_notify) >= Duration::from_millis(16) {
-                            drag.last_notify = now;
-                            drag.pending = false;
-                            true
-                        } else {
-                            let schedule = !drag.pending;
-                            drag.pending = true;
-                            if schedule {
-                                let drag = drag_move.clone();
-                                let sb = sb.clone();
-                                let lv = lv_move.clone();
-                                cx.spawn(async move |cx: &mut AsyncApp| {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(16))
-                                        .await;
-                                    cx.update(|cx| {
-                                        let mut state = drag.borrow_mut();
-                                        let Some(drag) = state.as_mut() else {
-                                            return;
-                                        };
-                                        if !drag.pending {
-                                            return;
-                                        }
-                                        drag.pending = false;
-                                        drag.last_notify = Instant::now();
-                                        drop(state);
-                                        if let Some(sb) = sb.upgrade() {
-                                            sb.update(cx, |_, cx| cx.notify());
-                                        }
-                                        if let Some(lv) = lv.upgrade() {
-                                            lv.update(cx, |_, cx| cx.notify());
-                                        }
-                                    });
-                                })
-                                .detach();
+                        if travel <= 0.0 || max_offset <= 0.0 {
+                            return;
+                        }
+                        let y = f32::from(event.position.y);
+                        let ratio = ((y - grab_offset - track_top) / travel).clamp(0.0, 1.0);
+                        let target = ratio * max_offset;
+                        list.set_offset_from_scrollbar(point(px(0.), px(-target)));
+                        let now = Instant::now();
+                        let should_notify = {
+                            let mut state = drag_move.borrow_mut();
+                            let Some(drag) = state.as_mut() else {
+                                return;
+                            };
+                            if now.duration_since(drag.last_notify) >= Duration::from_millis(16) {
+                                drag.last_notify = now;
+                                drag.pending = false;
+                                true
+                            } else {
+                                let schedule = !drag.pending;
+                                drag.pending = true;
+                                if schedule {
+                                    let drag = drag_move.clone();
+                                    cx.spawn(async move |cx: &mut AsyncApp| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(16))
+                                            .await;
+                                        cx.update(|cx| {
+                                            let mut state = drag.borrow_mut();
+                                            let Some(drag) = state.as_mut() else {
+                                                return;
+                                            };
+                                            if !drag.pending {
+                                                return;
+                                            }
+                                            drag.pending = false;
+                                            drag.last_notify = Instant::now();
+                                            drop(state);
+                                            cx.notify(sb_id);
+                                            cx.notify(lv_id);
+                                        });
+                                    })
+                                    .detach();
+                                }
+                                false
                             }
-                            false
+                        };
+                        if should_notify {
+                            cx.notify(sb_id);
+                            cx.notify(lv_id);
                         }
-                    };
-                    if should_notify {
-                        if let Some(sb) = sb.upgrade() {
-                            sb.update(cx, |_, cx| cx.notify());
-                        }
-                        if let Some(lv) = lv_move.upgrade() {
-                            lv.update(cx, |_, cx| cx.notify());
-                        }
-                    }
-                });
+                    },
+                );
                 let list = list_for_canvas.clone();
-                let sb = sb_weak.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                window.on_captured_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
                     }
                     if drag_up.borrow_mut().take().is_none() {
                         return;
                     }
+                    window.release_mouse_events();
                     list.scrollbar_drag_ended();
-                    if let Some(sb) = sb.upgrade() {
-                        sb.update(cx, |_, cx| cx.notify());
-                    }
-                    if let Some(lv) = lv_up.upgrade() {
-                        lv.update(cx, |_, cx| cx.notify());
-                    }
+                    cx.notify(sb_id);
+                    cx.notify(lv_id);
                 });
             },
         );
