@@ -11,6 +11,7 @@ use gpui::prelude::*;
 use gpui::*;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1022,21 +1023,6 @@ impl PathEdit {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PropertiesTab {
-    General,
-    Details,
-}
-
-impl PropertiesTab {
-    pub fn label(self) -> &'static str {
-        match self {
-            PropertiesTab::General => "General",
-            PropertiesTab::Details => "Detalles",
-        }
-    }
-}
-
 pub struct PropertiesState {
     pub path: PathBuf,
     pub name: String,
@@ -1044,37 +1030,22 @@ pub struct PropertiesState {
     pub location: String,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
-    #[allow(dead_code)]
     pub created: Option<SystemTime>,
-    #[allow(dead_code)]
     pub accessed: Option<SystemTime>,
-    #[allow(dead_code)]
-    pub permissions: String,
-    #[allow(dead_code)]
-    pub permissions_octal: String,
-    #[allow(dead_code)]
+    pub mode: u32,
+    pub edit_mode: u32,
+    pub icon: &'static str,
     pub owner: String,
-    #[allow(dead_code)]
     pub owner_id: u32,
-    #[allow(dead_code)]
     pub group: String,
-    #[allow(dead_code)]
     pub group_id: u32,
-    #[allow(dead_code)]
     pub is_dir: bool,
-    #[allow(dead_code)]
     pub items: Option<u64>,
-    #[allow(dead_code)]
     pub files: Option<u64>,
-    #[allow(dead_code)]
     pub folders: Option<u64>,
-    #[allow(dead_code)]
     pub loading: bool,
-    #[allow(dead_code)]
     pub multiple: bool,
-    #[allow(dead_code)]
     pub error: Option<String>,
-    pub tab: PropertiesTab,
     pub free_space: Option<u64>,
     pub total_space: Option<u64>,
     pub is_drive: bool,
@@ -1258,7 +1229,9 @@ pub enum MenuAction {
     CompressTarGz,
     Extract(PathBuf),
     ExtractHere(PathBuf),
+    Execute(PathBuf),
     Properties(PathBuf),
+    PropertiesSelection,
     SelectAll,
     SelectNone,
     InvertSelection,
@@ -1275,6 +1248,7 @@ pub enum MenuAction {
     Eject(PathBuf),
     Mount(String),
     CopyPath(PathBuf),
+    CopyPathSelection,
     NewTab,
     CloseTab,
     OpenInNewWindow(PathBuf),
@@ -3460,8 +3434,9 @@ impl FileManagerApp {
                     modified: info.modified,
                     created: info.created,
                     accessed: info.accessed,
-                    permissions: info.permissions,
-                    permissions_octal: info.permissions_octal,
+                    mode: info.mode,
+                    edit_mode: info.mode,
+                    icon: info.icon,
                     owner: info.owner,
                     owner_id: info.owner_id,
                     group: info.group,
@@ -3473,7 +3448,6 @@ impl FileManagerApp {
                     loading: is_dir,
                     multiple: false,
                     error: None,
-                    tab: PropertiesTab::General,
                     free_space,
                     total_space,
                     is_drive,
@@ -3562,8 +3536,9 @@ impl FileManagerApp {
                     modified,
                     created: None,
                     accessed: None,
-                    permissions: String::new(),
-                    permissions_octal: String::new(),
+                    mode: 0,
+                    edit_mode: 0,
+                    icon: "file_unknown",
                     owner: String::new(),
                     owner_id: 0,
                     group: String::new(),
@@ -3575,7 +3550,6 @@ impl FileManagerApp {
                     loading: false,
                     multiple: true,
                     error: None,
-                    tab: PropertiesTab::General,
                     free_space: None,
                     total_space: None,
                     is_drive: false,
@@ -3586,9 +3560,107 @@ impl FileManagerApp {
         }
     }
 
-    pub(crate) fn set_properties_tab(&mut self, tab: PropertiesTab, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_properties_bit(&mut self, bit: u32, cx: &mut Context<Self>) {
         if let Some(state) = self.properties.as_mut() {
-            state.tab = tab;
+            if state.multiple {
+                return;
+            }
+            state.edit_mode ^= bit & 0o0777;
+            state.error = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_properties_executable(&mut self, executable: bool, cx: &mut Context<Self>) {
+        if let Some(state) = self.properties.as_mut() {
+            if state.multiple {
+                return;
+            }
+            if executable {
+                state.edit_mode |= 0o111;
+            } else {
+                state.edit_mode &= !0o111;
+            }
+            state.error = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn copy_properties_path(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.properties.as_ref() else {
+            return;
+        };
+        if state.path.as_os_str().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(state.path.display().to_string()));
+        self.status = Some("Ruta copiada al portapapeles".into());
+        cx.notify();
+    }
+
+    pub(crate) fn apply_properties(&mut self, close: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.properties.as_ref() else {
+            return;
+        };
+        if state.multiple {
+            if close {
+                self.properties = None;
+            }
+            cx.notify();
+            return;
+        }
+        let path = state.path.clone();
+        let current_mode = state.mode;
+        let edit_mode = state.edit_mode;
+        if edit_mode != current_mode {
+            match props::set_mode(&path, edit_mode) {
+                Ok(()) => {
+                    let refreshed = props::collect(&path);
+                    if let Some(state) = self.properties.as_mut() {
+                        match refreshed {
+                            Ok(info) => {
+                                state.mode = info.mode;
+                                state.edit_mode = info.mode;
+                                state.owner = info.owner;
+                                state.owner_id = info.owner_id;
+                                state.group = info.group;
+                                state.group_id = info.group_id;
+                                state.modified = info.modified;
+                                state.created = info.created;
+                                state.accessed = info.accessed;
+                                if !state.is_dir {
+                                    state.size = info.size;
+                                }
+                                state.error = None;
+                            }
+                            Err(error) => {
+                                state.mode = edit_mode;
+                                state.edit_mode = edit_mode;
+                                state.error = Some(error);
+                            }
+                        }
+                    }
+                    self.status = Some("Permisos actualizados".into());
+                    let active = self.active;
+                    self.load_tab_force(active, cx);
+                    if close
+                        && self
+                            .properties
+                            .as_ref()
+                            .is_some_and(|state| state.error.is_none())
+                    {
+                        self.properties = None;
+                    }
+                }
+                Err(error) => {
+                    if let Some(state) = self.properties.as_mut() {
+                        state.error = Some(error);
+                    }
+                    self.status = None;
+                }
+            }
+        } else if close {
+            self.properties = None;
         }
         cx.notify();
     }
@@ -5471,6 +5543,12 @@ impl FileManagerApp {
         if let Some(path) = target {
             let is_dir = path.is_dir();
             let is_archive = !is_dir && ArchiveFormat::from_path(&path).is_some();
+            let executable = !is_dir
+                && !in_trash
+                && std::fs::metadata(&path)
+                    .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false);
+            let multi = selected.len() > 1 && selected.contains(&path);
             let pinned = self.pinned.contains(&path);
             let favorite = self.favorites.contains(&path);
             items.push(menu_item(
@@ -5482,6 +5560,17 @@ impl FileManagerApp {
                 false,
                 false,
             ));
+            if executable {
+                items.push(menu_item(
+                    "Ejecutar",
+                    Some("play"),
+                    None,
+                    MenuAction::Execute(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+            }
             if !is_dir {
                 items.push(menu_item(
                     "Abrir con...",
@@ -5511,17 +5600,15 @@ impl FileManagerApp {
                 false,
                 false,
             ));
-            if is_dir {
-                items.push(menu_item(
-                    "Abrir en Terminal",
-                    Some("code"),
-                    None,
-                    MenuAction::OpenTerminal(path.clone()),
-                    true,
-                    false,
-                    false,
-                ));
-            }
+            items.push(menu_item(
+                "Abrir en Terminal",
+                Some("code"),
+                None,
+                MenuAction::OpenTerminal(path.clone()),
+                !in_trash,
+                false,
+                false,
+            ));
             if in_trash {
                 items.push(menu_item(
                     "Restaurar",
@@ -5651,7 +5738,11 @@ impl FileManagerApp {
                 "Copiar como ruta de acceso",
                 Some("copy"),
                 Some("Ctrl+Shift+C"),
-                MenuAction::CopyPath(path.clone()),
+                if multi {
+                    MenuAction::CopyPathSelection
+                } else {
+                    MenuAction::CopyPath(path.clone())
+                },
                 true,
                 false,
                 true,
@@ -5665,11 +5756,16 @@ impl FileManagerApp {
                 false,
                 false,
             ));
+            let properties_action = if multi {
+                MenuAction::PropertiesSelection
+            } else {
+                MenuAction::Properties(path)
+            };
             items.push(menu_item(
                 "Propiedades",
                 Some("info"),
                 Some("Alt+Enter"),
-                MenuAction::Properties(path),
+                properties_action,
                 true,
                 false,
                 true,
@@ -5761,6 +5857,15 @@ impl FileManagerApp {
                 true,
                 false,
                 false,
+            ));
+            items.push(menu_item(
+                "Copiar como ruta de acceso",
+                Some("copy"),
+                Some("Ctrl+Shift+C"),
+                MenuAction::CopyPath(current.clone()),
+                true,
+                false,
+                true,
             ));
             items.push(menu_item(
                 "Propiedades",
@@ -5907,7 +6012,7 @@ impl FileManagerApp {
                 "Copiar como ruta de acceso",
                 Some("copy"),
                 Some("Ctrl+Shift+C"),
-                MenuAction::CopyPath(current.clone()),
+                MenuAction::CopyPathSelection,
                 true,
                 false,
                 true,
@@ -5921,6 +6026,7 @@ impl FileManagerApp {
                 false,
                 true,
             ),
+            menu_item_submenu("Nuevo", Some("add"), self.new_menu_items(), true, true),
             menu_item(
                 "Nueva pestaña",
                 Some("add"),
@@ -5928,7 +6034,7 @@ impl FileManagerApp {
                 MenuAction::NewTab,
                 true,
                 false,
-                true,
+                false,
             ),
             menu_item(
                 "Cerrar pestaña",
@@ -6023,24 +6129,15 @@ impl FileManagerApp {
                 true,
             ));
         }
-        let props_target = if selected.len() == 1 {
-            Some(selected[0].clone())
-        } else if selected.is_empty() {
-            Some(current)
-        } else {
-            None
-        };
-        if let Some(target) = props_target {
-            items.push(menu_item(
-                "Propiedades",
-                Some("info"),
-                Some("Alt+Enter"),
-                MenuAction::Properties(target),
-                true,
-                false,
-                true,
-            ));
-        }
+        items.push(menu_item(
+            "Propiedades",
+            Some("info"),
+            Some("Alt+Enter"),
+            MenuAction::PropertiesSelection,
+            true,
+            false,
+            true,
+        ));
         self.push_root_menu(pos, items, anchor);
         cx.notify();
     }
@@ -6671,7 +6768,16 @@ impl FileManagerApp {
             MenuAction::CompressTarGz => self.compress_selection_tar_gz(cx),
             MenuAction::Extract(path) => self.extract_selection(path, false, cx),
             MenuAction::ExtractHere(path) => self.extract_selection(path, true, cx),
+            MenuAction::Execute(path) => {
+                self.finish_rename(cx);
+                match ops::run_program(&path) {
+                    Ok(()) => self.status = None,
+                    Err(error) => self.status = Some(error),
+                }
+                cx.notify();
+            }
             MenuAction::Properties(path) => self.open_properties(path, cx),
+            MenuAction::PropertiesSelection => self.open_properties_for_selection(cx),
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::SelectNone => self.select_none(cx),
             MenuAction::InvertSelection => self.invert_selection(cx),
@@ -6704,6 +6810,7 @@ impl FileManagerApp {
                 self.menus.clear();
                 cx.notify();
             }
+            MenuAction::CopyPathSelection => self.copy_path(cx),
             MenuAction::PinToHome(path) => self.pin_to_home(path, cx),
             MenuAction::UnpinFromHome(path) => self.unpin_from_home(path, cx),
             MenuAction::AddFavorite(path) => self.add_favorite(path, cx),
@@ -7142,9 +7249,11 @@ impl FileManagerApp {
         }
 
         if self.properties.is_some() {
-            if matches!(key, "escape" | "enter") {
+            if key == "escape" {
                 self.properties = None;
                 cx.notify();
+            } else if key == "enter" {
+                self.apply_properties(true, cx);
             }
             return;
         }
@@ -7202,6 +7311,10 @@ impl FileManagerApp {
                     }
                 }
                 "f" | "e" => self.begin_search(cx),
+                "n" => {
+                    let current = self.tab().path.clone();
+                    self.open_in_new_window(current, cx);
+                }
                 "t" => self.new_tab(cx),
                 "w" => {
                     let active = self.active;

@@ -1,11 +1,12 @@
 use crate::app::{
     ConfirmDialog, ConflictDialog, FileManagerApp, ICON_SIZE_MAX, ICON_SIZE_MIN, Menu, MenuAction,
-    MenuAnchor, OpenWithState, PropertiesState, PropertiesTab, ROW_HEIGHT, RenameState, Tab,
-    ThemeChoice, ThumbState, ViewMode, is_quick_action,
+    MenuAnchor, OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, Tab, ThemeChoice,
+    ThumbState, ViewMode, is_quick_action,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::ConflictPolicy;
 use crate::places::{self, PlaceKind};
+use crate::props;
 use crate::theme::Palette;
 use crate::thumbs;
 use gpui::prelude::*;
@@ -730,8 +731,73 @@ fn detail_row_w(label: &'static str, value: String, label_w: f32, p: Palette) ->
         .child(div().flex_1().min_w_0().child(value))
 }
 
-fn detail_row(label: &'static str, value: String, p: Palette) -> Div {
-    detail_row_w(label, value, 110.0, p)
+fn props_section_title(p: Palette, title: &'static str) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(p.text_secondary))
+        .child(title)
+}
+
+fn props_row(label: &'static str, p: Palette, value: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .py(px(1.))
+        .child(
+            div()
+                .w(px(112.))
+                .flex_none()
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().text_sm().child(value))
+}
+
+fn props_divider(p: Palette) -> Div {
+    div().h(px(1.)).flex_none().bg(rgb(p.separator))
+}
+
+fn perm_box(p: Palette, checked: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.))
+        .flex_none()
+        .rounded(px(4.))
+        .border_1()
+        .when(checked, |el| {
+            el.bg(rgb(p.accent_fill))
+                .border_color(rgb(p.accent_fill))
+                .child(icon("checkmark", 12., p.accent_text))
+        })
+        .when(!checked, |el| {
+            el.bg(rgb(p.bg_input)).border_color(rgb(p.border_strong))
+        })
+}
+
+fn props_icon(
+    icon_name: &'static str,
+    is_dir: bool,
+    size: f32,
+    p: Palette,
+    cx: &App,
+) -> AnyElement {
+    if is_dir {
+        folder_icon_sized(p, size).into_any_element()
+    } else if let Some(image) = file_icon_image(icon_name, size, cx) {
+        img(image)
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else {
+        icon("document", size, p.icon_muted).into_any_element()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3614,15 +3680,27 @@ impl FileManagerApp {
             )
     }
 
-    fn render_properties(&self, props: &PropertiesState, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_properties(
+        &self,
+        props: &PropertiesState,
+        viewport_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let p = self.palette;
-        let row = |label: &'static str, value: String| detail_row(label, value, p);
+        let reserved = if props.error.is_some() { 290.0 } else { 196.0 };
+        let content_max_h = (viewport_h - reserved).clamp(200.0, 560.0);
         let size = if props.loading {
             "Calculando…".to_string()
         } else {
             props
                 .size
-                .map(format_size_es)
+                .map(|bytes| {
+                    format!(
+                        "{} ({})",
+                        format_size_es(bytes),
+                        fs::format_size_grouped(bytes)
+                    )
+                })
                 .unwrap_or_else(|| "—".to_string())
         };
         let modified = props
@@ -3637,159 +3715,306 @@ impl FileManagerApp {
             .accessed
             .map(fs::format_date_full)
             .unwrap_or_else(|| "—".to_string());
-        let mut content: Vec<AnyElement> = Vec::new();
-        match props.tab {
-            PropertiesTab::General => {
-                content.push(row("Nombre", props.name.clone()).into_any_element());
-                content.push(row("Tipo", props.kind.to_string()).into_any_element());
-                content.push(row("Ubicación", props.location.clone()).into_any_element());
-                content.push(row("Tamaño", size).into_any_element());
-                if props.is_dir && !props.multiple {
-                    let contains = match (props.items, props.files, props.folders) {
-                        (Some(items), Some(files), Some(folders)) => {
-                            format!("{items} elementos ({files} archivos, {folders} carpetas)")
-                        }
-                        _ if props.loading => "Calculando…".to_string(),
-                        _ => "—".to_string(),
-                    };
-                    content.push(row("Contiene", contains).into_any_element());
-                }
-                if props.is_drive {
-                    let free = props
-                        .free_space
-                        .map(format_size_es)
-                        .unwrap_or_else(|| "—".to_string());
-                    let total = props
-                        .total_space
-                        .map(format_size_es)
-                        .unwrap_or_else(|| "—".to_string());
-                    content.push(row("Espacio disponible", free).into_any_element());
-                    content.push(row("Capacidad", total).into_any_element());
-                }
-                content.push(row("Creado", created).into_any_element());
-                content.push(row("Modificado", modified).into_any_element());
-                content.push(row("Accedido", accessed).into_any_element());
-                if !props.multiple {
-                    if !props.permissions.is_empty() {
-                        content.push(
-                            row(
-                                "Permisos",
-                                format!("{} ({})", props.permissions, props.permissions_octal),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    if !props.owner.is_empty() {
-                        content.push(
-                            row(
-                                "Propietario",
-                                format!("{} ({})", props.owner, props.owner_id),
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                    if !props.group.is_empty() {
-                        content.push(
-                            row("Grupo", format!("{} ({})", props.group, props.group_id))
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
-            PropertiesTab::Details => {
-                content.push(row("Nombre", props.name.clone()).into_any_element());
-                content.push(row("Tipo", props.kind.to_string()).into_any_element());
-                if !props.path.as_os_str().is_empty() {
-                    content.push(
-                        row("Ruta completa", props.path.display().to_string()).into_any_element(),
-                    );
-                }
-                content.push(row("Ubicación", props.location.clone()).into_any_element());
-                content.push(row("Tamaño", size).into_any_element());
-                if let Some(bytes) = props.size {
-                    content.push(
-                        row("Tamaño en bytes", fs::format_size_grouped(bytes)).into_any_element(),
-                    );
-                }
-                if props.is_dir && !props.multiple {
-                    let contains = match (props.items, props.files, props.folders) {
-                        (Some(items), Some(files), Some(folders)) => {
-                            format!("{items} elementos ({files} archivos, {folders} carpetas)")
-                        }
-                        _ => "—".to_string(),
-                    };
-                    content.push(row("Contiene", contains).into_any_element());
-                }
-                content.push(row("Creado", created).into_any_element());
-                content.push(row("Modificado", modified).into_any_element());
-                content.push(row("Accedido", accessed).into_any_element());
-                if !props.multiple {
-                    content.push(row("Permisos", props.permissions.clone()).into_any_element());
-                    content.push(
-                        row("Permisos (octal)", props.permissions_octal.clone()).into_any_element(),
-                    );
-                    content.push(
-                        row(
-                            "Propietario",
-                            format!("{} ({})", props.owner, props.owner_id),
+        let dirty = !props.multiple && props.edit_mode != props.mode;
+        let mut info: Vec<AnyElement> = Vec::new();
+        info.push(props_row("Nombre", p, props.name.clone()).into_any_element());
+        info.push(props_row("Tipo", p, props.kind.to_string()).into_any_element());
+        if props.multiple || props.path.as_os_str().is_empty() {
+            info.push(props_row("Ubicación", p, props.location.clone()).into_any_element());
+        } else {
+            let path_text = props.path.display().to_string();
+            info.push(
+                props_row(
+                    "Ruta completa",
+                    p,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("props-path-value")
+                                .flex_1()
+                                .min_w_0()
+                                .tooltip(tooltip(path_text.clone(), p))
+                                .child(path_text),
                         )
-                        .into_any_element(),
-                    );
-                    content.push(
-                        row("Grupo", format!("{} ({})", props.group, props.group_id))
-                            .into_any_element(),
-                    );
-                }
-            }
-        }
-        if let Some(error) = props.error.as_ref() {
-            content.push(
-                div()
-                    .py(px(4.))
-                    .text_color(rgb(p.danger))
-                    .child(error.clone())
-                    .into_any_element(),
+                        .child(
+                            div()
+                                .id("props-copy-path")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.))
+                                .flex_none()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .tooltip(tooltip("Copiar ruta", p))
+                                .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                                .active(|s| s.bg(rgb(p.bg_button_pressed)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_properties_path(cx);
+                                    }),
+                                )
+                                .child(icon("copy", 14., p.icon_muted)),
+                        ),
+                )
+                .into_any_element(),
             );
         }
-        let tab_button = |tab: PropertiesTab, id: &'static str| {
-            let active = props.tab == tab;
-            div()
-                .id(id)
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(32.))
-                .px(px(12.))
-                .rounded(px(4.))
-                .text_sm()
-                .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .when(!active, |el| {
-                    el.text_color(rgb(p.text_secondary))
-                        .hover(|s| s.bg(rgb(p.bg_menu_hover)))
-                })
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_properties_tab(tab, cx);
-                    }),
-                )
-                .child(tab.label())
-                .when(active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(10.))
-                            .right(px(10.))
-                            .bottom(px(0.))
-                            .h(px(2.))
-                            .rounded(px(1.))
-                            .bg(rgb(p.accent)),
+        info.push(props_row("Tamaño", p, size).into_any_element());
+        if props.is_dir && !props.multiple {
+            let contains = match (props.items, props.files, props.folders) {
+                (Some(items), Some(files), Some(folders)) => {
+                    format!("{items} elementos ({files} archivos, {folders} carpetas)")
+                }
+                _ if props.loading => "Calculando…".to_string(),
+                _ => "—".to_string(),
+            };
+            info.push(props_row("Contiene", p, contains).into_any_element());
+        }
+        if props.is_drive {
+            let free = props
+                .free_space
+                .map(format_size_es)
+                .unwrap_or_else(|| "—".to_string());
+            let total = props
+                .total_space
+                .map(format_size_es)
+                .unwrap_or_else(|| "—".to_string());
+            info.push(props_row("Espacio disponible", p, free).into_any_element());
+            info.push(props_row("Capacidad", p, total).into_any_element());
+        }
+        if !props.multiple {
+            if !props.owner.is_empty() {
+                info.push(
+                    props_row(
+                        "Propietario",
+                        p,
+                        format!("{} ({})", props.owner, props.owner_id),
                     )
-                })
-        };
+                    .into_any_element(),
+                );
+            }
+            if !props.group.is_empty() {
+                info.push(
+                    props_row("Grupo", p, format!("{} ({})", props.group, props.group_id))
+                        .into_any_element(),
+                );
+            }
+        }
+        let mut content: Vec<AnyElement> = Vec::new();
+        content.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_none()
+                .child(props_section_title(p, "Información"))
+                .children(info)
+                .into_any_element(),
+        );
+        if !props.multiple {
+            let live_perm = props::format_permissions(props.edit_mode);
+            let live_octal = format!("{:04o}", props.edit_mode & 0o7777);
+            let exec_on = props.edit_mode & 0o111 != 0;
+            let mut grid = div().flex().flex_col().gap(px(2.)).pt(px(2.)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(18.))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .w(px(68.))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(p.text_tertiary))
+                            .child("Lectura"),
+                    )
+                    .child(
+                        div()
+                            .w(px(68.))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(p.text_tertiary))
+                            .child("Escritura"),
+                    )
+                    .child(
+                        div()
+                            .w(px(68.))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(p.text_tertiary))
+                            .child("Ejecución"),
+                    ),
+            );
+            let classes: [(&'static str, u32, [&'static str; 3]); 3] = [
+                (
+                    "Propietario",
+                    6,
+                    [
+                        "Lectura del propietario",
+                        "Escritura del propietario",
+                        "Ejecución del propietario",
+                    ],
+                ),
+                (
+                    "Grupo",
+                    3,
+                    [
+                        "Lectura del grupo",
+                        "Escritura del grupo",
+                        "Ejecución del grupo",
+                    ],
+                ),
+                (
+                    "Otros",
+                    0,
+                    [
+                        "Lectura para otros",
+                        "Escritura para otros",
+                        "Ejecución para otros",
+                    ],
+                ),
+            ];
+            for (row_ix, (label, shift, tips)) in classes.into_iter().enumerate() {
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .h(px(26.))
+                    .child(div().flex_1().text_sm().child(label));
+                for (col_ix, (bit, tip)) in [(0o4u32, tips[0]), (0o2, tips[1]), (0o1, tips[2])]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mask = bit << shift;
+                    let checked = props.edit_mode & mask != 0;
+                    row = row.child(
+                        div().w(px(68.)).flex().items_center().flex_none().child(
+                            div()
+                                .id(("perm-cell", row_ix * 4 + col_ix))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(26.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .tooltip(tooltip(tip, p))
+                                .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_properties_bit(mask, cx);
+                                    }),
+                                )
+                                .child(perm_box(p, checked)),
+                        ),
+                    );
+                }
+                grid = grid.child(row);
+            }
+            let mut permissions = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_none()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(props_section_title(p, "Permisos"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .when(dirty, |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(p.accent))
+                                            .child("Sin aplicar"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(if dirty {
+                                            p.accent
+                                        } else {
+                                            p.text_secondary
+                                        }))
+                                        .child(format!("{live_perm} ({live_octal})")),
+                                ),
+                        ),
+                )
+                .child(grid);
+            if !props.is_dir {
+                permissions = permissions
+                    .child(
+                        div()
+                            .id("props-exec")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .mt(px(2.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let next = this
+                                        .properties
+                                        .as_ref()
+                                        .is_some_and(|state| state.edit_mode & 0o111 == 0);
+                                    this.set_properties_executable(next, cx);
+                                }),
+                            )
+                            .child(perm_box(p, exec_on))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child("Permitir que este archivo se ejecute como un programa"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(28.))
+                            .text_xs()
+                            .text_color(rgb(p.text_tertiary))
+                            .child(
+                                "Permitir la ejecución de programas no confiables puede ser peligroso.",
+                            ),
+                    );
+            }
+            content.push(props_divider(p).into_any_element());
+            content.push(permissions.into_any_element());
+        }
+        content.push(props_divider(p).into_any_element());
+        content.push(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_none()
+                .child(props_section_title(p, "Fechas"))
+                .child(props_row("Creado", p, created))
+                .child(props_row("Modificado", p, modified))
+                .child(props_row("Accedido", p, accessed))
+                .into_any_element(),
+        );
         let mut children: Vec<AnyElement> = Vec::new();
         children.push(
             dialog_header(
@@ -3808,68 +4033,85 @@ impl FileManagerApp {
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .px(px(16.))
-                .pb(px(4.))
-                .child(if props.is_dir {
-                    folder_icon(p).into_any_element()
-                } else {
-                    icon("document", 16., p.icon_muted).into_any_element()
-                })
+                .gap(px(14.))
+                .px(px(20.))
+                .pb(px(10.))
+                .child(props_icon(props.icon, props.is_dir, 48., p, cx))
                 .child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(props.name.clone()),
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(props.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgb(p.text_secondary))
+                                .child(props.kind.to_string()),
+                        ),
                 )
                 .into_any_element(),
         );
-        children.push(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px(px(12.))
-                .pt(px(4.))
-                .child(tab_button(PropertiesTab::General, "props-tab-general"))
-                .child(tab_button(PropertiesTab::Details, "props-tab-details"))
-                .into_any_element(),
-        );
+        children.push(props_divider(p).into_any_element());
         children.push(
             div()
                 .id("props-content")
                 .flex()
                 .flex_col()
-                .px(px(16.))
-                .py(px(4.))
-                .max_h(px(320.))
+                .gap(px(8.))
+                .px(px(20.))
+                .py(px(8.))
+                .max_h(px(content_max_h))
                 .overflow_y_scroll()
                 .children(content)
                 .into_any_element(),
         );
+        if let Some(error) = props.error.as_ref() {
+            children.push(
+                div()
+                    .mx(px(20.))
+                    .mb(px(8.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .flex_none()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(p.danger))
+                    .child(icon("error_circle", 16., p.danger))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(rgb(p.danger))
+                            .child(error.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
         children.push(
             div()
                 .flex()
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
-                .px(px(16.))
+                .px(px(20.))
                 .py(px(12.))
-                .child(dialog_button(
-                    p,
-                    "props-ok",
-                    "Aceptar",
-                    DialogButtonKind::Primary,
-                    true,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.properties = None;
-                        cx.notify();
-                    }),
-                ))
+                .flex_none()
+                .border_t_1()
+                .border_color(rgb(p.separator))
                 .child(dialog_button(
                     p,
                     "props-cancel",
@@ -3887,15 +4129,29 @@ impl FileManagerApp {
                     "props-apply",
                     "Aplicar",
                     DialogButtonKind::Secondary,
-                    false,
-                    |_, _, _| {},
+                    dirty,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_properties(false, cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "props-ok",
+                    "Aceptar",
+                    DialogButtonKind::Primary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_properties(true, cx);
+                    }),
                 ))
                 .into_any_element(),
         );
         overlay(
             "props-overlay",
             p,
-            dialog_shell(p, "props-dialog", 460.0, children),
+            dialog_shell(p, "props-dialog", 500.0, children),
         )
     }
 
@@ -4907,6 +5163,7 @@ impl Render for FileManagerApp {
             move || StatusbarView { app: weak }
         });
         let p = self.palette;
+        let viewport_h = f32::from(window.viewport_size().height);
         let radius = if self.composited { px(8.) } else { px(0.) };
         div()
             .id("root")
@@ -4968,7 +5225,7 @@ impl Render for FileManagerApp {
             )
             .child(statusbar_view)
             .when_some(self.properties.as_ref(), |el, props| {
-                el.child(self.render_properties(props, cx))
+                el.child(self.render_properties(props, viewport_h, cx))
             })
             .when_some(self.open_with.as_ref(), |el, state| {
                 el.child(self.render_open_with(state, cx))

@@ -80,6 +80,7 @@ icons!(
     "music_note_2",
     "panel_right",
     "phone",
+    "play",
     "rename",
     "search",
     "share",
