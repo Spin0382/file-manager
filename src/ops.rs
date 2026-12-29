@@ -848,7 +848,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-pub fn percent_decode(input: &str) -> Vec<u8> {
+pub fn percent_decode_bytes(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -885,7 +885,7 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         local_path = format!("/{tail}");
         &local_path
     };
-    let bytes = percent_decode(path_part);
+    let bytes = percent_decode_bytes(path_part);
     if bytes.is_empty() {
         return None;
     }
@@ -1334,8 +1334,8 @@ mod tests {
 
     #[test]
     fn file_uris_and_clipboard_text_parse_paths() {
-        assert_eq!(percent_decode("a%20b%2Fc"), b"a b/c");
-        assert_eq!(percent_decode("100%ZZ%2"), b"100%ZZ%2");
+        assert_eq!(percent_decode_bytes("a%20b%2Fc"), b"a b/c");
+        assert_eq!(percent_decode_bytes("100%ZZ%2"), b"100%ZZ%2");
         assert_eq!(
             file_uri_to_path("file:///tmp/a%20b.txt"),
             Some(PathBuf::from("/tmp/a b.txt"))

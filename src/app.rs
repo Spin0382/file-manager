@@ -2874,6 +2874,7 @@ impl FileManagerApp {
             return;
         }
         let path = tab.path.clone();
+        let path_bg = path.clone();
         tab.entries.clear();
         tab.visible.clear();
         tab.anchor = None;
@@ -2881,7 +2882,7 @@ impl FileManagerApp {
         tab.search_loading = true;
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { fs::list_dir(&path) })
+                .background_spawn(async move { fs::list_dir(&path_bg) })
                 .await;
             this.update(cx, |app, cx| {
                 let mut refresh_current = false;

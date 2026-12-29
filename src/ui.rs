@@ -5868,7 +5868,7 @@ impl Render for FileManagerApp {
 mod tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn breadcrumb_plan_keeps_first_and_current_visible() {
         let widths = [80.0, 70.0, 90.0];
         let plan = plan_breadcrumbs(&widths, 500.0);
@@ -5887,7 +5887,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn breadcrumb_plan_keeps_trailing_ancestors_that_fit() {
         let widths = [60.0, 50.0, 50.0, 50.0, 50.0, 50.0, 60.0];
         let plan = plan_breadcrumbs(&widths, 350.0);
@@ -5900,7 +5900,7 @@ mod tests {
         assert!(plan.hidden.is_empty());
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn crumb_labels_truncate_to_available_width() {
         assert_eq!(
             truncate_crumb_label("CarpetaActualMuyLarga", 100.0, false),
@@ -5913,7 +5913,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn text_window_scrolls_around_cursor_and_clamps_selection() {
         let text: String = "a".repeat(200) + "Z";
         let (visible, cursor, selection) = text_window(&text, text.len(), None, 20);
