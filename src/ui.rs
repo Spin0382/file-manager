@@ -1837,6 +1837,7 @@ impl FileManagerApp {
                         .text_center()
                         .text_xs()
                         .line_height(px(16.))
+                        .text_ellipsis()
                         .line_clamp(2)
                         .child(name),
                 )
