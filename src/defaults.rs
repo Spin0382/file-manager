@@ -70,19 +70,48 @@ pub fn desktop_entry(exe: &Path) -> String {
 }
 
 fn quote_exec_arg(arg: &str) -> String {
+    // xdg-mime 1.1.3 checks the first Exec word with `which`, so quote only when required.
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|ch| {
+            matches!(
+                ch,
+                ' ' | '\t'
+                    | '\n'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '$'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+                    | '`'
+            )
+        });
     let mut quoted = String::with_capacity(arg.len() + 2);
-    quoted.push('"');
+    if needs_quotes {
+        quoted.push('"');
+    }
     for ch in arg.chars() {
         match ch {
-            '"' | '\\' | '`' | '$' => {
-                quoted.push('\\');
-                quoted.push(ch);
-            }
+            '\\' if needs_quotes => quoted.push_str(r"\\\\"),
+            '"' if needs_quotes => quoted.push_str(r#"\\""#),
+            '$' if needs_quotes => quoted.push_str(r"\\$"),
+            '`' if needs_quotes => quoted.push_str(r"\\`"),
             '%' => quoted.push_str("%%"),
             _ => quoted.push(ch),
         }
     }
-    quoted.push('"');
+    if needs_quotes {
+        quoted.push('"');
+    }
     quoted
 }
 
@@ -333,7 +362,7 @@ mod tests {
 Type=Application\n\
 Name=Explorador de archivos\n\
 Comment=Explorador de archivos al estilo de Windows 11\n\
-Exec=\"/usr/bin/file-manager\" %F\n\
+Exec=/usr/bin/file-manager %F\n\
 Icon=system-file-manager\n\
 Terminal=false\n\
 Categories=Utility;FileManager;\n\
@@ -345,7 +374,7 @@ StartupNotify=true\n";
         assert!(spaced.contains("Exec=\"/opt/My Apps/file manager\" %F\n"));
 
         let special = desktop_entry(Path::new("/tmp/a\"b\\c$d`e%f"));
-        assert!(special.contains("Exec=\"/tmp/a\\\"b\\\\c\\$d\\`e%%f\" %F\n"));
+        assert!(special.contains(r#"Exec="/tmp/a\\"b\\\\c\\$d\\`e%%f" %F"#));
     }
 
     #[test]
