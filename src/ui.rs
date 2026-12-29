@@ -1,13 +1,14 @@
 use crate::app::{
-    ConfirmDialog, ConflictDialog, FileManagerApp, ICON_SIZE_MAX, ICON_SIZE_MIN, Menu, MenuAction,
-    MenuAnchor, OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, Tab, ThemeChoice,
-    ThumbState, ViewMode, is_quick_action,
+    ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag, FileManagerApp,
+    ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor, OpenWithState,
+    PropertiesState, ROW_HEIGHT, RenameState, Tab, ThemeChoice, ThumbState, ViewMode,
+    drop_target_allows, is_quick_action,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::ConflictPolicy;
-use crate::places::{self, PlaceKind};
+use crate::places::{self, Place, PlaceKind};
 use crate::props;
-use crate::theme::Palette;
+use crate::theme::{Palette, ThemeMode};
 use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
@@ -105,6 +106,170 @@ fn keyed_view<S: 'static>(
             }
         })
     })
+}
+
+struct DragPreviewView {
+    info: Option<DragPreviewInfo>,
+    offset: Point<Pixels>,
+    palette: Palette,
+}
+
+impl Render for DragPreviewView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let mods = window.modifiers();
+        let copy = mods.control && !mods.shift;
+        let Some(info) = self.info.as_ref() else {
+            return div().into_any_element();
+        };
+        let count = info.count.max(1);
+        let app: &App = &**cx;
+        let icon_el: AnyElement = if info.is_dir {
+            folder_icon_sized(p, 18., app)
+        } else if let Some(image) = file_icon_image(info.icon, 18., app) {
+            img(image)
+                .w(px(18.))
+                .h(px(18.))
+                .flex_none()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            icon("document", 18., p.icon_muted).into_any_element()
+        };
+        let mut pill = div()
+            .absolute()
+            .left(px(f32::from(self.offset.x) + 14.0))
+            .top(px(f32::from(self.offset.y) + 18.0))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(34.))
+            .px(px(12.))
+            .rounded(px(17.))
+            .bg(rgba((p.bg_menu << 8) | 0xF0))
+            .border_1()
+            .border_color(rgb(p.border_menu))
+            .shadow(menu_shadow(p))
+            .text_color(rgb(p.text))
+            .child(icon_el);
+        if let Some(name) = info.name.as_ref() {
+            pill = pill.child(
+                div()
+                    .max_w(px(190.))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.clone()),
+            );
+        }
+        pill = pill.child(
+            div()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(rgb(p.text_secondary))
+                .child(if count == 1 {
+                    "1 elemento".to_string()
+                } else {
+                    format!("{count} elementos")
+                }),
+        );
+        if copy {
+            pill = pill.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .bg(rgb(p.accent))
+                    .text_color(rgb(p.accent_text))
+                    .text_xs()
+                    .child("Copiar"),
+            );
+        }
+        let cursor_canvas = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let mods = window.modifiers();
+                if mods.control && !mods.shift {
+                    window.set_window_cursor_style(CursorStyle::DragCopy);
+                } else {
+                    window.set_window_cursor_style(CursorStyle::Arrow);
+                }
+            },
+        )
+        .size(px(0.));
+        div()
+            .relative()
+            .child(pill)
+            .child(cursor_canvas)
+            .into_any_element()
+    }
+}
+
+fn attach_drag_source(el: Stateful<Div>, entry: &Entry, cx: &AppCx) -> Stateful<Div> {
+    let drag = FileDrag::new(entry.path.clone(), cx.app.clone());
+    el.on_drag(drag, |drag: &FileDrag, offset, _window, cx| {
+        let (info, palette) = match drag.app.upgrade() {
+            Some(entity) => entity.read_with(&*cx, |app, _| {
+                (Some(app.drag_preview_info(&drag.pressed)), app.palette)
+            }),
+            None => (None, Palette::for_mode(ThemeMode::Light)),
+        };
+        cx.new(|_| DragPreviewView {
+            info,
+            offset,
+            palette,
+        })
+    })
+}
+
+fn attach_drop_target(
+    el: Stateful<Div>,
+    p: Palette,
+    cx: &AppCx,
+    target: DropTarget,
+) -> Stateful<Div> {
+    let target_pred = target.clone();
+    let target_drop = target;
+    el.can_drop(move |value, window, cx| {
+        let Some(drag) = value.downcast_ref::<FileDrag>() else {
+            return false;
+        };
+        if drag.paths.get().is_none() {
+            let Some(entity) = drag.app.upgrade() else {
+                return false;
+            };
+            let paths = entity.read_with(&*cx, |app, _| app.drag_paths(&drag.pressed));
+            let _ = drag.paths.set(paths);
+        }
+        let Some(paths) = drag.paths.get() else {
+            return false;
+        };
+        let mods = window.modifiers();
+        let copy = mods.control && !mods.shift;
+        drop_target_allows(paths, &target_pred, copy)
+    })
+    .drag_over::<FileDrag>(move |style, _drag: &FileDrag, _window, _cx| {
+        style
+            .bg(rgb(p.bg_selected))
+            .border_1()
+            .border_color(rgb(p.accent))
+    })
+    .on_drop(move |drag: &FileDrag, window, cx| {
+        let target = target_drop.clone();
+        let _ = drag
+            .app
+            .update(cx, |app, cx| app.drop_drag(drag, target, window, cx));
+    })
+}
+
+fn place_drop_target(place: &Place) -> Option<DropTarget> {
+    if place.kind == PlaceKind::Trash {
+        Some(DropTarget::Trash)
+    } else if place.mounted {
+        Some(DropTarget::Folder(place.path.clone()))
+    } else {
+        None
+    }
 }
 
 fn icon(name: &'static str, size: f32, color: u32) -> Svg {
@@ -1537,8 +1702,14 @@ impl Render for FileList {
         let app_weak = self.app.clone();
         let rows = self.rows.clone();
         let hover_epoch = self.hover_epoch.clone();
+        let marquee = app.marquee.clone();
         let list_view = keyed_view(window, cx, "list-view", || {
-            ListView::new(app_weak.clone(), rows.clone(), hover_epoch.clone())
+            ListView::new(
+                app_weak.clone(),
+                rows.clone(),
+                hover_epoch.clone(),
+                marquee.clone(),
+            )
         });
         let list_view_weak = list_view.downgrade();
         let scrollbar_view = keyed_view(window, cx, "scrollbar-view", || {
@@ -1616,6 +1787,8 @@ struct ListView {
     app: WeakEntity<FileManagerApp>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     hover_epoch: Rc<Cell<u64>>,
+    marquee: Rc<RefCell<Option<MarqueeState>>>,
+    auto_scroll: Rc<Cell<bool>>,
 }
 
 impl ListView {
@@ -1623,11 +1796,14 @@ impl ListView {
         app: WeakEntity<FileManagerApp>,
         rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
         hover_epoch: Rc<Cell<u64>>,
+        marquee: Rc<RefCell<Option<MarqueeState>>>,
     ) -> Self {
         Self {
             app,
             rows,
             hover_epoch,
+            marquee,
+            auto_scroll: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -1637,31 +1813,155 @@ impl Render for ListView {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
-        let (list_state, view_mode, columns, cell_h) = {
+        let (list_state, view_mode, columns, cell_h, palette) = {
             let app = app_entity.read(cx);
             let tab = app.tab();
             let view_mode = tab.view_mode;
             let width = list_viewport_width(app, window);
             let columns = app.columns_for(view_mode, width).max(1);
             let (_, cell_h) = app.cell_size_for(view_mode);
-            (tab.list.clone(), view_mode, columns, cell_h)
+            (tab.list.clone(), view_mode, columns, cell_h, app.palette)
         };
         let app = self.app.clone();
         let rows = self.rows.clone();
         let hover_epoch = self.hover_epoch.clone();
+        let lv_id = cx.entity_id();
+        let paint_marquee = self.marquee.clone();
+        let move_marquee = self.marquee.clone();
+        let move_app = self.app.clone();
+        let move_auto = self.auto_scroll.clone();
+        let up_marquee = self.marquee.clone();
+        let up_app = self.app.clone();
+        let up_auto = self.auto_scroll.clone();
+        let pending_app = self.app.clone();
+        let pending_marquee = self.marquee.clone();
+        let overlay = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                {
+                    let guard = paint_marquee.borrow();
+                    if let Some(state) = guard.as_ref()
+                        && state.moved
+                    {
+                        let left = f32::from(bounds.left());
+                        let top = f32::from(bounds.top());
+                        let right = f32::from(bounds.right());
+                        let bottom = f32::from(bounds.bottom());
+                        let x0 = state.start_x.min(state.cur_x).clamp(left, right);
+                        let x1 = state.start_x.max(state.cur_x).clamp(left, right);
+                        let y0 = state.start_y.min(state.cur_y).clamp(top, bottom);
+                        let y1 = state.start_y.max(state.cur_y).clamp(top, bottom);
+                        if x1 > x0 && y1 > y0 {
+                            let rect =
+                                Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0)));
+                            window.paint_quad(fill(rect, rgba((palette.accent << 8) | 0x33)));
+                            window.paint_quad(outline(
+                                rect,
+                                rgb(palette.accent),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                }
+                let marquee_move = move_marquee.clone();
+                let app_move = move_app.clone();
+                let auto_move = move_auto.clone();
+                window.on_captured_mouse_event(
+                    move |event: &MouseMoveEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture || marquee_move.borrow().is_none() {
+                            return;
+                        }
+                        let x = f32::from(event.position.x);
+                        let y = f32::from(event.position.y);
+                        let scroll = app_move
+                            .update(cx, |app, cx| app.update_marquee(x, y, cx))
+                            .ok()
+                            .flatten();
+                        cx.notify(lv_id);
+                        if scroll.is_some() && !auto_move.get() {
+                            auto_move.set(true);
+                            let auto_loop = auto_move.clone();
+                            let marquee_loop = marquee_move.clone();
+                            let app_loop = app_move.clone();
+                            cx.spawn(async move |cx: &mut AsyncApp| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                    if !auto_loop.get() || marquee_loop.borrow().is_none() {
+                                        auto_loop.set(false);
+                                        break;
+                                    }
+                                    let cont = cx.update(|cx| {
+                                        let cont = app_loop
+                                            .update(cx, |app, cx| app.auto_scroll_marquee(cx))
+                                            .unwrap_or(false);
+                                        cx.notify(lv_id);
+                                        cont
+                                    });
+                                    if !cont {
+                                        auto_loop.set(false);
+                                        break;
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    },
+                );
+                let marquee_up = up_marquee.clone();
+                let app_up = up_app.clone();
+                let auto_up = up_auto.clone();
+                window.on_captured_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture
+                        || event.button != MouseButton::Left
+                        || marquee_up.borrow().is_none()
+                    {
+                        return;
+                    }
+                    auto_up.set(false);
+                    let x = f32::from(event.position.x);
+                    let y = f32::from(event.position.y);
+                    let _ = app_up.update(cx, |app, cx| app.finish_marquee(x, y, cx));
+                    window.release_mouse_events();
+                    cx.notify(lv_id);
+                });
+                let app_pending = pending_app.clone();
+                let marquee_pending = pending_marquee.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
+                    }
+                    if marquee_pending.borrow().is_some() {
+                        return;
+                    }
+                    let has_drag = cx.has_active_drag();
+                    let _ = app_pending.update(cx, |app, cx| {
+                        if has_drag {
+                            app.clear_pending_click();
+                        } else {
+                            app.finish_pending_click(cx);
+                        }
+                    });
+                });
+            },
+        );
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     let _ = this.app.update(cx, |app, cx| {
                         app.cancel_path_edit(cx);
                         app.blur_search(cx);
                         app.click_empty(event, cx);
+                        app.begin_marquee(event);
                     });
+                    window.capture_mouse_events();
                 }),
             )
             .on_mouse_down(
@@ -1705,6 +2005,7 @@ impl Render for ListView {
                 .min_w_0()
                 .min_h_0(),
             )
+            .child(overlay.absolute().top_0().left_0().size_full())
             .into_any_element()
     }
 }
@@ -2059,7 +2360,7 @@ impl FileManagerApp {
         } else {
             p.bg_selected_inactive
         };
-        div()
+        let el = div()
             .id(("icon-cell", visible_ix))
             .flex()
             .flex_col()
@@ -2105,7 +2406,17 @@ impl FileManagerApp {
                         .line_clamp(2)
                         .child(name),
                 )
-            })
+            });
+        let el = if renaming {
+            el
+        } else {
+            attach_drag_source(el, entry, cx)
+        };
+        if entry.is_dir() {
+            attach_drop_target(el, p, cx, DropTarget::Folder(entry.path.clone()))
+        } else {
+            el
+        }
     }
 
     fn render_list_row(&self, visible_ix: usize, cx: &AppCx, paint: RowPaint) -> Stateful<Div> {
@@ -2151,7 +2462,7 @@ impl FileManagerApp {
             p.bg_selected_inactive
         };
         let row_h = self.cell_size_for(tab.view_mode).1;
-        div()
+        let el = div()
             .id(("list-row", visible_ix))
             .relative()
             .flex()
@@ -2223,7 +2534,17 @@ impl FileManagerApp {
                     .text_xs()
                     .text_color(rgb(p.text_secondary))
                     .child(size),
-            )
+            );
+        let el = if renaming {
+            el
+        } else {
+            attach_drag_source(el, entry, cx)
+        };
+        if entry.is_dir() {
+            attach_drop_target(el, p, cx, DropTarget::Folder(entry.path.clone()))
+        } else {
+            el
+        }
     }
 
     fn render_row(
@@ -2287,7 +2608,7 @@ impl FileManagerApp {
         } else {
             p.bg_selected_inactive
         };
-        div()
+        let el = div()
             .id(("row", visible_ix))
             .relative()
             .flex()
@@ -2382,7 +2703,17 @@ impl FileManagerApp {
                         .text_color(rgb(p.text_secondary))
                         .child(size),
                 )
-            })
+            });
+        let el = if renaming {
+            el
+        } else {
+            attach_drag_source(el, entry, cx)
+        };
+        if entry.is_dir() {
+            attach_drop_target(el, p, cx, DropTarget::Folder(entry.path.clone()))
+        } else {
+            el
+        }
     }
 
     fn render_titlebar(&self, window: &mut Window, cx: &AppCx) -> Div {
@@ -2462,7 +2793,7 @@ impl FileManagerApp {
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
         let menu_cell = cell.clone();
-        div()
+        let el = div()
             .id(("tab", ix))
             .group(group.clone())
             .relative()
@@ -2537,7 +2868,8 @@ impl FileManagerApp {
                         icon("dismiss", 16., p.icon_muted)
                             .group_hover(group, |s| s.text_color(rgb(p.text))),
                     ),
-            )
+            );
+        attach_drop_target(el, p, cx, DropTarget::Folder(tab.path.clone()))
     }
 
     fn render_window_controls(&self, maximized: bool, cx: &AppCx) -> Div {
@@ -2816,6 +3148,7 @@ impl FileManagerApp {
             if !label.is_empty() {
                 crumb = crumb.child(div().whitespace_nowrap().child(label));
             }
+            let crumb = attach_drop_target(crumb, p, cx, DropTarget::Folder(crumb_path));
             out.push(crumb.into_any_element());
         }
         out
@@ -3013,49 +3346,51 @@ impl FileManagerApp {
                 } else {
                     format!("Montar {label}")
                 };
-                children.push(
-                    div()
-                        .id(("place", ix))
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(36.))
-                        .mx(px(6.))
-                        .my(px(1.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .tooltip(tooltip(tip, p))
-                        .when(active, |el| {
-                            el.bg(rgb(p.bg_sidebar_selected))
-                                .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
-                        })
-                        .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
-                        .when(!mounted, |el| el.opacity(0.7))
-                        .cursor_pointer()
-                        .child(bounds_probe(probe_cell))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                if is_device || !mounted {
-                                    app.mount_place(ix, cx);
-                                } else {
-                                    app.cancel_path_edit(cx);
-                                    app.blur_search(cx);
-                                    app.navigate_to(path.clone(), cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                app.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
-                            }),
-                        )
-                        .child(icon(place.icon, 16., icon_color))
-                        .into_any_element(),
-                );
+                let row = div()
+                    .id(("place", ix))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(36.))
+                    .mx(px(6.))
+                    .my(px(1.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .tooltip(tooltip(tip, p))
+                    .when(active, |el| {
+                        el.bg(rgb(p.bg_sidebar_selected))
+                            .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                    })
+                    .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
+                    .when(!mounted, |el| el.opacity(0.7))
+                    .cursor_pointer()
+                    .child(bounds_probe(probe_cell))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            if is_device || !mounted {
+                                app.mount_place(ix, cx);
+                            } else {
+                                app.cancel_path_edit(cx);
+                                app.blur_search(cx);
+                                app.navigate_to(path.clone(), cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_place_menu(anchor_from(&menu_cell, false), ix, cx);
+                        }),
+                    )
+                    .child(icon(place.icon, 16., icon_color));
+                let row = match place_drop_target(place) {
+                    Some(target) => attach_drop_target(row, p, cx, target),
+                    None => row,
+                };
+                children.push(row.into_any_element());
                 continue;
             }
             let mut row = div()
@@ -3129,6 +3464,10 @@ impl FileManagerApp {
                         .child(icon("eject", 14., p.icon_muted)),
                 );
             }
+            let row = match place_drop_target(place) {
+                Some(target) => attach_drop_target(row, p, cx, target),
+                None => row,
+            };
             children.push(row.into_any_element());
         }
         let toggle = div()
@@ -5157,6 +5496,11 @@ impl Render for FileManagerApp {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.on_key_down(event, window, cx)
+            }))
+            .on_modifiers_changed(cx.listener(|_, _, window, cx| {
+                if cx.has_active_drag() {
+                    window.refresh();
+                }
             }))
             .on_drag_move::<SidebarDrag>(cx.listener(
                 |this, event: &DragMoveEvent<SidebarDrag>, _, cx| {
