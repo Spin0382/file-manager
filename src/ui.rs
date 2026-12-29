@@ -123,7 +123,7 @@ impl Render for DragPreviewView {
             return div().into_any_element();
         };
         let count = info.count.max(1);
-        let app: &App = &**cx;
+        let app: &App = cx;
         let icon_el: AnyElement = if info.is_dir {
             folder_icon_sized(p, 18., app)
         } else if let Some(image) = file_icon_image(info.icon, 18., app) {
@@ -222,12 +222,7 @@ fn attach_drag_source(el: Stateful<Div>, entry: &Entry, cx: &AppCx) -> Stateful<
     })
 }
 
-fn attach_drop_target(
-    el: Stateful<Div>,
-    p: Palette,
-    cx: &AppCx,
-    target: DropTarget,
-) -> Stateful<Div> {
+fn attach_drop_target(el: Stateful<Div>, p: Palette, target: DropTarget) -> Stateful<Div> {
     let target_pred = target.clone();
     let target_drop = target;
     el.can_drop(move |value, window, cx| {
@@ -1837,7 +1832,7 @@ impl Render for ListView {
         let pending_marquee = self.marquee.clone();
         let overlay = canvas(
             |_, _, _| (),
-            move |bounds, _, window, cx| {
+            move |bounds, _, window, _cx| {
                 {
                     let guard = paint_marquee.borrow();
                     if let Some(state) = guard.as_ref()
@@ -2413,7 +2408,7 @@ impl FileManagerApp {
             attach_drag_source(el, entry, cx)
         };
         if entry.is_dir() {
-            attach_drop_target(el, p, cx, DropTarget::Folder(entry.path.clone()))
+            attach_drop_target(el, p, DropTarget::Folder(entry.path.clone()))
         } else {
             el
         }
@@ -2541,7 +2536,7 @@ impl FileManagerApp {
             attach_drag_source(el, entry, cx)
         };
         if entry.is_dir() {
-            attach_drop_target(el, p, cx, DropTarget::Folder(entry.path.clone()))
+            attach_drop_target(el, p, DropTarget::Folder(entry.path.clone()))
         } else {
             el
         }
@@ -2710,7 +2705,7 @@ impl FileManagerApp {
             attach_drag_source(el, entry, cx)
         };
         if entry.is_dir() {
-            attach_drop_target(el, p, cx, DropTarget::Folder(entry.path.clone()))
+            attach_drop_target(el, p, DropTarget::Folder(entry.path.clone()))
         } else {
             el
         }
@@ -2869,7 +2864,7 @@ impl FileManagerApp {
                             .group_hover(group, |s| s.text_color(rgb(p.text))),
                     ),
             );
-        attach_drop_target(el, p, cx, DropTarget::Folder(tab.path.clone()))
+        attach_drop_target(el, p, DropTarget::Folder(tab.path.clone()))
     }
 
     fn render_window_controls(&self, maximized: bool, cx: &AppCx) -> Div {
@@ -3148,7 +3143,7 @@ impl FileManagerApp {
             if !label.is_empty() {
                 crumb = crumb.child(div().whitespace_nowrap().child(label));
             }
-            let crumb = attach_drop_target(crumb, p, cx, DropTarget::Folder(crumb_path));
+            let crumb = attach_drop_target(crumb, p, DropTarget::Folder(crumb_path));
             out.push(crumb.into_any_element());
         }
         out
@@ -3387,7 +3382,7 @@ impl FileManagerApp {
                     )
                     .child(icon(place.icon, 16., icon_color));
                 let row = match place_drop_target(place) {
-                    Some(target) => attach_drop_target(row, p, cx, target),
+                    Some(target) => attach_drop_target(row, p, target),
                     None => row,
                 };
                 children.push(row.into_any_element());
@@ -3465,7 +3460,7 @@ impl FileManagerApp {
                 );
             }
             let row = match place_drop_target(place) {
-                Some(target) => attach_drop_target(row, p, cx, target),
+                Some(target) => attach_drop_target(row, p, target),
                 None => row,
             };
             children.push(row.into_any_element());

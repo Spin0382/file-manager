@@ -8944,7 +8944,7 @@ mod tests {
         assert!(can_drop_to_trash(&[PathBuf::from("/usr/bin/env")]));
         assert!(!can_drop_to_trash(&[]));
         let trash = places::trash_dir();
-        assert!(!can_drop_to_trash(&[trash.clone()]));
+        assert!(!can_drop_to_trash(std::slice::from_ref(&trash)));
         assert!(!can_drop_to_trash(&[trash.join("archivo.txt")]));
     }
 }
