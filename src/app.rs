@@ -10,10 +10,11 @@ use crate::theme::{self, Palette, ThemeMode};
 use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -305,6 +306,231 @@ fn to_bgra(mut rgba: image::RgbaImage) -> image::RgbaImage {
 }
 
 pub const ROW_HEIGHT: f32 = 28.0;
+
+const MARQUEE_EDGE: f32 = 24.0;
+const MARQUEE_MIN_SPEED: f32 = 2.0;
+const MARQUEE_MAX_SPEED: f32 = 16.0;
+const MARQUEE_DRAG_THRESHOLD: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RectF {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl RectF {
+    pub(crate) fn from_points(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
+        Self {
+            left: x0.min(x1),
+            top: y0.min(y1),
+            right: x0.max(x1),
+            bottom: y0.max(y1),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+
+    pub(crate) fn clamp_to(&self, width: f32, height: f32) -> Self {
+        let width = width.max(0.0);
+        let height = height.max(0.0);
+        Self {
+            left: self.left.clamp(0.0, width),
+            top: self.top.clamp(0.0, height),
+            right: self.right.clamp(0.0, width),
+            bottom: self.bottom.clamp(0.0, height),
+        }
+    }
+
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListMetrics {
+    pub view_mode: ViewMode,
+    pub columns: usize,
+    pub cell_w: f32,
+    pub row_h: f32,
+    pub offset: f32,
+    pub count: usize,
+}
+
+impl ListMetrics {
+    pub(crate) fn item_rect(&self, ix: usize) -> RectF {
+        if self.view_mode.is_icons() {
+            let columns = self.columns.max(1);
+            let row = ix / columns;
+            let col = ix % columns;
+            let left = col as f32 * self.cell_w;
+            let top = row as f32 * self.row_h - self.offset;
+            RectF {
+                left,
+                top,
+                right: left + self.cell_w,
+                bottom: top + self.row_h,
+            }
+        } else {
+            let top = ix as f32 * self.row_h - self.offset;
+            RectF {
+                left: 0.0,
+                top,
+                right: self.cell_w,
+                bottom: top + self.row_h,
+            }
+        }
+    }
+
+    pub(crate) fn hit_indices(&self, rect: &RectF) -> Vec<usize> {
+        if rect.is_empty()
+            || self.count == 0
+            || self.row_h <= 0.0
+            || self.cell_w <= 0.0
+            || self.columns == 0
+        {
+            return Vec::new();
+        }
+        let content_top = rect.top + self.offset;
+        let content_bottom = rect.bottom + self.offset;
+        if content_bottom <= 0.0 {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        if self.view_mode.is_icons() {
+            let columns = self.columns;
+            let first_row = (content_top.max(0.0) / self.row_h).floor() as usize;
+            let last_row =
+                ((content_bottom / self.row_h).ceil() as usize).min(self.count.div_ceil(columns));
+            let first_col = (rect.left.max(0.0) / self.cell_w).floor() as usize;
+            let last_col = ((rect.right.max(0.0) / self.cell_w).ceil() as usize).min(columns);
+            for row in first_row..last_row {
+                for col in first_col..last_col {
+                    let ix = row * columns + col;
+                    if ix >= self.count {
+                        break;
+                    }
+                    if self.item_rect(ix).intersects(rect) {
+                        hits.push(ix);
+                    }
+                }
+            }
+        } else {
+            let first = (content_top.max(0.0) / self.row_h).floor() as usize;
+            let last = ((content_bottom / self.row_h).ceil() as usize).min(self.count);
+            for ix in first..last {
+                if self.item_rect(ix).intersects(rect) {
+                    hits.push(ix);
+                }
+            }
+        }
+        hits
+    }
+}
+
+pub(crate) fn apply_marquee_selection(
+    current: &mut HashSet<PathBuf>,
+    hits: Vec<PathBuf>,
+    base: Option<&HashSet<PathBuf>>,
+) -> bool {
+    let mut next = HashSet::with_capacity(hits.len() + base.map_or(0, HashSet::len));
+    if let Some(base) = base {
+        next.extend(base.iter().cloned());
+    }
+    next.extend(hits);
+    if *current == next {
+        false
+    } else {
+        *current = next;
+        true
+    }
+}
+
+pub(crate) fn can_drop_paths(paths: &[PathBuf], dest: &Path, copy: bool) -> bool {
+    if paths.is_empty() || !dest.is_dir() {
+        return false;
+    }
+    if paths.iter().any(|src| dest == src || dest.starts_with(src)) {
+        return false;
+    }
+    if !copy && paths.iter().all(|src| src.parent() == Some(dest)) {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn can_drop_to_trash(paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let trash = normalize_path(&places::trash_dir());
+    !paths.iter().any(|src| {
+        let src = normalize_path(src);
+        src.starts_with(&trash) || trash.starts_with(&src)
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DropTarget {
+    Folder(PathBuf),
+    Trash,
+}
+
+pub(crate) fn drop_target_allows(paths: &[PathBuf], target: &DropTarget, copy: bool) -> bool {
+    match target {
+        DropTarget::Folder(dest) => can_drop_paths(paths, dest, copy),
+        DropTarget::Trash => can_drop_to_trash(paths),
+    }
+}
+
+pub(crate) struct FileDrag {
+    pub pressed: PathBuf,
+    pub app: WeakEntity<FileManagerApp>,
+    pub paths: Rc<OnceCell<Vec<PathBuf>>>,
+}
+
+impl FileDrag {
+    pub(crate) fn new(pressed: PathBuf, app: WeakEntity<FileManagerApp>) -> Self {
+        Self {
+            pressed,
+            app,
+            paths: Rc::new(OnceCell::new()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DragPreviewInfo {
+    pub name: Option<String>,
+    pub count: usize,
+    pub icon: &'static str,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MarqueeState {
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub moved: bool,
+    pub additive: bool,
+    pub base: Option<HashSet<PathBuf>>,
+    pub base_focus: Option<usize>,
+    pub base_anchor: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingClick {
+    path: PathBuf,
+    visible_ix: usize,
+}
 
 fn scroll_to_index(tab: &mut Tab, index: usize) {
     tab.pending_reveal.set(Some(index));
@@ -1676,6 +1902,8 @@ pub struct FileManagerApp {
     pub favorites: Vec<PathBuf>,
     pub address_anchor: Option<MenuAnchor>,
     pub address_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) marquee: Rc<RefCell<Option<MarqueeState>>>,
+    pending_click: Option<PendingClick>,
     undo_stack: Vec<UndoAction>,
     redo_stack: Vec<UndoAction>,
     closed_tabs: Vec<PathBuf>,
@@ -2253,6 +2481,8 @@ impl FileManagerApp {
             favorites,
             address_anchor: None,
             address_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            marquee: Rc::new(RefCell::new(None)),
+            pending_click: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             closed_tabs: Vec::new(),
@@ -2379,6 +2609,9 @@ impl FileManagerApp {
     }
 
     pub(crate) fn finish_load(&mut self, tab_ix: usize) {
+        if tab_ix == self.active {
+            self.marquee.borrow_mut().take();
+        }
         let icon_row_h = self.cell_size_for(self.tabs[tab_ix].view_mode).1;
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
@@ -2474,8 +2707,11 @@ impl FileManagerApp {
     }
 
     fn load_tab_inner(&mut self, tab_ix: usize, use_cache: bool, cx: &mut Context<Self>) {
-        if let Some(path) = self.tabs.get(tab_ix).map(|tab| tab.path.clone()) {
-            self.sync_thumbs_dir(&path, cx);
+        if tab_ix == self.active {
+            self.reset_pointer_state();
+            if let Some(path) = self.tabs.get(tab_ix).map(|tab| tab.path.clone()) {
+                self.sync_thumbs_dir(&path, cx);
+            }
         }
         let searching = self
             .tabs
@@ -2603,13 +2839,31 @@ impl FileManagerApp {
                 .background_spawn(async move { fs::list_dir(&path) })
                 .await;
             this.update(cx, |app, cx| {
-                let Some(tab) = app.tabs.get_mut(tab_ix) else {
-                    return;
+                let refresh_results = {
+                    let Some(tab) = app.tabs.get_mut(tab_ix) else {
+                        return;
+                    };
+                    let mut refresh_results = false;
+                    if tab.searching
+                        && let Ok(entries) = result
+                    {
+                        let query = tab.filter.trim().to_string();
+                        if tab.search_scope == SearchScope::CurrentFolder && !query.is_empty() {
+                            let location = tab.path.to_string_lossy().into_owned();
+                            tab.entries = search::filter_entries(
+                                &entries,
+                                &query,
+                                tab.show_hidden,
+                                &location,
+                            );
+                            refresh_results = true;
+                        }
+                        tab.folder_entries = Some(entries);
+                    }
+                    refresh_results
                 };
-                if tab.searching
-                    && let Ok(entries) = result
-                {
-                    tab.folder_entries = Some(entries);
+                if refresh_results {
+                    app.finish_load(tab_ix);
                 }
                 cx.notify();
             })
@@ -2619,6 +2873,7 @@ impl FileManagerApp {
     }
 
     pub(crate) fn reload_active(&mut self, cx: &mut Context<Self>) {
+        self.reset_pointer_state();
         self.rebuild_places_fast();
         let active = self.active;
         self.load_tab_force(active, cx);
@@ -2639,6 +2894,7 @@ impl FileManagerApp {
     }
 
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.reset_pointer_state();
         self.rebuild_places_fast();
         let active = self.active;
         self.load_tab_force(active, cx);
@@ -2647,6 +2903,9 @@ impl FileManagerApp {
     }
 
     pub(crate) fn start_search(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        if tab_ix == self.active {
+            self.marquee.borrow_mut().take();
+        }
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
         };
@@ -2808,6 +3067,7 @@ impl FileManagerApp {
     }
 
     pub(crate) fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.marquee.borrow_mut().take();
         let active = self.active;
         let Some(tab) = self.tabs.get_mut(active) else {
             return;
@@ -2963,6 +3223,7 @@ impl FileManagerApp {
         cx: &mut Context<Self>,
     ) {
         self.finish_rename(cx);
+        self.reset_pointer_state();
         let raw = path.to_string_lossy().into_owned();
         let expanded = if raw == "~"
             || raw.starts_with("~/")
@@ -3048,6 +3309,7 @@ impl FileManagerApp {
 
     fn history_step(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_pointer_state();
         self.save_history_state();
         let target = {
             let tab = self.tab_mut();
@@ -3820,6 +4082,7 @@ impl FileManagerApp {
 
     pub(crate) fn select_none(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         let tab = self.tab_mut();
         tab.selected.clear();
         tab.anchor = None;
@@ -3830,6 +4093,7 @@ impl FileManagerApp {
 
     pub(crate) fn invert_selection(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         let tab = self.tab_mut();
         let visible: Vec<PathBuf> = tab
             .visible
@@ -3918,6 +4182,82 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    pub(crate) fn drag_paths(&self, pressed: &Path) -> Vec<PathBuf> {
+        let tab = self.tab();
+        if tab.selected.contains(pressed) {
+            let selected = self.selected_paths();
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+        vec![pressed.to_path_buf()]
+    }
+
+    pub(crate) fn drag_preview_info(&self, pressed: &Path) -> DragPreviewInfo {
+        let paths = self.drag_paths(pressed);
+        let count = paths.len();
+        let tab = self.tab();
+        if count <= 1 {
+            if let Some(entry) = tab.entries.iter().find(|entry| entry.path == pressed) {
+                return DragPreviewInfo {
+                    name: Some(entry.name.clone()),
+                    count: 1,
+                    icon: fs::file_icon(entry),
+                    is_dir: entry.is_dir(),
+                };
+            }
+            let is_dir = pressed.is_dir();
+            let ext = pressed
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            return DragPreviewInfo {
+                name: pressed
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string),
+                count: 1,
+                icon: fs::file_icon_name(is_dir, false, &ext),
+                is_dir,
+            };
+        }
+        DragPreviewInfo {
+            name: None,
+            count,
+            icon: "folder",
+            is_dir: true,
+        }
+    }
+
+    pub(crate) fn drop_drag(
+        &mut self,
+        drag: &FileDrag,
+        target: DropTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
+        self.pending_click = None;
+        let mods = window.modifiers();
+        let copy = mods.control && !mods.shift;
+        let paths = self.drag_paths(&drag.pressed);
+        let normalized: Vec<PathBuf> = paths.iter().map(|path| normalize_path(path)).collect();
+        let allowed = match &target {
+            DropTarget::Folder(dest) => {
+                drop_target_allows(&normalized, &DropTarget::Folder(normalize_path(dest)), copy)
+            }
+            DropTarget::Trash => drop_target_allows(&normalized, &target, copy),
+        };
+        if !allowed {
+            return;
+        }
+        match target {
+            DropTarget::Trash => self.trash_paths(paths, cx),
+            DropTarget::Folder(dest) => self.start_transfer(paths, dest, !copy, cx),
+        }
+    }
+
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         if self.clipboard.is_none()
@@ -3943,9 +4283,20 @@ impl FileManagerApp {
         let cut = clip.cut;
         let paths = clip.paths;
         self.menus.clear();
+        self.start_transfer(paths, dest, cut, cx);
+    }
+
+    fn start_transfer(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let dest = normalize_path(&dest);
         let mut conflicts = Vec::new();
         for src in &paths {
-            if cut && src.parent() == Some(dest.as_path()) {
+            if cut && normalize_path(src).parent() == Some(dest.as_path()) {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(src) else {
@@ -3975,6 +4326,7 @@ impl FileManagerApp {
                 decisions: vec![None; count],
                 apply_all: false,
             });
+            self.status = None;
             cx.notify();
             return;
         }
@@ -4042,6 +4394,7 @@ impl FileManagerApp {
         self.menus.clear();
         cx.notify();
         let paths_bg = paths.clone();
+        let dest_bg = dest.clone();
         cx.spawn(async move |this, cx| {
             let report = cx
                 .background_spawn(async move {
@@ -4054,7 +4407,7 @@ impl FileManagerApp {
                             .unwrap_or(ops::ConflictPolicy::KeepBoth);
                         let report = ops::copy_into_with_policy(
                             std::slice::from_ref(src),
-                            &dest,
+                            &dest_bg,
                             cut,
                             policy,
                         );
@@ -4067,7 +4420,7 @@ impl FileManagerApp {
                 })
                 .await;
             this.update(cx, |app, cx| {
-                app.finish_paste(report, cut, paths, cx);
+                app.finish_paste(report, cut, paths, dest, cx);
             })
             .ok();
         })
@@ -4079,6 +4432,7 @@ impl FileManagerApp {
         report: ops::CopyReport,
         cut: bool,
         paths: Vec<PathBuf>,
+        dest: PathBuf,
         cx: &mut Context<Self>,
     ) {
         if cut && !report.moved.is_empty() {
@@ -4086,7 +4440,11 @@ impl FileManagerApp {
                 pairs: report.moved.clone(),
             });
         }
-        if cut {
+        let clipboard_matches = self
+            .clipboard
+            .as_ref()
+            .is_some_and(|clip| clip.cut && clip.paths == paths);
+        if cut && clipboard_matches {
             if report.errors.is_empty() {
                 self.clipboard = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
@@ -4104,20 +4462,30 @@ impl FileManagerApp {
             }
         }
         self.status = errors_status(&report.errors);
+        self.reload_tabs_for_dest(&dest, cx);
         let active = self.active;
         self.load_tab_force(active, cx);
         cx.notify();
     }
 
-    pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
-        self.finish_rename(cx);
-        let paths = self.selected_paths();
-        if paths.is_empty() {
-            return;
+    fn reload_tabs_for_dest(&mut self, dest: &Path, cx: &mut Context<Self>) {
+        let dest = normalize_path(dest);
+        let active = self.active;
+        let targets: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, tab)| {
+                (ix != active && normalize_path(&tab.path) == dest).then_some(ix)
+            })
+            .collect();
+        for ix in targets {
+            self.load_tab_force(ix, cx);
         }
-        let in_trash = self.tab().path.starts_with(places::trash_dir());
-        if in_trash {
-            self.request_delete_permanent(cx);
+    }
+
+    fn trash_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
             return;
         }
         self.status = Some("Eliminando…".into());
@@ -4135,6 +4503,8 @@ impl FileManagerApp {
                     }
                     Err(error) => app.status = Some(format!("Error: {error}")),
                 }
+                let trash = places::trash_dir();
+                app.reload_tabs_for_dest(&trash, cx);
                 let active = app.active;
                 app.load_tab_force(active, cx);
                 cx.notify();
@@ -4142,6 +4512,20 @@ impl FileManagerApp {
             .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let in_trash = self.tab().path.starts_with(places::trash_dir());
+        if in_trash {
+            self.request_delete_permanent(cx);
+            return;
+        }
+        self.trash_paths(paths, cx);
     }
 
     pub(crate) fn restore_selection(&mut self, cx: &mut Context<Self>) {
@@ -4213,6 +4597,7 @@ impl FileManagerApp {
 
     pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         let tab = self.tab_mut();
         let selected: HashSet<PathBuf> = tab
             .visible
@@ -4229,6 +4614,7 @@ impl FileManagerApp {
 
     pub(crate) fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         let tab = self.tab_mut();
         if tab.sort_key == key {
             tab.sort_asc = !tab.sort_asc;
@@ -4247,6 +4633,7 @@ impl FileManagerApp {
 
     pub(crate) fn set_sort(&mut self, key: SortKey, asc: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         let tab = self.tab_mut();
         tab.sort_key = key;
         tab.sort_asc = asc;
@@ -4266,6 +4653,7 @@ impl FileManagerApp {
 
     pub(crate) fn set_folders_first(&mut self, value: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         self.settings.folders_first = value;
         save_settings(&self.settings);
         {
@@ -4284,6 +4672,7 @@ impl FileManagerApp {
 
     pub(crate) fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_pointer_state();
         self.settings.default_view = mode;
         save_settings(&self.settings);
         self.tab_mut().view_mode = mode;
@@ -4320,6 +4709,7 @@ impl FileManagerApp {
 
     pub(crate) fn set_show_hidden(&mut self, value: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.marquee.borrow_mut().take();
         self.settings.show_hidden = value;
         save_settings(&self.settings);
         self.tab_mut().show_hidden = value;
@@ -4678,6 +5068,7 @@ impl FileManagerApp {
             return;
         }
         self.finish_rename(cx);
+        self.reset_pointer_state();
         self.active = ix;
         self.menus.clear();
         self.search_active = false;
@@ -4706,6 +5097,7 @@ impl FileManagerApp {
 
     pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_pointer_state();
         let mut tab = Tab::new(places::home_dir());
         self.copy_view_settings(&mut tab);
         self.apply_settings_to_tab(&mut tab);
@@ -4723,6 +5115,7 @@ impl FileManagerApp {
 
     pub(crate) fn open_in_new_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_pointer_state();
         let (dir, select) = if path.is_dir() {
             (path, None)
         } else {
@@ -4781,6 +5174,7 @@ impl FileManagerApp {
             return;
         };
         self.finish_rename(cx);
+        self.reset_pointer_state();
         let mut tab = Tab::new(path);
         self.copy_view_settings(&mut tab);
         self.tabs.insert(ix + 1, tab);
@@ -4800,6 +5194,7 @@ impl FileManagerApp {
             return;
         }
         self.finish_rename(cx);
+        self.reset_pointer_state();
         let keep = self.tabs.remove(ix);
         for tab in self.tabs.drain(..) {
             self.closed_tabs.push(tab.path.clone());
@@ -4819,6 +5214,7 @@ impl FileManagerApp {
             return;
         }
         self.finish_rename(cx);
+        self.reset_pointer_state();
         let removed: Vec<Tab> = self.tabs.drain(ix + 1..).collect();
         for tab in removed {
             self.closed_tabs.push(tab.path.clone());
@@ -4845,6 +5241,7 @@ impl FileManagerApp {
 
     pub(crate) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_pointer_state();
         if self.tabs.len() <= 1 {
             window.remove_window();
             return;
@@ -4874,6 +5271,7 @@ impl FileManagerApp {
     pub(crate) fn next_tab(&mut self, cx: &mut Context<Self>) {
         if self.tabs.len() > 1 {
             self.finish_rename(cx);
+            self.reset_pointer_state();
             self.active = (self.active + 1) % self.tabs.len();
             self.menus.clear();
             self.search_active = false;
@@ -4889,6 +5287,7 @@ impl FileManagerApp {
     pub(crate) fn prev_tab(&mut self, cx: &mut Context<Self>) {
         if self.tabs.len() > 1 {
             self.finish_rename(cx);
+            self.reset_pointer_state();
             self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
             self.menus.clear();
             self.search_active = false;
@@ -5264,6 +5663,7 @@ impl FileManagerApp {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
+        self.reset_pointer_state();
         self.cancel_path_edit(cx);
         self.blur_search(cx);
         let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
@@ -5299,34 +5699,42 @@ impl FileManagerApp {
             self.open_path(&path, cx);
             return;
         }
-        let tab = self.tab_mut();
-        if event.modifiers.shift {
-            let anchor = tab.anchor.unwrap_or(visible_ix);
-            let (start, end) = if anchor <= visible_ix {
-                (anchor, visible_ix)
-            } else {
-                (visible_ix, anchor)
-            };
-            let mut selected = HashSet::new();
-            for i in start..=end {
-                if let Some(&ei) = tab.visible.get(i) {
-                    selected.insert(tab.entries[ei].path.clone());
+        let keep_for_drag = {
+            let tab = self.tab_mut();
+            if event.modifiers.shift {
+                let anchor = tab.anchor.unwrap_or(visible_ix);
+                let (start, end) = if anchor <= visible_ix {
+                    (anchor, visible_ix)
+                } else {
+                    (visible_ix, anchor)
+                };
+                let mut selected = HashSet::new();
+                for i in start..=end {
+                    if let Some(&ei) = tab.visible.get(i) {
+                        selected.insert(tab.entries[ei].path.clone());
+                    }
                 }
-            }
-            tab.selected = selected;
-            tab.focus = Some(visible_ix);
-        } else if event.modifiers.control {
-            if !tab.selected.remove(&path) {
+                tab.selected = selected;
+                tab.focus = Some(visible_ix);
+                false
+            } else if event.modifiers.control {
+                if !tab.selected.remove(&path) {
+                    tab.selected.insert(path.clone());
+                }
+                tab.anchor = Some(visible_ix);
+                tab.focus = Some(visible_ix);
+                false
+            } else if tab.selected.contains(&path) && tab.selected.len() > 1 {
+                true
+            } else {
+                tab.selected.clear();
                 tab.selected.insert(path.clone());
+                tab.anchor = Some(visible_ix);
+                tab.focus = Some(visible_ix);
+                false
             }
-            tab.anchor = Some(visible_ix);
-            tab.focus = Some(visible_ix);
-        } else {
-            tab.selected.clear();
-            tab.selected.insert(path);
-            tab.anchor = Some(visible_ix);
-            tab.focus = Some(visible_ix);
-        }
+        };
+        self.pending_click = keep_for_drag.then_some(PendingClick { path, visible_ix });
         self.menus.clear();
         cx.notify();
     }
@@ -5335,8 +5743,14 @@ impl FileManagerApp {
         self.finish_rename(cx);
         self.cancel_path_edit(cx);
         self.blur_search(cx);
+        self.reset_pointer_state();
         if event.button == MouseButton::Right {
             self.open_context_menu(event.position, None, cx);
+            return;
+        }
+        if event.modifiers.control || event.modifiers.shift {
+            self.menus.clear();
+            cx.notify();
             return;
         }
         let tab = self.tab_mut();
@@ -5344,6 +5758,262 @@ impl FileManagerApp {
         tab.anchor = None;
         tab.focus = None;
         self.menus.clear();
+        cx.notify();
+    }
+
+    fn reset_pointer_state(&mut self) {
+        self.marquee.borrow_mut().take();
+        self.pending_click = None;
+    }
+
+    pub(crate) fn clear_pending_click(&mut self) {
+        self.pending_click = None;
+    }
+
+    pub(crate) fn finish_pending_click(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_click.take() else {
+            return;
+        };
+        let tab = self.tab_mut();
+        if tab.selected.len() <= 1 || !tab.selected.contains(&pending.path) {
+            return;
+        }
+        let ix = if tab
+            .visible
+            .get(pending.visible_ix)
+            .and_then(|&entry_ix| tab.entries.get(entry_ix))
+            .is_some_and(|entry| entry.path == pending.path)
+        {
+            Some(pending.visible_ix)
+        } else {
+            tab.visible.iter().position(|&entry_ix| {
+                tab.entries
+                    .get(entry_ix)
+                    .is_some_and(|entry| entry.path == pending.path)
+            })
+        };
+        let Some(ix) = ix else {
+            return;
+        };
+        tab.selected.clear();
+        tab.selected.insert(pending.path);
+        tab.anchor = Some(ix);
+        tab.focus = Some(ix);
+        self.menus.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_marquee(&mut self, event: &MouseDownEvent) {
+        let additive = event.modifiers.control || event.modifiers.shift;
+        let (base, base_focus, base_anchor) = {
+            let tab = self.tab();
+            (
+                additive.then(|| tab.selected.clone()),
+                tab.focus,
+                tab.anchor,
+            )
+        };
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        *self.marquee.borrow_mut() = Some(MarqueeState {
+            start_x: x,
+            start_y: y,
+            cur_x: x,
+            cur_y: y,
+            moved: false,
+            additive,
+            base,
+            base_focus,
+            base_anchor,
+        });
+        self.pending_click = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn marquee_scroll_at(
+        &self,
+        y: f32,
+        top: f32,
+        height: f32,
+        offset: f32,
+        row_h: f32,
+        count: usize,
+        columns: usize,
+        view_mode: ViewMode,
+    ) -> Option<(i8, f32)> {
+        if height <= 0.0 || row_h <= 0.0 || count == 0 {
+            return None;
+        }
+        let total_rows = if view_mode.is_icons() {
+            count.div_ceil(columns.max(1))
+        } else {
+            count
+        };
+        let max_offset = (total_rows as f32 * row_h - height).max(0.0);
+        if max_offset <= 0.0 {
+            return None;
+        }
+        let bottom = top + height;
+        let speed_for = |depth: f32| {
+            (MARQUEE_MIN_SPEED
+                + (depth / MARQUEE_EDGE).clamp(0.0, 1.0) * (MARQUEE_MAX_SPEED - MARQUEE_MIN_SPEED))
+                .clamp(MARQUEE_MIN_SPEED, MARQUEE_MAX_SPEED)
+        };
+        if y < top + MARQUEE_EDGE {
+            if offset <= 0.5 {
+                return None;
+            }
+            let depth = (top + MARQUEE_EDGE - y).clamp(0.0, MARQUEE_EDGE);
+            Some((-1, speed_for(depth)))
+        } else if y > bottom - MARQUEE_EDGE {
+            if offset >= max_offset - 0.5 {
+                return None;
+            }
+            let depth = (y - (bottom - MARQUEE_EDGE)).clamp(0.0, MARQUEE_EDGE);
+            Some((1, speed_for(depth)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn update_marquee(
+        &mut self,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<(i8, f32)> {
+        let (start_x, start_y, additive, base, base_focus, base_anchor, moved) = {
+            let mut guard = self.marquee.borrow_mut();
+            let state = guard.as_mut()?;
+            state.cur_x = x;
+            state.cur_y = y;
+            state.moved = state.moved
+                || (x - state.start_x).abs() > MARQUEE_DRAG_THRESHOLD
+                || (y - state.start_y).abs() > MARQUEE_DRAG_THRESHOLD;
+            (
+                state.start_x,
+                state.start_y,
+                state.additive,
+                state.base.clone(),
+                state.base_focus,
+                state.base_anchor,
+                state.moved,
+            )
+        };
+        if !moved {
+            return None;
+        }
+        let list = self.tab().list.clone();
+        let vp = list.viewport_bounds();
+        let left = f32::from(vp.origin.x);
+        let top = f32::from(vp.origin.y);
+        let width = f32::from(vp.size.width).max(0.0);
+        let height = f32::from(vp.size.height).max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let view_mode = self.tab().view_mode;
+        let columns = self.columns_for(view_mode, width).max(1);
+        let (_, row_h) = self.cell_size_for(view_mode);
+        let cell_w = if view_mode.is_icons() {
+            width / columns as f32
+        } else {
+            width
+        };
+        let offset = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+        let count = self.tab().visible.len();
+        let scroll =
+            self.marquee_scroll_at(y, top, height, offset, row_h, count, columns, view_mode);
+        let rect = RectF::from_points(start_x - left, start_y - top, x - left, y - top)
+            .clamp_to(width, height);
+        let metrics = ListMetrics {
+            view_mode,
+            columns,
+            cell_w,
+            row_h,
+            offset,
+            count,
+        };
+        let hit_ixs = metrics.hit_indices(&rect);
+        let tab = self.tab_mut();
+        let mut hits = Vec::with_capacity(hit_ixs.len());
+        for &ix in &hit_ixs {
+            if let Some(&entry_ix) = tab.visible.get(ix) {
+                hits.push(tab.entries[entry_ix].path.clone());
+            }
+        }
+        let mut changed = apply_marquee_selection(
+            &mut tab.selected,
+            hits,
+            if additive { base.as_ref() } else { None },
+        );
+        if let Some(&first) = hit_ixs.first() {
+            if tab.focus != Some(first) || tab.anchor != Some(first) {
+                tab.focus = Some(first);
+                tab.anchor = Some(first);
+                changed = true;
+            }
+        } else if additive {
+            if tab.focus != base_focus || tab.anchor != base_anchor {
+                tab.focus = base_focus;
+                tab.anchor = base_anchor;
+                changed = true;
+            }
+        } else if tab.focus.is_some() || tab.anchor.is_some() {
+            tab.focus = None;
+            tab.anchor = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        scroll
+    }
+
+    pub(crate) fn auto_scroll_marquee(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((x, y)) = self
+            .marquee
+            .borrow()
+            .as_ref()
+            .map(|state| (state.cur_x, state.cur_y))
+        else {
+            return false;
+        };
+        let Some((dir, speed)) = self.update_marquee(x, y, cx) else {
+            return false;
+        };
+        let list = self.tab().list.clone();
+        let vp = list.viewport_bounds();
+        let width = f32::from(vp.size.width).max(0.0);
+        let height = f32::from(vp.size.height).max(0.0);
+        let view_mode = self.tab().view_mode;
+        let columns = self.columns_for(view_mode, width).max(1);
+        let (_, row_h) = self.cell_size_for(view_mode);
+        let count = self.tab().visible.len();
+        let total_rows = if view_mode.is_icons() {
+            count.div_ceil(columns)
+        } else {
+            count
+        };
+        let max_offset = (total_rows as f32 * row_h - height).max(0.0);
+        let offset = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+        let target = (offset + dir as f32 * speed).clamp(0.0, max_offset);
+        let delta = target - offset;
+        if delta.abs() < 0.01 {
+            return false;
+        }
+        list.scroll_by(px(delta));
+        self.update_marquee(x, y, cx);
+        true
+    }
+
+    pub(crate) fn finish_marquee(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if self.marquee.borrow().is_none() {
+            return;
+        }
+        self.update_marquee(x, y, cx);
+        self.marquee.borrow_mut().take();
+        self.pending_click = None;
         cx.notify();
     }
 
@@ -7487,6 +8157,7 @@ impl FileManagerApp {
             "escape" => {
                 self.type_ahead.clear();
                 self.type_ahead_at = None;
+                self.reset_pointer_state();
                 if !self.menus.is_empty() {
                     self.menus.clear();
                 } else if !self.tab().filter.is_empty() {
@@ -8209,5 +8880,173 @@ mod tests {
         assert_eq!(clamp_sidebar_width(500.0), 360.0);
         assert_eq!(clamp_sidebar_width(f32::NAN), 240.0);
         assert_eq!(clamp_sidebar_width(200.0), 200.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn rect_geometry_normalizes_clamps_and_intersects() {
+        let rect = RectF::from_points(30.0, 40.0, 10.0, 20.0);
+        assert_eq!(
+            rect,
+            RectF {
+                left: 10.0,
+                top: 20.0,
+                right: 30.0,
+                bottom: 40.0,
+            }
+        );
+        assert!(!rect.is_empty());
+        assert!(RectF::from_points(5.0, 5.0, 5.0, 9.0).is_empty());
+        let clamped = RectF::from_points(-10.0, -5.0, 150.0, 90.0).clamp_to(100.0, 80.0);
+        assert_eq!(
+            clamped,
+            RectF {
+                left: 0.0,
+                top: 0.0,
+                right: 100.0,
+                bottom: 80.0,
+            }
+        );
+        let item = RectF {
+            left: 0.0,
+            top: 0.0,
+            right: 50.0,
+            bottom: 50.0,
+        };
+        assert!(rect.intersects(&item));
+        assert!(!rect.intersects(&RectF {
+            left: 30.0,
+            top: 20.0,
+            right: 60.0,
+            bottom: 40.0,
+        }));
+    }
+
+    #[::core::prelude::v1::test]
+    fn marquee_hits_icon_grid_cells_and_respects_scroll() {
+        let icons = ListMetrics {
+            view_mode: ViewMode::LargeIcons,
+            columns: 4,
+            cell_w: 100.0,
+            row_h: 120.0,
+            offset: 0.0,
+            count: 10,
+        };
+        let rect = RectF::from_points(90.0, 110.0, 190.0, 130.0);
+        assert_eq!(icons.hit_indices(&rect), vec![0, 1, 4, 5]);
+        let scrolled = ListMetrics {
+            offset: 120.0,
+            ..icons
+        };
+        let top_left = RectF::from_points(0.0, 0.0, 50.0, 20.0);
+        assert_eq!(scrolled.hit_indices(&top_left), vec![4]);
+        assert_eq!(
+            scrolled.hit_indices(&RectF::from_points(0.0, 0.0, 50.0, 0.0)),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn marquee_hits_full_width_rows_in_list_and_details() {
+        let rows = ListMetrics {
+            view_mode: ViewMode::Details,
+            columns: 1,
+            cell_w: 600.0,
+            row_h: 28.0,
+            offset: 28.0,
+            count: 5,
+        };
+        let rect = RectF::from_points(10.0, 30.0, 100.0, 60.0);
+        assert_eq!(rows.hit_indices(&rect), vec![2, 3]);
+        let list_rows = ListMetrics {
+            view_mode: ViewMode::List,
+            ..rows
+        };
+        assert_eq!(list_rows.hit_indices(&rect), vec![2, 3]);
+        let below = RectF::from_points(0.0, 120.0, 600.0, 130.0);
+        assert_eq!(rows.hit_indices(&below), Vec::<usize>::new());
+        let row_one = RectF::from_points(550.0, 1.0, 590.0, 5.0);
+        assert_eq!(rows.hit_indices(&row_one), vec![1]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn marquee_selection_replaces_or_adds_to_base() {
+        let base: HashSet<PathBuf> = [PathBuf::from("/a")].into_iter().collect();
+        let hits = vec![PathBuf::from("/b"), PathBuf::from("/c")];
+        let mut selected = base.clone();
+        assert!(apply_marquee_selection(&mut selected, hits.clone(), None));
+        let expected: HashSet<PathBuf> = [PathBuf::from("/b"), PathBuf::from("/c")]
+            .into_iter()
+            .collect();
+        assert_eq!(selected, expected);
+        assert!(!apply_marquee_selection(&mut selected, hits.clone(), None));
+        assert!(apply_marquee_selection(
+            &mut selected,
+            hits.clone(),
+            Some(&base)
+        ));
+        let expected: HashSet<PathBuf> = [
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(selected, expected);
+        assert!(apply_marquee_selection(
+            &mut selected,
+            Vec::new(),
+            Some(&base)
+        ));
+        assert_eq!(selected, base);
+    }
+
+    #[::core::prelude::v1::test]
+    fn drop_validation_rejects_self_descendants_and_same_parent_moves() {
+        assert!(!can_drop_paths(&[], Path::new("/tmp"), false));
+        assert!(!can_drop_paths(
+            &[PathBuf::from("/tmp/a")],
+            Path::new("/tmp"),
+            false
+        ));
+        assert!(can_drop_paths(
+            &[PathBuf::from("/tmp/a")],
+            Path::new("/tmp"),
+            true
+        ));
+        assert!(can_drop_paths(
+            &[PathBuf::from("/tmp/a")],
+            Path::new("/"),
+            false
+        ));
+        assert!(!can_drop_paths(
+            &[PathBuf::from("/usr")],
+            Path::new("/usr/bin"),
+            false
+        ));
+        assert!(!can_drop_paths(
+            &[PathBuf::from("/usr")],
+            Path::new("/usr/bin"),
+            true
+        ));
+        assert!(!can_drop_paths(
+            &[PathBuf::from("/usr/bin")],
+            Path::new("/usr/bin"),
+            false
+        ));
+        assert!(can_drop_paths(
+            &[PathBuf::from("/usr/bin/env")],
+            Path::new("/tmp"),
+            false
+        ));
+        assert!(!can_drop_paths(
+            &[PathBuf::from("/usr/bin/env")],
+            Path::new("/usr/bin/env"),
+            false
+        ));
+        assert!(can_drop_to_trash(&[PathBuf::from("/usr/bin/env")]));
+        assert!(!can_drop_to_trash(&[]));
+        let trash = places::trash_dir();
+        assert!(!can_drop_to_trash(std::slice::from_ref(&trash)));
+        assert!(!can_drop_to_trash(&[trash.join("archivo.txt")]));
     }
 }
