@@ -1,8 +1,8 @@
 use crate::app::{
     ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag, FileManagerApp,
     ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor, OpenWithState,
-    PropertiesState, ROW_HEIGHT, RenameState, Tab, ThemeChoice, ThumbState, ViewMode,
-    drop_target_allows, is_quick_action,
+    PropertiesState, ROW_HEIGHT, RenameState, Tab, TabDrag, ThemeChoice, ThumbState, ViewMode,
+    drop_target_allows, is_quick_action, tab_drop_target, tab_title,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::ConflictPolicy;
@@ -39,7 +39,9 @@ const COL_TYPE_W: f32 = 124.0;
 const COL_SIZE_W: f32 = 80.0;
 const TAB_H: f32 = 30.0;
 const TAB_MAX_W: f32 = 240.0;
-const TAB_MIN_W: f32 = 140.0;
+const TAB_MIN_W: f32 = 104.0;
+const TAB_GAP: f32 = 2.0;
+const TAB_OVERFLOW_W: f32 = 34.0;
 const CONTROL_H: f32 = 28.0;
 const NAV_BTN: f32 = 40.0;
 const CAPTION_W: f32 = 46.0;
@@ -202,6 +204,28 @@ impl Render for DragPreviewView {
             .child(pill)
             .child(cursor_canvas)
             .into_any_element()
+    }
+}
+
+struct TabDragPreviewView {
+    title: SharedString,
+    palette: Palette,
+}
+
+impl Render for TabDragPreviewView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_menu))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .shadow(menu_shadow(p))
+            .text_xs()
+            .text_color(rgb(p.text))
+            .child(self.title.clone())
     }
 }
 
@@ -705,19 +729,6 @@ fn user_name() -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "Inicio".to_string())
-}
-
-fn tab_title(path: &Path) -> String {
-    if path == places::home_dir() {
-        return "Inicio".into();
-    }
-    if path == Path::new("/") {
-        return "Este equipo".into();
-    }
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn same_action(a: &MenuAction, b: &MenuAction) -> bool {
@@ -1493,7 +1504,6 @@ fn row_view(
 
 struct FileList {
     app: WeakEntity<FileManagerApp>,
-    list_key: Option<(usize, u32)>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     hover_epoch: Rc<Cell<u64>>,
 }
@@ -1502,7 +1512,6 @@ impl FileList {
     fn new(app: WeakEntity<FileManagerApp>) -> Self {
         Self {
             app,
-            list_key: None,
             rows: Rc::new(RefCell::new(HashMap::new())),
             hover_epoch: Rc::new(Cell::new(0)),
         }
@@ -1671,9 +1680,9 @@ impl Render for FileList {
             len
         };
         let key = (total_rows, row_h.to_bits());
-        if self.list_key != Some(key) {
+        if app.tab().list_key.get() != Some(key) {
             list_state.reset_with_uniform_height(total_rows, px(row_h));
-            self.list_key = Some(key);
+            app.tab().list_key.set(Some(key));
         }
         if let Some(ix) = app.tab().pending_reveal.take() {
             let row = if view_mode.is_icons() {
@@ -2381,7 +2390,10 @@ impl FileManagerApp {
             .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
             .when(cut, |el| el.opacity(0.5))
             .on_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                if event.button != MouseButton::Left && event.button != MouseButton::Right {
+                if !matches!(
+                    event.button,
+                    MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                ) {
                     return;
                 }
                 app.click_row(visible_ix, event, cx);
@@ -2487,7 +2499,10 @@ impl FileManagerApp {
                 )
             })
             .on_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                if event.button != MouseButton::Left && event.button != MouseButton::Right {
+                if !matches!(
+                    event.button,
+                    MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                ) {
                     return;
                 }
                 app.click_row(visible_ix, event, cx);
@@ -2633,7 +2648,10 @@ impl FileManagerApp {
                 )
             })
             .on_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                if event.button != MouseButton::Left && event.button != MouseButton::Right {
+                if !matches!(
+                    event.button,
+                    MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                ) {
                     return;
                 }
                 app.click_row(visible_ix, event, cx);
@@ -2715,9 +2733,67 @@ impl FileManagerApp {
         let p = self.palette;
         let maximized = window.is_maximized();
         let win_w = f32::from(window.viewport_size().width);
-        let n = self.tabs.len().max(1) as f32;
-        let avail = (win_w - CAPTION_W * 3.0 - 8.0 - 36.0 - n * 2.0).max(140.0);
-        let tab_w = (avail / n).clamp(TAB_MIN_W, TAB_MAX_W);
+        let strip_w = (win_w - CAPTION_W * 3.0 - 36.0 - 2.0).max(0.0);
+        let n = self.tabs.len();
+        let fits_all = n == 0 || n as f32 * (TAB_MIN_W + TAB_GAP) <= strip_w;
+        let overflow = !fits_all;
+        let slots = if overflow {
+            (((strip_w - TAB_OVERFLOW_W) / (TAB_MIN_W + TAB_GAP)).floor() as usize).max(1)
+        } else {
+            n
+        };
+        let tab_w = if overflow {
+            (((strip_w - TAB_OVERFLOW_W) / slots as f32) - TAB_GAP).clamp(TAB_MIN_W, TAB_MAX_W)
+        } else if n > 0 {
+            ((strip_w / n as f32) - TAB_GAP).clamp(TAB_MIN_W, TAB_MAX_W)
+        } else {
+            TAB_MAX_W
+        };
+        let (start, end) = if overflow && n > slots {
+            let start = if self.active >= slots {
+                self.active + 1 - slots
+            } else {
+                0
+            };
+            let start = start.min(n - slots);
+            (start, start + slots)
+        } else {
+            (0, n)
+        };
+        self.tab_bounds.borrow_mut().clear();
+        let overflow_button = if overflow {
+            let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+            let probe_cell = cell.clone();
+            let menu_cell = cell.clone();
+            Some(
+                div()
+                    .id("tab-overflow")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(TAB_OVERFLOW_W - 2.0))
+                    .h(px(24.))
+                    .ml(px(2.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .tooltip(tooltip("Todas las pestañas", p))
+                    .hover(|s| s.bg(rgb(p.bg_tab_hover)))
+                    .active(|s| s.bg(rgb(p.bg_tab_pressed)))
+                    .child(bounds_probe(probe_cell))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_tab_overflow_menu(anchor_from(&menu_cell, false), cx);
+                        }),
+                    )
+                    .child(icon("chevron_down", 14., p.icon)),
+            )
+        } else {
+            None
+        };
         div()
             .flex()
             .items_center()
@@ -2728,6 +2804,7 @@ impl FileManagerApp {
             .border_color(rgb(p.bottom_border_line))
             .child(
                 div()
+                    .id("tab-strip")
                     .flex()
                     .items_center()
                     .flex_1()
@@ -2739,42 +2816,42 @@ impl FileManagerApp {
                         MouseButton::Left,
                         cx.listener(|_, event: &MouseDownEvent, window, _| {
                             if event.click_count >= 2 {
-                                window.titlebar_double_click();
+                                window.zoom_window();
                             } else {
                                 window.start_window_move();
                             }
                         }),
                     )
-                    .children(
-                        self.tabs
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, tab)| self.render_tab(ix, tab, tab_w, cx)),
+                    .can_drop(|value, _, _| value.downcast_ref::<TabDrag>().is_some())
+                    .on_drop(cx.listener(|app, drag: &TabDrag, _window, cx| {
+                        app.drop_tab_drag(drag.from, cx);
+                    }))
+                    .children((start..end).map(|ix| self.render_tab(ix, &self.tabs[ix], tab_w, cx)))
+                    .children(overflow_button),
+            )
+            .child(
+                div()
+                    .id("new-tab")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(32.))
+                    .h(px(24.))
+                    .ml(px(4.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .tooltip(tooltip("Nueva pestaña", p))
+                    .hover(|s| s.bg(rgb(p.bg_tab_hover)))
+                    .active(|s| s.bg(rgb(p.bg_tab_pressed)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.new_tab(cx);
+                        }),
                     )
-                    .child(
-                        div()
-                            .id("new-tab")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(32.))
-                            .h(px(24.))
-                            .ml(px(4.))
-                            .flex_none()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .tooltip(tooltip("Nueva pestaña", p))
-                            .hover(|s| s.bg(rgb(p.bg_tab_hover)))
-                            .active(|s| s.bg(rgb(p.bg_tab_pressed)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|app, _, _, cx| {
-                                    cx.stop_propagation();
-                                    app.new_tab(cx);
-                                }),
-                            )
-                            .child(icon("add", 16., p.icon)),
-                    ),
+                    .child(icon("add", 16., p.icon)),
             )
             .child(self.render_window_controls(maximized, cx))
     }
@@ -2788,6 +2865,9 @@ impl FileManagerApp {
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
         let menu_cell = cell.clone();
+        let bounds_map = self.tab_bounds.clone();
+        let drop_target = self.tab_drag_target == Some(ix);
+        let drag_title = title.clone();
         let el = div()
             .id(("tab", ix))
             .group(group.clone())
@@ -2798,7 +2878,7 @@ impl FileManagerApp {
             .h(px(TAB_H))
             .w(px(width))
             .my(px(4.))
-            .mr(px(2.))
+            .mr(px(TAB_GAP))
             .flex_none()
             .pl(px(8.))
             .pr(px(2.))
@@ -2808,8 +2888,25 @@ impl FileManagerApp {
                 el.hover(|s| s.bg(rgb(p.bg_tab_hover)))
                     .active(|s| s.bg(rgb(p.bg_tab_pressed)))
             })
+            .when(drop_target, |el| {
+                el.bg(rgb(p.bg_selected))
+                    .border_1()
+                    .border_color(rgb(p.accent))
+            })
             .cursor_pointer()
-            .child(bounds_probe(probe_cell))
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        probe_cell.set(bounds);
+                        bounds_map.borrow_mut().insert(ix, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app, _, _, cx| {
@@ -2825,6 +2922,20 @@ impl FileManagerApp {
                     app.open_tab_menu(anchor_from(&menu_cell, false), cx);
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |app, _, window, cx| {
+                    cx.stop_propagation();
+                    app.close_tab(ix, window, cx);
+                }),
+            )
+            .on_drag(TabDrag { from: ix }, move |_drag: &TabDrag, _, _, cx| {
+                let drag_title = drag_title.clone();
+                cx.new(|_| TabDragPreviewView {
+                    title: SharedString::from(drag_title),
+                    palette: p,
+                })
+            })
             .child(if is_home {
                 icon("home", 16., place_icon_color("home", p)).into_any_element()
             } else {
@@ -5569,6 +5680,19 @@ impl Render for FileManagerApp {
                     }
                 },
             ))
+            .on_drag_move::<TabDrag>(cx.listener(|this, event: &DragMoveEvent<TabDrag>, _, cx| {
+                let target = tab_drop_target(&this.tab_bounds.borrow(), event.event.position);
+                if this.tab_drag_target != target {
+                    this.tab_drag_target = target;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                if this.tab_drag_target.is_some() && !cx.has_active_drag() {
+                    this.tab_drag_target = None;
+                    cx.notify();
+                }
+            }))
             .font_family("Selawik")
             .text_xs()
             .text_color(rgb(p.text))

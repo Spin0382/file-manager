@@ -308,6 +308,21 @@ pub fn copy_into_report(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Copy
     copy_into_with_policy(sources, dest_dir, cut, ConflictPolicy::KeepBoth)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn copy_into_with_policy(
     sources: &[PathBuf],
     dest_dir: &Path,
@@ -315,6 +330,7 @@ pub fn copy_into_with_policy(
     policy: ConflictPolicy,
 ) -> CopyReport {
     let mut report = CopyReport::default();
+    let dest_dir = normalize_lexical(dest_dir);
     for src in sources {
         let Ok(meta) = fs::symlink_metadata(src) else {
             report
@@ -322,24 +338,29 @@ pub fn copy_into_with_policy(
                 .push(format!("No se encontró: {}", src.display()));
             continue;
         };
-        if dest_dir.starts_with(src) {
+        let src_norm = normalize_lexical(src);
+        if dest_dir.starts_with(&src_norm) {
             report
                 .errors
                 .push("No se puede copiar una carpeta dentro de sí misma".into());
             continue;
         }
-        if cut && src.parent() == Some(dest_dir) {
-            report.skipped += 1;
-            continue;
-        }
-        let name = src
+        let name = src_norm
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("archivo")
             .to_string();
         let is_dir = meta.is_dir();
         let mut target = dest_dir.join(&name);
-        if target.exists() {
+        let same_path = target == src_norm;
+        if cut && (same_path || src_norm.parent() == Some(dest_dir.as_path())) {
+            report.skipped += 1;
+            continue;
+        }
+        if same_path {
+            let new_name = copy_name(&dest_dir, &name, is_dir);
+            target = dest_dir.join(new_name);
+        } else if target.exists() {
             match policy {
                 ConflictPolicy::Skip => {
                     report.skipped += 1;
@@ -353,9 +374,9 @@ pub fn copy_into_with_policy(
                 }
                 ConflictPolicy::KeepBoth => {
                     let new_name = if cut {
-                        unique_file_name(dest_dir, &name, is_dir)
+                        unique_file_name(&dest_dir, &name, is_dir)
                     } else {
-                        copy_name(dest_dir, &name, is_dir)
+                        copy_name(&dest_dir, &name, is_dir)
                     };
                     target = dest_dir.join(new_name);
                 }
@@ -1111,6 +1132,91 @@ mod tests {
         let file = dir.join("nuevo.txt");
         redo_created(&file, false, b"hola").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"hola");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_path_copy_never_removes_source() {
+        let dir = temp_dir("samepath");
+        let src = dir.join("archivo.txt");
+        fs::write(&src, b"datos importantes").unwrap();
+
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &dir,
+            false,
+            ConflictPolicy::Replace,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(&src).unwrap(), b"datos importantes");
+        assert_eq!(
+            fs::read(dir.join("archivo - Copia.txt")).unwrap(),
+            b"datos importantes"
+        );
+
+        let dotted = dir.join(".").join("archivo.txt");
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&dotted),
+            &dir,
+            false,
+            ConflictPolicy::KeepBoth,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(&src).unwrap(), b"datos importantes");
+        assert_eq!(
+            fs::read(dir.join("archivo - Copia (2).txt")).unwrap(),
+            b"datos importantes"
+        );
+
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &dir,
+            false,
+            ConflictPolicy::Skip,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(&src).unwrap(), b"datos importantes");
+        assert_eq!(
+            fs::read(dir.join("archivo - Copia (3).txt")).unwrap(),
+            b"datos importantes"
+        );
+
+        let report = copy_into_report(std::slice::from_ref(&src), &dir, false);
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(&src).unwrap(), b"datos importantes");
+        assert_eq!(
+            fs::read(dir.join("archivo - Copia (4).txt")).unwrap(),
+            b"datos importantes"
+        );
+
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &dir,
+            true,
+            ConflictPolicy::Replace,
+        );
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.done, 0);
+        assert!(src.exists());
+
+        let folder = dir.join("carpeta");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("dentro.txt"), b"x").unwrap();
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&folder),
+            &dir,
+            false,
+            ConflictPolicy::Replace,
+        );
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(folder.join("dentro.txt")).unwrap(), b"x");
+        assert_eq!(
+            fs::read(dir.join("carpeta - Copia").join("dentro.txt")).unwrap(),
+            b"x"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

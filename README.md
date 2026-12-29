@@ -95,6 +95,7 @@ python3 scripts/measure.py <pid> 10
 | `Alt+P`, `Alt+Shift+P` | Toggle preview pane, details pane |
 | `Ctrl+,` | Settings |
 | `Ctrl+R`, `F5` | Refresh |
+| `F11` | Toggle full screen |
 | `Shift+F10` | Context menu for the selection |
 | `Left`, `Right` | Move in icon views; parent folder / open folder in list and details |
 | `Shift+Arrow` | Extend selection |
