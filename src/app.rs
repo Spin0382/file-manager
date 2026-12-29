@@ -3648,6 +3648,7 @@ impl FileManagerApp {
                     if let Some(state) = self.properties.as_mut() {
                         state.error = Some(error);
                     }
+                    self.status = None;
                 }
             }
         } else if close {

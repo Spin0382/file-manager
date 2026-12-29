@@ -3465,7 +3465,7 @@ impl FileManagerApp {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = self.palette;
-        let reserved = if props.error.is_some() { 290.0 } else { 220.0 };
+        let reserved = if props.error.is_some() { 290.0 } else { 196.0 };
         let content_max_h = (viewport_h - reserved).clamp(200.0, 560.0);
         let size = if props.loading {
             "Calculando…".to_string()
@@ -3509,7 +3509,14 @@ impl FileManagerApp {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .child(div().flex_1().min_w_0().child(path_text))
+                        .child(
+                            div()
+                                .id("props-path-value")
+                                .flex_1()
+                                .min_w_0()
+                                .tooltip(tooltip(path_text.clone(), p))
+                                .child(path_text),
+                        )
                         .child(
                             div()
                                 .id("props-copy-path")
