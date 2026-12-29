@@ -118,7 +118,7 @@ pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
 pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
-const FOLDER_CACHE_LIMIT: usize = 32;
+const FOLDER_CACHE_LIMIT: usize = 8;
 const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
@@ -4426,7 +4426,7 @@ impl FileManagerApp {
                     let load_path = path.clone();
                     let result = cx
                         .background_spawn(async move {
-                            thumbs::load_thumb(&load_path, thumbs::THUMB_SIZE)
+                            thumbs::load_thumb(&load_path, thumbs::THUMB_SIZE).map(to_bgra)
                         })
                         .await;
                     let updated = this.update(cx, |app, cx| {
@@ -4435,7 +4435,7 @@ impl FileManagerApp {
                         {
                             let state = match result {
                                 Some(rgba) => ThumbState::Ready(Arc::new(RenderImage::new([
-                                    image::Frame::new(to_bgra(rgba)),
+                                    image::Frame::new(rgba),
                                 ]))),
                                 None => ThumbState::Failed,
                             };
@@ -4496,7 +4496,7 @@ impl FileManagerApp {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
-                    thumbs::load_thumb(&load_path, thumbs::PREVIEW_SIZE)
+                    thumbs::load_thumb(&load_path, thumbs::PREVIEW_SIZE).map(to_bgra)
                 })
                 .await;
             this.update(cx, |app, cx| {
@@ -4511,7 +4511,7 @@ impl FileManagerApp {
                 app.preview_image = result.map(|rgba| {
                     (
                         target,
-                        Arc::new(RenderImage::new([image::Frame::new(to_bgra(rgba))])),
+                        Arc::new(RenderImage::new([image::Frame::new(rgba)])),
                     )
                 });
                 cx.notify();
