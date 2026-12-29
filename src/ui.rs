@@ -211,8 +211,9 @@ fn folder_icon_image(p: Palette, px_size: f32, cx: &App) -> Option<Arc<RenderIma
     };
     let key = (p.folder_back, p.folder_front, px);
     FOLDER_ICON_CACHE.with(|cache| {
-        if let Some(image) = cache.borrow().get(&key) {
-            return Some(image.clone());
+        let cached = cache.borrow().get(&key).cloned();
+        if let Some(image) = cached {
+            return Some(image);
         }
         let svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1 5.5V4a2 2 0 0 1 2-2h2.5a2 2 0 0 1 2 2v1.5z" fill="#{back:06x}"/><rect x="1" y="4" width="14" height="10" rx="2" fill="#{back:06x}"/><rect x="1" y="5" width="14" height="9" rx="2" fill="#{front:06x}"/></svg>"##,
@@ -227,7 +228,11 @@ fn folder_icon_image(p: Palette, px_size: f32, cx: &App) -> Option<Arc<RenderIma
                 SvgSize::ExactSize(size(DevicePixels(px as i32), DevicePixels(px as i32))),
             )
             .ok()?;
-        cache.borrow_mut().insert(key, image.clone());
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
         Some(image)
     })
 }
