@@ -704,10 +704,9 @@ fn nav_button(
 }
 
 fn display_name(name: &str) -> &str {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => stem,
-        _ => name,
-    }
+    crate::ops::split_name_extension(name)
+        .map(|(stem, _)| stem)
+        .unwrap_or(name)
 }
 
 fn entry_name(entry: &Entry, show_extensions: bool) -> &str {
@@ -864,7 +863,56 @@ fn text_with_cursor(
     out
 }
 
-fn rename_box(rename: &RenameState, p: Palette) -> Div {
+fn char_index_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+fn text_window(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    max_chars: usize,
+) -> (String, usize, Option<(usize, usize)>) {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let total_chars = text.chars().count();
+    let max_chars = max_chars.max(1);
+    if total_chars <= max_chars {
+        return (text.to_string(), cursor, selection);
+    }
+    let cursor_char = text[..cursor].chars().count();
+    let start_char = if cursor_char < max_chars {
+        0
+    } else if cursor_char >= total_chars - 1 {
+        total_chars - max_chars
+    } else {
+        (cursor_char - max_chars / 2).min(total_chars - max_chars)
+    };
+    let end_char = start_char + max_chars;
+    let start_byte = char_index_to_byte(text, start_char);
+    let end_byte = char_index_to_byte(text, end_char);
+    let window = text[start_byte..end_byte].to_string();
+    let adjusted_cursor = cursor.saturating_sub(start_byte).min(window.len());
+    let adjusted_selection = selection.and_then(|(start, end)| {
+        let start = start.min(text.len()).max(start_byte);
+        let end = end.min(text.len()).min(end_byte);
+        if start < end {
+            Some((start - start_byte, end - start_byte))
+        } else {
+            None
+        }
+    });
+    (window, adjusted_cursor, adjusted_selection)
+}
+
+fn rename_box(rename: &RenameState, p: Palette, max_chars: usize) -> Div {
+    let (visible, cursor, selection) =
+        text_window(&rename.text, rename.cursor, rename.selection, max_chars);
     div()
         .flex()
         .items_center()
@@ -878,12 +926,11 @@ fn rename_box(rename: &RenameState, p: Palette) -> Div {
         .border_color(rgb(p.accent))
         .rounded(px(4.))
         .overflow_hidden()
-        .children(text_with_cursor(
-            &rename.text,
-            rename.cursor,
-            rename.selection,
-            p,
-        ))
+        .children(text_with_cursor(&visible, cursor, selection, p))
+}
+
+fn rename_max_chars(available_width: f32) -> usize {
+    ((available_width.max(48.0) - 16.0) / 7.0).floor().max(4.0) as usize
 }
 
 fn detail_row_w(label: &'static str, value: String, label_w: f32, p: Palette) -> Div {
@@ -1347,7 +1394,7 @@ impl Render for RowView {
             };
             match view_mode {
                 ViewMode::Details => app.render_row(ix, width, &row_cx, paint),
-                ViewMode::List => app.render_list_row(ix, &row_cx, paint),
+                ViewMode::List => app.render_list_row(ix, width, &row_cx, paint),
                 _ => {
                     let columns = app.columns_for(view_mode, width).max(1);
                     let (_, cell_h) = app.cell_size_for(view_mode);
@@ -2327,6 +2374,83 @@ impl Render for ScrollbarView {
     }
 }
 
+const CRUMB_CHAR_W: f32 = 7.2;
+const CRUMB_PAD_W: f32 = 16.0;
+const CRUMB_ICON_W: f32 = 22.0;
+const CRUMB_CHEVRON_W: f32 = 12.0;
+
+fn crumb_estimated_width(label: &str, has_icon: bool) -> f32 {
+    CRUMB_PAD_W
+        + if has_icon { CRUMB_ICON_W } else { 0.0 }
+        + label.chars().count() as f32 * CRUMB_CHAR_W
+}
+
+fn crumbs_total_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + CRUMB_CHEVRON_W * widths.len().saturating_sub(1) as f32
+}
+
+#[derive(Debug, PartialEq)]
+struct BreadcrumbPlan {
+    visible: Vec<Option<usize>>,
+    hidden: Vec<usize>,
+}
+
+fn plan_breadcrumbs(widths: &[f32], avail: f32) -> BreadcrumbPlan {
+    let n = widths.len();
+    if n == 0 {
+        return BreadcrumbPlan {
+            visible: Vec::new(),
+            hidden: Vec::new(),
+        };
+    }
+    if n <= 2 || crumbs_total_width(widths) <= avail {
+        return BreadcrumbPlan {
+            visible: (0..n).map(Some).collect(),
+            hidden: Vec::new(),
+        };
+    }
+    let ellipsis_w = crumb_estimated_width("…", false);
+    let first = 0;
+    let last = n - 1;
+    let mut kept: Vec<usize> = Vec::new();
+    let fits = |kept: &[usize]| -> bool {
+        let mut ws = vec![widths[first], ellipsis_w];
+        ws.extend(kept.iter().map(|&i| widths[i]));
+        ws.push(widths[last]);
+        crumbs_total_width(&ws) <= avail
+    };
+    if fits(&kept) {
+        for i in (1..n - 1).rev() {
+            let mut candidate = Vec::with_capacity(kept.len() + 1);
+            candidate.push(i);
+            candidate.extend_from_slice(&kept);
+            if fits(&candidate) {
+                kept = candidate;
+            } else {
+                break;
+            }
+        }
+    }
+    let hidden: Vec<usize> = (1..n - 1).filter(|i| !kept.contains(i)).collect();
+    let mut visible = vec![Some(first), None];
+    visible.extend(kept.into_iter().map(Some));
+    visible.push(Some(last));
+    BreadcrumbPlan { visible, hidden }
+}
+
+fn truncate_crumb_label(label: &str, max_width: f32, has_icon: bool) -> String {
+    let fixed = CRUMB_PAD_W + if has_icon { CRUMB_ICON_W } else { 0.0 };
+    let max_chars = ((max_width - fixed) / CRUMB_CHAR_W).floor() as isize;
+    let chars: Vec<char> = label.chars().collect();
+    if max_chars < 1 || chars.len() as isize <= max_chars {
+        return label.to_string();
+    }
+    let keep = (max_chars as usize).saturating_sub(1).max(1);
+    let mut out: String = chars.into_iter().take(keep).collect();
+    out.push('…');
+    out
+}
+
 impl FileManagerApp {
     fn render_icon_cell(
         &self,
@@ -2356,6 +2480,7 @@ impl FileManagerApp {
             cache.name = SharedString::from(expected_name);
         }
         let name = cache.name.clone();
+        let rename_chars = rename_max_chars(cell_w - 16.0);
         let glyph = self.icon_size_for(tab.view_mode);
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
@@ -2400,7 +2525,7 @@ impl FileManagerApp {
             }))
             .child(icon_element)
             .when(renaming, |el| {
-                el.child(rename_box(self.rename.as_ref().unwrap(), p))
+                el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
             })
             .when(!renaming, |el| {
                 el.child(
@@ -2426,7 +2551,13 @@ impl FileManagerApp {
         }
     }
 
-    fn render_list_row(&self, visible_ix: usize, cx: &AppCx, paint: RowPaint) -> Stateful<Div> {
+    fn render_list_row(
+        &self,
+        visible_ix: usize,
+        list_w: f32,
+        cx: &AppCx,
+        paint: RowPaint,
+    ) -> Stateful<Div> {
         let RowPaint {
             focused,
             hovered,
@@ -2441,6 +2572,7 @@ impl FileManagerApp {
         let entry = &tab.entries[entry_ix];
         let selected = is_selected(&tab.selected, &entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
+        let rename_chars = rename_max_chars(list_w - COL_SIZE_W - 122.0);
         let cut = self.is_cut(&entry.path);
         let expected_name = entry_name(entry, tab.show_extensions);
         if cache.name.as_str() != expected_name {
@@ -2518,7 +2650,7 @@ impl FileManagerApp {
                     .pr(px(8.))
                     .child(icon_element)
                     .when(renaming, |el| {
-                        el.child(rename_box(self.rename.as_ref().unwrap(), p))
+                        el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
                     })
                     .when(!renaming, |el| {
                         el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
@@ -2581,6 +2713,11 @@ impl FileManagerApp {
         let cut = self.is_cut(&entry.path);
         let searching = tab.searching;
         let plan = column_plan(list_w, searching);
+        let fixed_cols = (if plan.location { COL_LOCATION_W } else { 0.0 })
+            + (if plan.modified { COL_MODIFIED_W } else { 0.0 })
+            + (if plan.kind { COL_TYPE_W } else { 0.0 })
+            + (if plan.size { COL_SIZE_W } else { 0.0 });
+        let rename_chars = rename_max_chars(list_w - fixed_cols - 100.0);
         let expected_name = entry_name(entry, tab.show_extensions);
         if cache.name.as_str() != expected_name {
             cache.name = SharedString::from(expected_name);
@@ -2667,7 +2804,7 @@ impl FileManagerApp {
                     .pr(px(8.))
                     .child(icon_element)
                     .when(renaming, |el| {
-                        el.child(rename_box(self.rename.as_ref().unwrap(), p))
+                        el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
                     })
                     .when(!renaming, |el| {
                         el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
@@ -3064,6 +3201,8 @@ impl FileManagerApp {
         let can_up = tab.path.parent().is_some();
         let editing = self.path_edit.is_some();
         let search_w = (f32::from(window.viewport_size().width) * 0.22).clamp(180.0, 320.0);
+        let crumbs_avail =
+            (f32::from(window.viewport_size().width) - 216.0 - search_w - 18.0).max(100.0);
         let addr_cell = self.address_bounds.clone();
         let mut address = div()
             .id("address-bar")
@@ -3126,7 +3265,7 @@ impl FileManagerApp {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
-                    .children(self.breadcrumbs(cx)),
+                    .children(self.breadcrumbs(crumbs_avail, cx)),
             );
         }
         if editing {
@@ -3185,7 +3324,7 @@ impl FileManagerApp {
             .child(self.render_searchbox(search_w, cx))
     }
 
-    fn breadcrumbs(&self, cx: &AppCx) -> Vec<AnyElement> {
+    fn breadcrumbs(&self, avail: f32, cx: &AppCx) -> Vec<AnyElement> {
         let p = self.palette;
         let path = &self.tab().path;
         let home = places::home_dir();
@@ -3213,9 +3352,38 @@ impl FileManagerApp {
                 ));
             }
         }
+        let widths: Vec<f32> = crumbs
+            .iter()
+            .map(|(icon_name, label, _)| crumb_estimated_width(label, icon_name.is_some()))
+            .collect();
+        let plan = plan_breadcrumbs(&widths, avail);
+        let last_ix = crumbs.len().saturating_sub(1);
+        let visible_widths: Vec<f32> = plan
+            .visible
+            .iter()
+            .map(|slot| match slot {
+                Some(i) => widths[*i],
+                None => crumb_estimated_width("…", false),
+            })
+            .collect();
+        let overflow = crumbs_total_width(&visible_widths) - avail;
+        let last_label_override = if overflow > 0.0 && plan.visible.last() == Some(&Some(last_ix)) {
+            let has_icon = crumbs[last_ix].0.is_some();
+            let min_width =
+                CRUMB_PAD_W + if has_icon { CRUMB_ICON_W } else { 0.0 } + 2.0 * CRUMB_CHAR_W;
+            let allowed = (widths[last_ix] - overflow).max(min_width);
+            Some(truncate_crumb_label(&crumbs[last_ix].1, allowed, has_icon))
+        } else {
+            None
+        };
+        let hidden_entries: Vec<(String, PathBuf)> = plan
+            .hidden
+            .iter()
+            .map(|&i| (crumbs[i].1.clone(), crumbs[i].2.clone()))
+            .collect();
         let mut out: Vec<AnyElement> = Vec::new();
-        for (i, (icon_name, label, crumb_path)) in crumbs.into_iter().enumerate() {
-            if i > 0 {
+        for (pos, slot) in plan.visible.iter().enumerate() {
+            if pos > 0 {
                 out.push(
                     div()
                         .flex()
@@ -3225,37 +3393,83 @@ impl FileManagerApp {
                         .into_any_element(),
                 );
             }
-            let target = crumb_path.clone();
-            let mut crumb = div()
-                .id(SharedString::from(format!(
-                    "crumb-{i}-{}",
-                    target.display()
-                )))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .h(px(24.))
-                .px(px(8.))
-                .flex_none()
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |app, _, _, cx| {
-                        cx.stop_propagation();
-                        app.navigate_to(target.clone(), cx);
-                    }),
-                );
-            if let Some(icon_name) = icon_name {
-                crumb = crumb.child(icon(icon_name, 16., p.icon));
+            match slot {
+                None => {
+                    let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+                    let probe_cell = cell.clone();
+                    let menu_cell = cell.clone();
+                    let hidden_items = hidden_entries.clone();
+                    let crumb = div()
+                        .id("crumb-ellipsis")
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .tooltip(tooltip("Rutas ocultas", p))
+                        .child(bounds_probe(probe_cell))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.open_crumb_menu(
+                                    anchor_from(&menu_cell, false),
+                                    hidden_items.clone(),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(div().whitespace_nowrap().child("…"));
+                    out.push(crumb.into_any_element());
+                }
+                Some(i) => {
+                    let icon_name = crumbs[*i].0;
+                    let label = if *i == last_ix {
+                        last_label_override
+                            .clone()
+                            .unwrap_or_else(|| crumbs[*i].1.clone())
+                    } else {
+                        crumbs[*i].1.clone()
+                    };
+                    let crumb_path = crumbs[*i].2.clone();
+                    let target = crumb_path.clone();
+                    let mut crumb = div()
+                        .id(SharedString::from(format!(
+                            "crumb-{i}-{}",
+                            target.display()
+                        )))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.navigate_to(target.clone(), cx);
+                            }),
+                        );
+                    if let Some(icon_name) = icon_name {
+                        crumb = crumb.child(icon(icon_name, 16., p.icon));
+                    }
+                    if !label.is_empty() {
+                        crumb = crumb.child(div().whitespace_nowrap().child(label));
+                    }
+                    let crumb = attach_drop_target(crumb, p, DropTarget::Folder(crumb_path));
+                    out.push(crumb.into_any_element());
+                }
             }
-            if !label.is_empty() {
-                crumb = crumb.child(div().whitespace_nowrap().child(label));
-            }
-            let crumb = attach_drop_target(crumb, p, DropTarget::Folder(crumb_path));
-            out.push(crumb.into_any_element());
         }
         out
     }
@@ -3265,6 +3479,11 @@ impl FileManagerApp {
         let tab = self.tab();
         let active = self.search_active;
         let placeholder = format!("Buscar en {}", tab_title(&tab.path));
+        let search_chars = if tab.filter.is_empty() {
+            (((width - 48.0).max(48.0)) / 7.0).floor().max(4.0) as usize
+        } else {
+            (((width - 96.0).max(48.0)) / 7.0).floor().max(4.0) as usize
+        };
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
         let menu_cell = cell.clone();
@@ -3317,15 +3536,33 @@ impl FileManagerApp {
                 )
             })
             .when(!tab.filter.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .child(tab.filter.clone()),
-                )
-                .when(active, |el| el.child(cursor_div(p)))
+                if active {
+                    let (visible, cursor, selection) = text_window(
+                        &tab.filter,
+                        self.search_cursor,
+                        self.search_selection,
+                        search_chars,
+                    );
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_sm()
+                            .children(text_with_cursor(&visible, cursor, selection, p)),
+                    )
+                } else {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(tab.filter.clone()),
+                    )
+                }
             })
             .when(!tab.filter.is_empty(), |el| {
                 el.child(
@@ -5748,5 +5985,81 @@ impl Render for FileManagerApp {
                 )
                 .children(self.render_menus(window, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn breadcrumb_plan_keeps_first_and_current_visible() {
+        let widths = [80.0, 70.0, 90.0];
+        let plan = plan_breadcrumbs(&widths, 500.0);
+        assert_eq!(plan.visible, vec![Some(0), Some(1), Some(2)]);
+        assert!(plan.hidden.is_empty());
+
+        let deep: Vec<f32> = (0..9).map(|_| 80.0).collect();
+        let plan = plan_breadcrumbs(&deep, 320.0);
+        assert_eq!(plan.visible.first(), Some(&Some(0)));
+        assert_eq!(plan.visible.last(), Some(&Some(8)));
+        assert!(plan.visible.contains(&None));
+        assert!(!plan.hidden.is_empty());
+        assert!(plan.hidden.iter().all(|&i| i > 0 && i < 8));
+        for &i in &plan.hidden {
+            assert!(!plan.visible.contains(&Some(i)));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn breadcrumb_plan_keeps_trailing_ancestors_that_fit() {
+        let widths = [60.0, 50.0, 50.0, 50.0, 50.0, 50.0, 60.0];
+        let plan = plan_breadcrumbs(&widths, 350.0);
+        assert_eq!(plan.visible, vec![Some(0), None, Some(4), Some(5), Some(6)]);
+        assert_eq!(plan.hidden, vec![1, 2, 3]);
+
+        let two = [500.0, 500.0];
+        let plan = plan_breadcrumbs(&two, 120.0);
+        assert_eq!(plan.visible, vec![Some(0), Some(1)]);
+        assert!(plan.hidden.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn crumb_labels_truncate_to_available_width() {
+        assert_eq!(
+            truncate_crumb_label("CarpetaActualMuyLarga", 100.0, false),
+            "CarpetaAct…"
+        );
+        assert_eq!(truncate_crumb_label("Corta", 100.0, false), "Corta");
+        assert_eq!(
+            truncate_crumb_label("CarpetaActualMuyLarga", 200.0, true),
+            "CarpetaActualMuyLarga"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn text_window_scrolls_around_cursor_and_clamps_selection() {
+        let text: String = "a".repeat(200) + "Z";
+        let (visible, cursor, selection) = text_window(&text, text.len(), None, 20);
+        assert_eq!(visible.chars().count(), 20);
+        assert!(visible.ends_with('Z'));
+        assert_eq!(cursor, 20);
+        assert_eq!(selection, None);
+
+        let (visible, cursor, selection) = text_window(&text, 100, None, 20);
+        assert_eq!(visible.chars().count(), 20);
+        assert_eq!(cursor, 10);
+        assert_eq!(selection, None);
+
+        let (visible, cursor, selection) =
+            text_window(&text, text.len(), Some((0, text.len())), 20);
+        assert_eq!(visible.chars().count(), 20);
+        assert_eq!(cursor, 20);
+        assert_eq!(selection, Some((0, 20)));
+
+        let (visible, cursor, selection) = text_window("hola", 2, Some((1, 3)), 10);
+        assert_eq!(visible, "hola");
+        assert_eq!(cursor, 2);
+        assert_eq!(selection, Some((1, 3)));
     }
 }
