@@ -1772,7 +1772,7 @@ impl FileList {
             .flex()
             .items_center()
             .h(px(LIST_HEADER_H))
-            .w_full()
+            .w(px(list_w))
             .flex_none()
             .overflow_hidden()
             .bg(rgb(p.bg_content))
@@ -1808,7 +1808,7 @@ impl FileList {
         cx: &Context<Self>,
     ) -> Div {
         let p = app.palette;
-        let track_w = (list_w + SCROLLBAR_GUTTER - 8.0).max(1.0);
+        let track_w = (list_w - 8.0).max(1.0);
         let visible_ratio = if cols.total > 0.0 {
             ((cols.total - cols.max_scroll) / cols.total).clamp(0.08, 1.0)
         } else {
@@ -1892,7 +1892,7 @@ impl FileList {
         div()
             .flex()
             .items_center()
-            .w_full()
+            .w(px(list_w))
             .h(px(HSCROLLBAR_H))
             .flex_none()
             .child(track)
@@ -3138,11 +3138,7 @@ impl FileManagerApp {
                             .pr(px(8.))
                             .child(icon_element)
                             .when(renaming, |el| {
-                                el.child(rename_box(
-                                    self.rename.as_ref().unwrap(),
-                                    p,
-                                    rename_chars,
-                                ))
+                                el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
                             })
                             .when(!renaming, |el| {
                                 el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))

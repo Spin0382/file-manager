@@ -484,7 +484,7 @@ pub fn spawn_default(path: &Path) -> Result<std::process::Child, String> {
     xdg.arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     match xdg.spawn() {
         Ok(child) => Ok(child),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -493,7 +493,7 @@ pub fn spawn_default(path: &Path) -> Result<std::process::Child, String> {
                 .arg(path)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
+                .stderr(std::process::Stdio::null());
             gio.spawn()
                 .map_err(|gio_error| format!("No se pudo abrir: {gio_error}"))
         }
@@ -502,38 +502,31 @@ pub fn spawn_default(path: &Path) -> Result<std::process::Child, String> {
 }
 
 pub fn check_default_status(
-    output: std::io::Result<std::process::Output>,
+    status: std::io::Result<std::process::ExitStatus>,
     path: &Path,
 ) -> Result<(), String> {
-    match output {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| path.display().to_string());
-            if stderr.is_empty() {
-                let code = output
-                    .status
-                    .code()
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "?".to_string());
-                Err(format!("No se pudo abrir «{name}» (código {code})"))
-            } else {
-                let first_line = stderr.lines().next().unwrap_or("").trim();
-                Err(format!("No se pudo abrir «{name}»: {first_line}"))
-            }
+            let code = status
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            Err(format!("No se pudo abrir «{name}» (código {code})"))
         }
         Err(error) => Err(format!("No se pudo abrir «{}»: {error}", path.display())),
     }
 }
 
 pub fn launch_default(path: &Path) -> Result<(), String> {
-    let child = spawn_default(path)?;
-    let output = child.wait_with_output();
-    check_default_status(output, path)
+    let mut child = spawn_default(path)?;
+    let status = child.wait();
+    check_default_status(status, path)
 }
 
 #[cfg(test)]
@@ -662,38 +655,15 @@ MimeType=text/plain;application/x-zerosize;
     #[test]
     fn default_launch_reports_failures() {
         use std::os::unix::process::ExitStatusExt;
-        use std::process::{ExitStatus, Output};
+        use std::process::ExitStatus;
         let path = Path::new("/tmp/raro.zzz");
-        let ok = check_default_status(
-            Ok(Output {
-                status: ExitStatus::from_raw(0),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }),
-            path,
-        );
+        let ok = check_default_status(Ok(ExitStatus::from_raw(0)), path);
         assert!(ok.is_ok());
-        let failed = check_default_status(
-            Ok(Output {
-                status: ExitStatus::from_raw(4 << 8),
-                stdout: Vec::new(),
-                stderr: b"sin aplicacion\n".to_vec(),
-            }),
-            path,
-        )
-        .unwrap_err();
+        let failed = check_default_status(Ok(ExitStatus::from_raw(4 << 8)), path).unwrap_err();
         assert!(failed.contains("raro.zzz"));
-        assert!(failed.contains("sin aplicacion"));
-        let empty = check_default_status(
-            Ok(Output {
-                status: ExitStatus::from_raw(3 << 8),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }),
-            path,
-        )
-        .unwrap_err();
-        assert!(empty.contains("código 3"));
+        assert!(failed.contains("código 4"));
+        let signaled = check_default_status(Ok(ExitStatus::from_raw(9)), path).unwrap_err();
+        assert!(signaled.contains("código ?"));
     }
 
     #[test]

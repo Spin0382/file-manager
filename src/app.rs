@@ -3514,7 +3514,7 @@ impl FileManagerApp {
         }
         let tab = self.tab_mut();
         let current = tab.h_scroll.clamp(0.0, max);
-        let next = (current + delta).clamp(0.0, max);
+        let next = (current - delta).clamp(0.0, max);
         if (next - tab.h_scroll).abs() > 0.01 {
             tab.h_scroll = next;
             cx.notify();
@@ -3784,7 +3784,7 @@ impl FileManagerApp {
     }
 
     pub(crate) fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let child = match openwith::spawn_default(path) {
+        let mut child = match openwith::spawn_default(path) {
             Ok(child) => child,
             Err(error) => {
                 self.report_open_failure(path, error, cx);
@@ -3798,8 +3798,8 @@ impl FileManagerApp {
             let check_path = path.clone();
             let result = cx
                 .background_spawn(async move {
-                    let output = child.wait_with_output();
-                    openwith::check_default_status(output, &check_path)
+                    let status = child.wait();
+                    openwith::check_default_status(status, &check_path)
                 })
                 .await;
             this.update(cx, |app, cx| {
