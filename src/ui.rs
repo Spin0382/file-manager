@@ -317,11 +317,14 @@ fn format_size_es_shared(bytes: u64) -> SharedString {
         0
     };
     let mut raw_buf = [0u8; 48];
-    let mut cursor: &mut [u8] = &mut raw_buf;
-    if write!(&mut cursor, "{value:.decimals$}").is_err() {
-        return SharedString::from(fs::format_size(bytes).replace('.', ","));
-    }
-    let raw_len = raw_buf.len() - cursor.len();
+    let raw_total = raw_buf.len();
+    let raw_len = {
+        let mut cursor: &mut [u8] = &mut raw_buf;
+        if write!(&mut cursor, "{value:.decimals$}").is_err() {
+            return SharedString::from(fs::format_size(bytes).replace('.', ","));
+        }
+        raw_total - cursor.len()
+    };
     let raw = &raw_buf[..raw_len];
     let (int_part, frac_part) = match raw.iter().position(|&c| c == b'.') {
         Some(i) => (&raw[..i], &raw[i + 1..]),
@@ -368,21 +371,24 @@ fn format_date_shared(time: SystemTime) -> SharedString {
         libc::localtime_r(&secs, &mut tm);
     }
     let mut buf = [0u8; 32];
-    let mut cursor: &mut [u8] = &mut buf;
-    if write!(
-        &mut cursor,
-        "{:02}/{:02}/{:04} {:02}:{:02}",
-        tm.tm_mday,
-        tm.tm_mon + 1,
-        tm.tm_year + 1900,
-        tm.tm_hour,
-        tm.tm_min
-    )
-    .is_err()
-    {
-        return SharedString::default();
-    }
-    let len = buf.len() - cursor.len();
+    let total = buf.len();
+    let len = {
+        let mut cursor: &mut [u8] = &mut buf;
+        if write!(
+            &mut cursor,
+            "{:02}/{:02}/{:04} {:02}:{:02}",
+            tm.tm_mday,
+            tm.tm_mon + 1,
+            tm.tm_year + 1900,
+            tm.tm_hour,
+            tm.tm_min
+        )
+        .is_err()
+        {
+            return SharedString::default();
+        }
+        total - cursor.len()
+    };
     std::str::from_utf8(&buf[..len])
         .map(SharedString::from)
         .unwrap_or_default()
