@@ -372,13 +372,17 @@ pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
 }
 
 pub fn file_icon(entry: &Entry) -> &'static str {
-    if entry.is_symlink {
+    file_icon_name(entry.is_dir(), entry.is_symlink, &entry.ext)
+}
+
+pub fn file_icon_name(is_dir: bool, is_symlink: bool, ext: &str) -> &'static str {
+    if is_symlink {
         return "file_unknown";
     }
-    if entry.is_dir() {
+    if is_dir {
         return "folder";
     }
-    match entry.ext.as_str() {
+    match ext {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "heic" => {
             "file_image"
         }

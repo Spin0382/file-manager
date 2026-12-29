@@ -27,6 +27,8 @@ pub struct PropertyInfo {
     pub accessed: Option<SystemTime>,
     pub permissions: String,
     pub permissions_octal: String,
+    pub mode: u32,
+    pub icon: &'static str,
     pub owner: String,
     pub owner_id: u32,
     pub group: String,
@@ -34,6 +36,12 @@ pub struct PropertyInfo {
     pub items: Option<u64>,
     pub files: Option<u64>,
     pub folders: Option<u64>,
+}
+
+pub fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    let permissions = stdfs::Permissions::from_mode(mode & 0o7777);
+    stdfs::set_permissions(path, permissions)
+        .map_err(|error| format!("No se pudieron cambiar los permisos: {error}"))
 }
 
 pub fn format_permissions(mode: u32) -> String {
@@ -109,6 +117,9 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
         .or_else(|_| stdfs::symlink_metadata(path))
         .map_err(|error| format!("No se pudo leer la información: {error}"))?;
     let is_dir = meta.is_dir();
+    let is_symlink = stdfs::symlink_metadata(path)
+        .map(|link| link.file_type().is_symlink())
+        .unwrap_or(false);
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -138,6 +149,8 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
         accessed: meta.accessed().ok(),
         permissions: format_permissions(mode),
         permissions_octal: format!("{:04o}", mode & 0o7777),
+        mode: mode & 0o7777,
+        icon: fs::file_icon_name(is_dir, is_symlink, &ext),
         owner: user_name(uid).unwrap_or_else(|| uid.to_string()),
         owner_id: uid,
         group: group_name(gid).unwrap_or_else(|| gid.to_string()),
@@ -209,6 +222,38 @@ mod tests {
     }
 
     #[test]
+    fn changes_permissions_with_chmod_bits() {
+        let dir = temp_dir("chmod");
+        let file = dir.join("script.sh");
+        stdfs::write(&file, b"#!/bin/sh\n").unwrap();
+        stdfs::set_permissions(&file, stdfs::Permissions::from_mode(0o664)).unwrap();
+        let info = collect(&file).unwrap();
+        assert_eq!(info.mode, 0o664);
+        assert_eq!(info.permissions, "rw-rw-r--");
+        assert_eq!(info.permissions_octal, "0664");
+        assert_eq!(info.icon, "file_terminal");
+
+        set_mode(&file, info.mode | 0o111).unwrap();
+        let info = collect(&file).unwrap();
+        assert_eq!(info.mode, 0o775);
+        assert_eq!(info.permissions, "rwxrwxr-x");
+        assert_eq!(info.permissions_octal, "0775");
+
+        set_mode(&file, info.mode & !0o111).unwrap();
+        let info = collect(&file).unwrap();
+        assert_eq!(info.mode, 0o664);
+        assert_eq!(info.permissions_octal, "0664");
+
+        set_mode(&file, 0o4755).unwrap();
+        let info = collect(&file).unwrap();
+        assert_eq!(info.mode, 0o4755);
+        assert_eq!(info.permissions, "rwsr-xr-x");
+
+        assert!(set_mode(&dir.join("missing"), 0o644).is_err());
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collects_file_and_folder_properties() {
         let dir = temp_dir("collect");
         let file = dir.join("nota.txt");
@@ -221,6 +266,8 @@ mod tests {
         assert_eq!(info.size, Some(4));
         assert_eq!(info.permissions.len(), 9);
         assert_eq!(info.permissions_octal.len(), 4);
+        assert_eq!(info.mode & !0o7777, 0);
+        assert_eq!(info.icon, "file_txt");
         assert!(!info.owner.is_empty());
         assert!(!info.group.is_empty());
         assert!(info.modified.is_some());

@@ -730,6 +730,24 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
     crate::openwith::launch_default(path)
 }
 
+pub fn run_program(path: &Path) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    Command::new(path)
+        .current_dir(parent)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ENOEXEC) {
+                format!(
+                    "No se pudo ejecutar «{}»: el archivo no tiene un formato ejecutable válido",
+                    path.display()
+                )
+            } else {
+                format!("No se pudo ejecutar «{}»: {error}", path.display())
+            }
+        })
+}
+
 pub fn open_terminal(dir: &Path) -> Result<(), String> {
     let candidates: [(&str, Option<&str>); 4] = [
         ("x-terminal-emulator", None),
@@ -788,6 +806,29 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn runs_executable_program_in_its_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("run");
+        let script = dir.join("run.sh");
+        fs::write(&script, b"#!/bin/sh\nprintf ok > marker.txt\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        run_program(&script).unwrap();
+        let marker = dir.join("marker.txt");
+        let mut waited = 0;
+        while !marker.exists() && waited < 300 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(marker.exists());
+
+        let plain = dir.join("plain.txt");
+        fs::write(&plain, b"hola").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(run_program(&plain).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
