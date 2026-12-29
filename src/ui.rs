@@ -1339,9 +1339,7 @@ fn status_menu_button(
 struct SidebarDrag;
 
 #[derive(Clone, Copy)]
-struct ColumnDrag {
-    column: ColumnId,
-}
+struct ColumnDrag;
 
 #[derive(Clone)]
 struct HScrollDrag {
@@ -1986,7 +1984,7 @@ impl FileList {
                     }
                 }),
             )
-            .on_drag(ColumnDrag { column }, |_, _, _, cx| cx.new(|_| EmptyView))
+            .on_drag(ColumnDrag, |_, _, _, cx| cx.new(|_| EmptyView))
             .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border_subtle)));
         el.child(separator)
     }
