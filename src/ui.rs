@@ -1069,6 +1069,13 @@ struct RowCache {
     size: SharedString,
 }
 
+struct RowPaint<'a> {
+    focused: bool,
+    hovered: bool,
+    app: &'a App,
+    cache: &'a mut RowCache,
+}
+
 struct RowView {
     app: WeakEntity<FileManagerApp>,
     visible_ix: usize,
@@ -1093,16 +1100,20 @@ impl Render for RowView {
         let element = app_entity.read_with(cx, |app, cx| {
             let view_mode = app.tab().view_mode;
             let width = list_viewport_width(app, window);
+            let paint = RowPaint {
+                focused,
+                hovered,
+                app: cx,
+                cache,
+            };
             match view_mode {
-                ViewMode::Details => {
-                    app.render_row(ix, focused, width, &row_cx, hovered, cx, cache)
-                }
-                ViewMode::List => app.render_list_row(ix, focused, &row_cx, hovered, cx, cache),
+                ViewMode::Details => app.render_row(ix, width, &row_cx, paint),
+                ViewMode::List => app.render_list_row(ix, &row_cx, paint),
                 _ => {
                     let columns = app.columns_for(view_mode, width).max(1);
                     let (_, cell_h) = app.cell_size_for(view_mode);
                     let cell_w = width / columns as f32;
-                    app.render_icon_cell(ix, (cell_w, cell_h), focused, &row_cx, hovered, cx, cache)
+                    app.render_icon_cell(ix, (cell_w, cell_h), &row_cx, paint)
                 }
             }
         });
@@ -1941,12 +1952,15 @@ impl FileManagerApp {
         &self,
         visible_ix: usize,
         cell: (f32, f32),
-        focused: bool,
         cx: &AppCx,
-        hovered: bool,
-        app: &App,
-        cache: &mut RowCache,
+        paint: RowPaint,
     ) -> Stateful<Div> {
+        let RowPaint {
+            focused,
+            hovered,
+            app,
+            cache,
+        } = paint;
         let (cell_w, cell_h) = cell;
         let p = self.palette;
         let tab = self.tab();
@@ -2018,15 +2032,13 @@ impl FileManagerApp {
             })
     }
 
-    fn render_list_row(
-        &self,
-        visible_ix: usize,
-        focused: bool,
-        cx: &AppCx,
-        hovered: bool,
-        app: &App,
-        cache: &mut RowCache,
-    ) -> Stateful<Div> {
+    fn render_list_row(&self, visible_ix: usize, cx: &AppCx, paint: RowPaint) -> Stateful<Div> {
+        let RowPaint {
+            focused,
+            hovered,
+            app,
+            cache,
+        } = paint;
         let p = self.palette;
         let tab = self.tab();
         let Some(&entry_ix) = tab.visible.get(visible_ix) else {
@@ -2141,13 +2153,16 @@ impl FileManagerApp {
     fn render_row(
         &self,
         visible_ix: usize,
-        focused: bool,
         list_w: f32,
         cx: &AppCx,
-        hovered: bool,
-        app: &App,
-        cache: &mut RowCache,
+        paint: RowPaint,
     ) -> Stateful<Div> {
+        let RowPaint {
+            focused,
+            hovered,
+            app,
+            cache,
+        } = paint;
         let p = self.palette;
         let tab = self.tab();
         let Some(&entry_ix) = tab.visible.get(visible_ix) else {
