@@ -1,4 +1,5 @@
 use crate::archive::{self, ArchiveFormat};
+use crate::defaults;
 use crate::fs::{self, Entry, SortKey};
 use crate::openwith::{self, AppEntry};
 use crate::ops;
@@ -133,6 +134,8 @@ pub struct Settings {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub icon_size: f32,
+    pub default_explorer: bool,
+    pub previous_explorer: String,
 }
 
 impl Default for Settings {
@@ -147,6 +150,8 @@ impl Default for Settings {
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_collapsed: false,
             icon_size: ICON_SIZE_DEFAULT,
+            default_explorer: false,
+            previous_explorer: String::new(),
         }
     }
 }
@@ -1653,6 +1658,7 @@ pub struct FileManagerApp {
     pub menus: Vec<Menu>,
     pub settings: Settings,
     pub settings_open: bool,
+    pub default_explorer_error: Option<String>,
     pub thumbs: HashMap<PathBuf, ThumbState>,
     pub preview_image: Option<(PathBuf, Arc<RenderImage>)>,
     free_space_cache: RefCell<HashMap<PathBuf, (Instant, Option<u64>)>>,
@@ -1973,6 +1979,14 @@ fn parse_settings(content: &str) -> Settings {
                     settings.icon_size = clamp_icon_size(size);
                 }
             }
+            "default_explorer" => {
+                if let Some(value) = parse_bool(value) {
+                    settings.default_explorer = value;
+                }
+            }
+            "previous_explorer" => {
+                settings.previous_explorer = value.trim().to_string();
+            }
             _ => {}
         }
     }
@@ -1981,7 +1995,7 @@ fn parse_settings(content: &str) -> Settings {
 
 fn serialize_settings(settings: &Settings) -> String {
     format!(
-        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\n",
+        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\n",
         settings.theme.as_str(),
         settings.show_hidden,
         settings.show_extensions,
@@ -1991,6 +2005,8 @@ fn serialize_settings(settings: &Settings) -> String {
         settings.sidebar_width,
         settings.sidebar_collapsed,
         settings.icon_size,
+        settings.default_explorer,
+        settings.previous_explorer,
     )
 }
 
@@ -2219,6 +2235,7 @@ impl FileManagerApp {
             menus: Vec::new(),
             settings,
             settings_open: false,
+            default_explorer_error: None,
             thumbs: HashMap::new(),
             preview_image: None,
             free_space_cache: RefCell::new(HashMap::new()),
@@ -4372,11 +4389,63 @@ impl FileManagerApp {
         self.finish_rename(cx);
         self.menus.clear();
         self.settings_open = true;
+        self.default_explorer_error = None;
+        self.sync_default_explorer();
         cx.notify();
+    }
+
+    fn sync_default_explorer(&mut self) {
+        if let Some(actual) = defaults::is_default(&defaults::SystemRunner)
+            && actual != self.settings.default_explorer
+        {
+            self.settings.default_explorer = actual;
+            save_settings(&self.settings);
+        }
     }
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_default_explorer(&mut self, cx: &mut Context<Self>) {
+        let value = !self.settings.default_explorer;
+        self.set_default_explorer(value, cx);
+    }
+
+    pub(crate) fn set_default_explorer(&mut self, value: bool, cx: &mut Context<Self>) {
+        let runner = defaults::SystemRunner;
+        let env = defaults::XdgEnv::from_env();
+        self.default_explorer_error = None;
+        if value {
+            let outcome = defaults::current_exe_path().and_then(|exe| {
+                defaults::enable(&runner, &env, &exe, &self.settings.previous_explorer)
+            });
+            match outcome {
+                Ok(previous) => {
+                    self.settings.previous_explorer = previous;
+                    self.settings.default_explorer = true;
+                    save_settings(&self.settings);
+                }
+                Err(error) => {
+                    self.default_explorer_error = Some(format!(
+                        "No se pudo establecer como predeterminado: {error}"
+                    ));
+                }
+            }
+        } else {
+            match defaults::disable(&runner, &env, &self.settings.previous_explorer) {
+                Ok(()) => {
+                    self.settings.previous_explorer.clear();
+                    self.settings.default_explorer = false;
+                    save_settings(&self.settings);
+                }
+                Err(error) => {
+                    self.default_explorer_error =
+                        Some(format!("No se pudo quitar como predeterminado: {error}"));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -7909,6 +7978,8 @@ mod tests {
         assert!(defaults.previews);
         assert!(!defaults.show_hidden);
         assert!(!defaults.sidebar_collapsed);
+        assert!(!defaults.default_explorer);
+        assert!(defaults.previous_explorer.is_empty());
 
         let custom = Settings {
             theme: ThemeChoice::Dark,
@@ -7920,8 +7991,13 @@ mod tests {
             sidebar_width: 300.0,
             sidebar_collapsed: true,
             icon_size: 128.0,
+            default_explorer: true,
+            previous_explorer: "org.gnome.Nautilus.desktop".into(),
         };
-        let parsed = parse_settings(&serialize_settings(&custom));
+        let serialized = serialize_settings(&custom);
+        assert!(serialized.contains("default_explorer=true\n"));
+        assert!(serialized.contains("previous_explorer=org.gnome.Nautilus.desktop\n"));
+        let parsed = parse_settings(&serialized);
         assert_eq!(parsed.theme, ThemeChoice::Dark);
         assert!(parsed.show_hidden);
         assert!(!parsed.show_extensions);
@@ -7931,6 +8007,8 @@ mod tests {
         assert_eq!(parsed.sidebar_width, 300.0);
         assert!(parsed.sidebar_collapsed);
         assert_eq!(parsed.icon_size, 128.0);
+        assert!(parsed.default_explorer);
+        assert_eq!(parsed.previous_explorer, "org.gnome.Nautilus.desktop");
 
         let parsed = parse_settings(
             "theme=light\nshow_hidden=1\nsidebar_width=999\nunknown=x\ndefault_view=lista\nicon_size=999\n",
@@ -7940,11 +8018,17 @@ mod tests {
         assert_eq!(parsed.sidebar_width, 360.0);
         assert_eq!(parsed.default_view, ViewMode::List);
         assert_eq!(parsed.icon_size, 160.0);
+        assert!(!parsed.default_explorer);
+        assert!(parsed.previous_explorer.is_empty());
 
         let parsed = parse_settings("sidebar_width=10\ntheme=oscuro\nicon_size=10\n");
         assert_eq!(parsed.sidebar_width, 160.0);
         assert_eq!(parsed.theme, ThemeChoice::Dark);
         assert_eq!(parsed.icon_size, 48.0);
+
+        let parsed = parse_settings("default_explorer=1\nprevious_explorer= thunar.desktop \n");
+        assert!(parsed.default_explorer);
+        assert_eq!(parsed.previous_explorer, "thunar.desktop");
     }
 
     #[::core::prelude::v1::test]

@@ -1,6 +1,7 @@
 mod app;
 mod archive;
 mod assets;
+mod defaults;
 mod fs;
 mod openwith;
 mod ops;

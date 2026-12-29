@@ -4766,7 +4766,7 @@ impl FileManagerApp {
         out
     }
 
-    fn render_settings(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_settings(&self, viewport_h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = self.palette;
         let s = &self.settings;
         let mut children: Vec<AnyElement> = Vec::new();
@@ -5065,12 +5065,52 @@ impl FileManagerApp {
             )
             .into_any_element(),
         );
+        body.push(settings_section_title(p, "Sistema").into_any_element());
+        body.push(
+            settings_row(
+                p,
+                "Explorador de archivos predeterminado",
+                settings_toggle(
+                    p,
+                    "set-default-explorer",
+                    s.default_explorer,
+                    cx.listener(|this, _, _, cx| this.toggle_default_explorer(cx)),
+                ),
+            )
+            .into_any_element(),
+        );
+        body.push(
+            div()
+                .pb(px(6.))
+                .text_xs()
+                .text_color(rgb(p.text_secondary))
+                .child("Abre las carpetas con este explorador en lugar de la aplicación actual.")
+                .into_any_element(),
+        );
+        if let Some(error) = self.default_explorer_error.as_ref() {
+            body.push(
+                div()
+                    .id("default-explorer-error")
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .pb(px(6.))
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(icon("error_circle", 14., p.danger))
+                    .child(div().flex_1().min_w_0().child(error.clone()))
+                    .into_any_element(),
+            );
+        }
         children.push(
             div()
+                .id("settings-body")
                 .flex()
                 .flex_col()
                 .px(px(16.))
                 .pb(px(8.))
+                .max_h(px((viewport_h - 112.0).max(160.0)))
+                .overflow_y_scroll()
                 .children(body)
                 .into_any_element(),
         );
@@ -5216,7 +5256,9 @@ impl Render for FileManagerApp {
             .when_some(self.confirm.as_ref(), |el, dialog| {
                 el.child(self.render_confirm(dialog, cx))
             })
-            .when(self.settings_open, |el| el.child(self.render_settings(cx)))
+            .when(self.settings_open, |el| {
+                el.child(self.render_settings(viewport_h, cx))
+            })
             .when(!self.menus.is_empty(), |el| {
                 el.child(
                     div()
