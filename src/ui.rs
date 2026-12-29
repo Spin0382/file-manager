@@ -1577,8 +1577,8 @@ impl Render for ScrollbarView {
             0.0
         };
         let drag = self.drag.clone();
-        let sb_weak = cx.entity().downgrade();
-        let lv_weak = self.list_view.clone();
+        let sb_id = cx.entity_id();
+        let lv_id = self.list_view.entity_id();
         let list_for_canvas = list_state.clone();
         let canvas_el = canvas(
             |_, _, _| (),
@@ -1589,10 +1589,6 @@ impl Render for ScrollbarView {
                 let drag_down = drag.clone();
                 let drag_move = drag.clone();
                 let drag_up = drag.clone();
-                let sb = sb_weak.clone();
-                let lv_down = lv_weak.clone();
-                let lv_move = lv_weak.clone();
-                let lv_up = lv_weak.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble
                         || event.button != MouseButton::Left
@@ -1621,16 +1617,11 @@ impl Render for ScrollbarView {
                     } else {
                         return;
                     }
-                    if let Some(sb) = sb.upgrade() {
-                        sb.update(cx, |_, cx| cx.notify());
-                    }
-                    if let Some(lv) = lv_down.upgrade() {
-                        lv.update(cx, |_, cx| cx.notify());
-                    }
+                    cx.notify(sb_id);
+                    cx.notify(lv_id);
                     cx.stop_propagation();
                 });
                 let list = list_for_canvas.clone();
-                let sb = sb_weak.clone();
                 window.on_captured_mouse_event(
                     move |event: &MouseMoveEvent, phase, _window, cx| {
                         if phase != DispatchPhase::Capture {
@@ -1663,8 +1654,6 @@ impl Render for ScrollbarView {
                                 drag.pending = true;
                                 if schedule {
                                     let drag = drag_move.clone();
-                                    let sb = sb.clone();
-                                    let lv = lv_move.clone();
                                     cx.spawn(async move |cx: &mut AsyncApp| {
                                         cx.background_executor()
                                             .timer(Duration::from_millis(16))
@@ -1680,12 +1669,8 @@ impl Render for ScrollbarView {
                                             drag.pending = false;
                                             drag.last_notify = Instant::now();
                                             drop(state);
-                                            if let Some(sb) = sb.upgrade() {
-                                                sb.update(cx, |_, cx| cx.notify());
-                                            }
-                                            if let Some(lv) = lv.upgrade() {
-                                                lv.update(cx, |_, cx| cx.notify());
-                                            }
+                                            cx.notify(sb_id);
+                                            cx.notify(lv_id);
                                         });
                                     })
                                     .detach();
@@ -1694,17 +1679,12 @@ impl Render for ScrollbarView {
                             }
                         };
                         if should_notify {
-                            if let Some(sb) = sb.upgrade() {
-                                sb.update(cx, |_, cx| cx.notify());
-                            }
-                            if let Some(lv) = lv_move.upgrade() {
-                                lv.update(cx, |_, cx| cx.notify());
-                            }
+                            cx.notify(sb_id);
+                            cx.notify(lv_id);
                         }
                     },
                 );
                 let list = list_for_canvas.clone();
-                let sb = sb_weak.clone();
                 window.on_captured_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
@@ -1714,12 +1694,8 @@ impl Render for ScrollbarView {
                     }
                     window.release_mouse_events();
                     list.scrollbar_drag_ended();
-                    if let Some(sb) = sb.upgrade() {
-                        sb.update(cx, |_, cx| cx.notify());
-                    }
-                    if let Some(lv) = lv_up.upgrade() {
-                        lv.update(cx, |_, cx| cx.notify());
-                    }
+                    cx.notify(sb_id);
+                    cx.notify(lv_id);
                 });
             },
         );
