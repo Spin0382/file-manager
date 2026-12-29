@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -137,6 +137,8 @@ pub struct Settings {
     pub icon_size: f32,
     pub default_explorer: bool,
     pub previous_explorer: String,
+    pub details_pane: bool,
+    pub preview_pane: bool,
 }
 
 impl Default for Settings {
@@ -153,6 +155,8 @@ impl Default for Settings {
             icon_size: ICON_SIZE_DEFAULT,
             default_explorer: false,
             previous_explorer: String::new(),
+            details_pane: false,
+            preview_pane: false,
         }
     }
 }
@@ -183,7 +187,10 @@ impl HistoryEntry {
     }
 }
 
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Tab {
+    pub id: u64,
     pub path: PathBuf,
     pub entries: Vec<Entry>,
     pub visible: Vec<usize>,
@@ -203,6 +210,7 @@ pub struct Tab {
     pub error: Option<String>,
     pub request: u64,
     pub list: ListState,
+    pub list_key: Cell<Option<(usize, u32)>>,
     pub pending_reveal: Cell<Option<usize>>,
     pub search_scope: SearchScope,
     pub searching: bool,
@@ -221,6 +229,7 @@ pub struct Tab {
 impl Tab {
     pub fn new(path: PathBuf) -> Self {
         Self {
+            id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             path: path.clone(),
             entries: Vec::new(),
             visible: Vec::new(),
@@ -240,6 +249,7 @@ impl Tab {
             error: None,
             request: 0,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list_key: Cell::new(None),
             pending_reveal: Cell::new(None),
             search_scope: SearchScope::CurrentFolder,
             searching: false,
@@ -503,6 +513,10 @@ impl FileDrag {
             paths: Rc::new(OnceCell::new()),
         }
     }
+}
+
+pub(crate) struct TabDrag {
+    pub from: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1501,6 +1515,7 @@ pub enum MenuAction {
     CloseOtherTabs,
     CloseTabsRight,
     ReopenClosedTab,
+    SelectTab(usize),
     OpenSettings,
     #[allow(dead_code)]
     Noop,
@@ -1902,6 +1917,8 @@ pub struct FileManagerApp {
     pub favorites: Vec<PathBuf>,
     pub address_anchor: Option<MenuAnchor>,
     pub address_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub(crate) tab_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    pub(crate) tab_drag_target: Option<usize>,
     pub(crate) marquee: Rc<RefCell<Option<MarqueeState>>>,
     pending_click: Option<PendingClick>,
     undo_stack: Vec<UndoAction>,
@@ -2215,6 +2232,16 @@ fn parse_settings(content: &str) -> Settings {
             "previous_explorer" => {
                 settings.previous_explorer = value.trim().to_string();
             }
+            "details_pane" => {
+                if let Some(value) = parse_bool(value) {
+                    settings.details_pane = value;
+                }
+            }
+            "preview_pane" => {
+                if let Some(value) = parse_bool(value) {
+                    settings.preview_pane = value;
+                }
+            }
             _ => {}
         }
     }
@@ -2223,7 +2250,7 @@ fn parse_settings(content: &str) -> Settings {
 
 fn serialize_settings(settings: &Settings) -> String {
     format!(
-        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\n",
+        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\ndetails_pane={}\npreview_pane={}\n",
         settings.theme.as_str(),
         settings.show_hidden,
         settings.show_extensions,
@@ -2235,6 +2262,8 @@ fn serialize_settings(settings: &Settings) -> String {
         settings.icon_size,
         settings.default_explorer,
         settings.previous_explorer,
+        settings.details_pane,
+        settings.preview_pane,
     )
 }
 
@@ -2377,6 +2406,79 @@ fn normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+pub(crate) fn tab_title(path: &Path) -> String {
+    if path == places::home_dir() {
+        return "Inicio".into();
+    }
+    if path == Path::new("/") {
+        return "Este equipo".into();
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+pub(crate) fn tab_drop_target(
+    bounds: &HashMap<usize, Bounds<Pixels>>,
+    pos: Point<Pixels>,
+) -> Option<usize> {
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    let mut best: Option<(usize, f32)> = None;
+    let mut on_titlebar = false;
+    for (&ix, bounds) in bounds {
+        let top = f32::from(bounds.origin.y);
+        let bottom = top + f32::from(bounds.size.height);
+        if y < top || y > bottom {
+            continue;
+        }
+        on_titlebar = true;
+        let left = f32::from(bounds.origin.x);
+        let right = left + f32::from(bounds.size.width);
+        if x >= left && x <= right {
+            return Some(ix);
+        }
+        let center = (left + right) / 2.0;
+        let distance = (x - center).abs();
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((ix, distance));
+        }
+    }
+    if on_titlebar {
+        best.map(|(ix, _)| ix)
+    } else {
+        None
+    }
+}
+
+fn transfer_conflicts(paths: &[PathBuf], dest: &Path) -> Vec<ConflictItem> {
+    let dest = normalize_path(dest);
+    let mut conflicts = Vec::new();
+    for src in paths {
+        let src_norm = normalize_path(src);
+        if src_norm.parent() == Some(dest.as_path()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(src) else {
+            continue;
+        };
+        let name = src_norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archivo");
+        let target = dest.join(name);
+        if target.exists() {
+            conflicts.push(ConflictItem {
+                source: src.clone(),
+                target,
+                is_dir: meta.is_dir(),
+            });
+        }
+    }
+    conflicts
+}
+
 fn anchor_fallback(anchor: MenuAnchor) -> Point<Pixels> {
     point(anchor.left, anchor.bottom + px(4.))
 }
@@ -2446,6 +2548,8 @@ impl FileManagerApp {
         tab.show_extensions = settings.show_extensions;
         tab.folders_first = settings.folders_first;
         tab.view_mode = settings.default_view;
+        let details_pane = settings.details_pane;
+        let preview_pane = settings.preview_pane;
         if let Some(select) = select {
             let mut pending = HashSet::new();
             pending.insert(select);
@@ -2473,14 +2577,16 @@ impl FileManagerApp {
             places: Vec::new(),
             open_with: None,
             progress: None,
-            details_pane: false,
-            preview_pane: false,
+            details_pane,
+            preview_pane,
             conflict: None,
             confirm: None,
             pinned,
             favorites,
             address_anchor: None,
             address_bounds: std::rc::Rc::new(std::cell::Cell::new(Bounds::default())),
+            tab_bounds: Rc::new(RefCell::new(HashMap::new())),
+            tab_drag_target: None,
             marquee: Rc::new(RefCell::new(None)),
             pending_click: None,
             undo_stack: Vec::new(),
@@ -2874,6 +2980,7 @@ impl FileManagerApp {
 
     pub(crate) fn reload_active(&mut self, cx: &mut Context<Self>) {
         self.reset_pointer_state();
+        self.status = None;
         self.rebuild_places_fast();
         let active = self.active;
         self.load_tab_force(active, cx);
@@ -2895,6 +3002,7 @@ impl FileManagerApp {
 
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
         self.reset_pointer_state();
+        self.status = None;
         self.rebuild_places_fast();
         let active = self.active;
         self.load_tab_force(active, cx);
@@ -3216,10 +3324,33 @@ impl FileManagerApp {
         self.navigate_to_inner(path, None, cx);
     }
 
+    pub(crate) fn navigate_to_selection(
+        &mut self,
+        path: PathBuf,
+        pending: HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_to_inner_pending(path, Some(pending), cx);
+    }
+
     fn navigate_to_inner(
         &mut self,
         path: PathBuf,
         select: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = select.map(|select| {
+            let mut pending = HashSet::new();
+            pending.insert(select);
+            pending
+        });
+        self.navigate_to_inner_pending(path, pending, cx);
+    }
+
+    fn navigate_to_inner_pending(
+        &mut self,
+        path: PathBuf,
+        pending: Option<HashSet<PathBuf>>,
         cx: &mut Context<Self>,
     ) {
         self.finish_rename(cx);
@@ -3241,6 +3372,7 @@ impl FileManagerApp {
         };
         let path = normalize_path(&joined);
         if path.is_file() {
+            self.status = None;
             self.open_with_default_app(&path, cx);
             return;
         }
@@ -3249,6 +3381,7 @@ impl FileManagerApp {
             cx.notify();
             return;
         }
+        self.status = None;
         self.save_history_state();
         let tab = self.tab_mut();
         tab.cancel_search();
@@ -3271,13 +3404,13 @@ impl FileManagerApp {
             tab.history.push(HistoryEntry::new(path));
             tab.history_pos = tab.history.len() - 1;
         }
-        if let Some(select) = select {
-            let mut pending = HashSet::new();
-            pending.insert(select.clone());
-            tab.pending_select = Some(pending);
+        if let Some(pending) = pending {
             if let Some(entry) = tab.history.get_mut(tab.history_pos) {
-                entry.selected.insert(select);
+                for path in &pending {
+                    entry.selected.insert(path.clone());
+                }
             }
+            tab.pending_select = Some(pending);
         }
         self.search_active = false;
         self.search_fresh = false;
@@ -3318,6 +3451,7 @@ impl FileManagerApp {
         let Some(path) = target else {
             return;
         };
+        self.status = None;
         let restored = {
             let tab = self.tab();
             tab.history.get(tab.history_pos).cloned()
@@ -4294,27 +4428,7 @@ impl FileManagerApp {
         cx: &mut Context<Self>,
     ) {
         let dest = normalize_path(&dest);
-        let mut conflicts = Vec::new();
-        for src in &paths {
-            if cut && normalize_path(src).parent() == Some(dest.as_path()) {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(src) else {
-                continue;
-            };
-            let name = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("archivo");
-            let target = dest.join(name);
-            if target.exists() {
-                conflicts.push(ConflictItem {
-                    source: src.clone(),
-                    target,
-                    is_dir: meta.is_dir(),
-                });
-            }
-        }
+        let conflicts = transfer_conflicts(&paths, &dest);
         if !conflicts.is_empty() {
             let count = conflicts.len();
             self.conflict = Some(ConflictDialog {
@@ -4553,7 +4667,7 @@ impl FileManagerApp {
                 .await;
             this.update(cx, |app, cx| {
                 let (restored, errors) = result;
-                app.status = errors_status(&errors);
+                let status = errors_status(&errors);
                 let pending: HashSet<PathBuf> = restored.iter().cloned().collect();
                 if let Some(parent) = restored
                     .first()
@@ -4561,8 +4675,12 @@ impl FileManagerApp {
                     .map(Path::to_path_buf)
                 {
                     if app.tab().path != parent {
-                        app.navigate_to(parent, cx);
+                        app.navigate_to_selection(parent, pending, cx);
+                        if status.is_some() {
+                            app.status = status;
+                        }
                     } else {
+                        app.status = status;
                         if !pending.is_empty() {
                             app.tab_mut().pending_select = Some(pending);
                         }
@@ -4570,6 +4688,7 @@ impl FileManagerApp {
                         app.load_tab_force(active, cx);
                     }
                 } else {
+                    app.status = status;
                     let active = app.active;
                     app.load_tab_force(active, cx);
                 }
@@ -5070,6 +5189,7 @@ impl FileManagerApp {
         self.finish_rename(cx);
         self.reset_pointer_state();
         self.active = ix;
+        self.status = None;
         self.menus.clear();
         self.search_active = false;
         self.search_fresh = false;
@@ -5095,9 +5215,35 @@ impl FileManagerApp {
         }
     }
 
+    pub(crate) fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        self.finish_rename(cx);
+        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to.min(self.tabs.len()), tab);
+        if let Some(active_id) = active_id
+            && let Some(ix) = self.tabs.iter().position(|tab| tab.id == active_id)
+        {
+            self.active = ix;
+        }
+        self.menus.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn drop_tab_drag(&mut self, from: usize, cx: &mut Context<Self>) {
+        let target = self.tab_drag_target.take();
+        if let Some(to) = target {
+            self.reorder_tab(from, to, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         self.reset_pointer_state();
+        self.status = None;
         let mut tab = Tab::new(places::home_dir());
         self.copy_view_settings(&mut tab);
         self.apply_settings_to_tab(&mut tab);
@@ -5116,6 +5262,7 @@ impl FileManagerApp {
     pub(crate) fn open_in_new_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         self.reset_pointer_state();
+        self.status = None;
         let (dir, select) = if path.is_dir() {
             (path, None)
         } else {
@@ -5175,6 +5322,7 @@ impl FileManagerApp {
         };
         self.finish_rename(cx);
         self.reset_pointer_state();
+        self.status = None;
         let mut tab = Tab::new(path);
         self.copy_view_settings(&mut tab);
         self.tabs.insert(ix + 1, tab);
@@ -5254,6 +5402,7 @@ impl FileManagerApp {
         if self.closed_tabs.len() > 10 {
             self.closed_tabs.remove(0);
         }
+        self.status = None;
         if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         } else if self.active > ix {
@@ -5342,12 +5491,16 @@ impl FileManagerApp {
 
     pub(crate) fn toggle_details_pane(&mut self, cx: &mut Context<Self>) {
         self.details_pane = !self.details_pane;
+        self.settings.details_pane = self.details_pane;
+        save_settings(&self.settings);
         self.menus.clear();
         cx.notify();
     }
 
     pub(crate) fn toggle_preview_pane(&mut self, cx: &mut Context<Self>) {
         self.preview_pane = !self.preview_pane;
+        self.settings.preview_pane = self.preview_pane;
+        save_settings(&self.settings);
         if !self.preview_pane {
             self.clear_preview(cx);
         }
@@ -5689,6 +5842,12 @@ impl FileManagerApp {
             self.open_context_menu(event.position, Some(path), cx);
             return;
         }
+        if event.button == MouseButton::Middle {
+            if self.tab().entries[entry_ix].is_dir() {
+                self.open_in_new_tab(path, cx);
+            }
+            return;
+        }
         if event.click_count >= 2 {
             let tab = self.tab_mut();
             tab.selected.clear();
@@ -5745,6 +5904,12 @@ impl FileManagerApp {
         self.blur_search(cx);
         self.reset_pointer_state();
         if event.button == MouseButton::Right {
+            if !event.modifiers.control && !event.modifiers.shift {
+                let tab = self.tab_mut();
+                tab.selected.clear();
+                tab.anchor = None;
+                tab.focus = None;
+            }
             self.open_context_menu(event.position, None, cx);
             return;
         }
@@ -7115,6 +7280,29 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    pub(crate) fn open_tab_overflow_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        let items: Vec<MenuItem> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| {
+                let is_home = tab.path == places::home_dir();
+                menu_item(
+                    &tab_title(&tab.path),
+                    Some(if is_home { "home" } else { "folder" }),
+                    None,
+                    MenuAction::SelectTab(ix),
+                    true,
+                    ix == self.active,
+                    false,
+                )
+            })
+            .collect();
+        self.push_root_menu(anchor_fallback(anchor), items, Some(anchor));
+        cx.notify();
+    }
+
     pub(crate) fn open_tab_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         let current = self.tab().path.clone();
@@ -7329,24 +7517,33 @@ impl FileManagerApp {
                 })
                 .await;
             this.update(cx, |app, cx| {
-                app.status = errors_status(&outcome.errors);
+                let status = errors_status(&outcome.errors);
                 if outcome.errors.is_empty() {
                     app.push_redo(action);
                 } else {
                     app.push_undo_raw(action);
                 }
                 if let Some(dir) = outcome.target_dir.clone() {
+                    let pending: HashSet<PathBuf> = outcome.restored.iter().cloned().collect();
                     if app.tab().path != dir {
-                        app.navigate_to(dir, cx);
+                        if pending.is_empty() {
+                            app.navigate_to(dir, cx);
+                        } else {
+                            app.navigate_to_selection(dir, pending, cx);
+                        }
+                        if status.is_some() {
+                            app.status = status;
+                        }
                     } else {
-                        if !outcome.restored.is_empty() {
-                            let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
+                        app.status = status;
+                        if !pending.is_empty() {
                             app.tab_mut().pending_select = Some(pending);
                         }
                         let active = app.active;
                         app.load_tab_force(active, cx);
                     }
                 } else {
+                    app.status = status;
                     let active = app.active;
                     app.load_tab_force(active, cx);
                 }
@@ -7372,24 +7569,33 @@ impl FileManagerApp {
                 .background_spawn(async move { execute_redo(action) })
                 .await;
             this.update(cx, |app, cx| {
-                app.status = errors_status(&outcome.errors);
+                let status = errors_status(&outcome.errors);
                 if outcome.errors.is_empty()
                     && let Some(action) = updated
                 {
                     app.push_undo_raw(action);
                 }
                 if let Some(dir) = outcome.target_dir.clone() {
+                    let pending: HashSet<PathBuf> = outcome.restored.iter().cloned().collect();
                     if app.tab().path != dir {
-                        app.navigate_to(dir, cx);
+                        if pending.is_empty() {
+                            app.navigate_to(dir, cx);
+                        } else {
+                            app.navigate_to_selection(dir, pending, cx);
+                        }
+                        if status.is_some() {
+                            app.status = status;
+                        }
                     } else {
-                        if !outcome.restored.is_empty() {
-                            let pending: HashSet<PathBuf> = outcome.restored.into_iter().collect();
+                        app.status = status;
+                        if !pending.is_empty() {
                             app.tab_mut().pending_select = Some(pending);
                         }
                         let active = app.active;
                         app.load_tab_force(active, cx);
                     }
                 } else {
+                    app.status = status;
                     let active = app.active;
                     app.load_tab_force(active, cx);
                 }
@@ -7572,6 +7778,7 @@ impl FileManagerApp {
                 self.close_tabs_right(active, cx);
             }
             MenuAction::ReopenClosedTab => self.reopen_closed_tab(cx),
+            MenuAction::SelectTab(ix) => self.select_tab(ix, cx),
             MenuAction::OpenSettings => self.open_settings(cx),
             MenuAction::Noop => {}
         }
@@ -8146,6 +8353,7 @@ impl FileManagerApp {
                 self.finish_rename(cx);
                 self.refresh_all(cx);
             }
+            "f11" => window.toggle_fullscreen(),
             "f10" if mods.shift => self.open_context_menu_keyboard(cx),
             "delete" => {
                 if mods.shift {
@@ -8651,6 +8859,8 @@ mod tests {
         assert!(!defaults.sidebar_collapsed);
         assert!(!defaults.default_explorer);
         assert!(defaults.previous_explorer.is_empty());
+        assert!(!defaults.details_pane);
+        assert!(!defaults.preview_pane);
 
         let custom = Settings {
             theme: ThemeChoice::Dark,
@@ -8664,10 +8874,14 @@ mod tests {
             icon_size: 128.0,
             default_explorer: true,
             previous_explorer: "org.gnome.Nautilus.desktop".into(),
+            details_pane: true,
+            preview_pane: true,
         };
         let serialized = serialize_settings(&custom);
         assert!(serialized.contains("default_explorer=true\n"));
         assert!(serialized.contains("previous_explorer=org.gnome.Nautilus.desktop\n"));
+        assert!(serialized.contains("details_pane=true\n"));
+        assert!(serialized.contains("preview_pane=true\n"));
         let parsed = parse_settings(&serialized);
         assert_eq!(parsed.theme, ThemeChoice::Dark);
         assert!(parsed.show_hidden);
@@ -8680,6 +8894,8 @@ mod tests {
         assert_eq!(parsed.icon_size, 128.0);
         assert!(parsed.default_explorer);
         assert_eq!(parsed.previous_explorer, "org.gnome.Nautilus.desktop");
+        assert!(parsed.details_pane);
+        assert!(parsed.preview_pane);
 
         let parsed = parse_settings(
             "theme=light\nshow_hidden=1\nsidebar_width=999\nunknown=x\ndefault_view=lista\nicon_size=999\n",
@@ -8691,6 +8907,8 @@ mod tests {
         assert_eq!(parsed.icon_size, 160.0);
         assert!(!parsed.default_explorer);
         assert!(parsed.previous_explorer.is_empty());
+        assert!(!parsed.details_pane);
+        assert!(!parsed.preview_pane);
 
         let parsed = parse_settings("sidebar_width=10\ntheme=oscuro\nicon_size=10\n");
         assert_eq!(parsed.sidebar_width, 160.0);
@@ -8700,6 +8918,60 @@ mod tests {
         let parsed = parse_settings("default_explorer=1\nprevious_explorer= thunar.desktop \n");
         assert!(parsed.default_explorer);
         assert_eq!(parsed.previous_explorer, "thunar.desktop");
+
+        let parsed = parse_settings("details_pane=1\npreview_pane=true\n");
+        assert!(parsed.details_pane);
+        assert!(parsed.preview_pane);
+    }
+
+    #[::core::prelude::v1::test]
+    fn transfer_conflicts_skip_same_folder() {
+        let dir = std::env::temp_dir().join(format!("fm-app-conflicts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("origen");
+        let dest_dir = dir.join("destino");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let src = src_dir.join("archivo.txt");
+        std::fs::write(&src, b"uno").unwrap();
+
+        assert!(transfer_conflicts(std::slice::from_ref(&src), &src_dir).is_empty());
+        let dotted = src_dir.join(".").join("archivo.txt");
+        assert!(transfer_conflicts(std::slice::from_ref(&dotted), &src_dir).is_empty());
+
+        let dest_file = dest_dir.join("archivo.txt");
+        std::fs::write(&dest_file, b"viejo").unwrap();
+        let conflicts = transfer_conflicts(std::slice::from_ref(&src), &dest_dir);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].source, src);
+        assert_eq!(conflicts[0].target, dest_file);
+
+        let missing = dir.join("no-existe.txt");
+        assert!(transfer_conflicts(&[missing], &dest_dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_drop_target_picks_hovered_or_nearest_tab() {
+        let mut bounds = HashMap::new();
+        bounds.insert(
+            0,
+            Bounds::new(point(px(10.), px(4.)), size(px(100.), px(30.))),
+        );
+        bounds.insert(
+            1,
+            Bounds::new(point(px(112.), px(4.)), size(px(100.), px(30.))),
+        );
+        bounds.insert(
+            2,
+            Bounds::new(point(px(214.), px(4.)), size(px(100.), px(30.))),
+        );
+        assert_eq!(tab_drop_target(&bounds, point(px(50.), px(15.))), Some(0));
+        assert_eq!(tab_drop_target(&bounds, point(px(150.), px(15.))), Some(1));
+        assert_eq!(tab_drop_target(&bounds, point(px(300.), px(15.))), Some(2));
+        assert_eq!(tab_drop_target(&bounds, point(px(105.), px(15.))), Some(0));
+        assert_eq!(tab_drop_target(&bounds, point(px(320.), px(15.))), Some(2));
+        assert_eq!(tab_drop_target(&bounds, point(px(150.), px(200.))), None);
     }
 
     #[::core::prelude::v1::test]
