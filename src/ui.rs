@@ -11,11 +11,12 @@ use crate::thumbs;
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const TITLEBAR_H: f32 = 40.0;
 const ADDRESSBAR_H: f32 = 48.0;
@@ -112,7 +113,7 @@ fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
-fn folder_icon_sized(p: Palette, size: f32) -> Div {
+fn folder_icon_div_sized(p: Palette, size: f32) -> Div {
     let k = size / 16.0;
     div()
         .relative()
@@ -151,7 +152,20 @@ fn folder_icon_sized(p: Palette, size: f32) -> Div {
 }
 
 fn folder_icon(p: Palette) -> Div {
-    folder_icon_sized(p, 16.0)
+    folder_icon_div_sized(p, 16.0)
+}
+
+fn folder_icon_sized(p: Palette, size: f32, cx: &App) -> AnyElement {
+    if let Some(image) = folder_icon_image(p, size, cx) {
+        img(image)
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else {
+        folder_icon_div_sized(p, size).into_any_element()
+    }
 }
 
 fn cursor_div(p: Palette) -> Div {
@@ -160,6 +174,8 @@ fn cursor_div(p: Palette) -> Div {
 
 thread_local! {
     static FILE_ICON_CACHE: RefCell<HashMap<(&'static str, u32), Arc<RenderImage>>> =
+        RefCell::new(HashMap::new());
+    static FOLDER_ICON_CACHE: RefCell<HashMap<(u32, u32, u32), Arc<RenderImage>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -187,9 +203,43 @@ fn file_icon_image(name: &'static str, px_size: f32, cx: &App) -> Option<Arc<Ren
     })
 }
 
+fn folder_icon_image(p: Palette, px_size: f32, cx: &App) -> Option<Arc<RenderImage>> {
+    let px = if px_size <= 24.0 {
+        32
+    } else {
+        px_size.round().max(1.0) as u32
+    };
+    let key = (p.folder_back, p.folder_front, px);
+    FOLDER_ICON_CACHE.with(|cache| {
+        let cached = cache.borrow().get(&key).cloned();
+        if let Some(image) = cached {
+            return Some(image);
+        }
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1 5.5V4a2 2 0 0 1 2-2h2.5a2 2 0 0 1 2 2v1.5z" fill="#{back:06x}"/><rect x="1" y="4" width="14" height="10" rx="2" fill="#{back:06x}"/><rect x="1" y="5" width="14" height="9" rx="2" fill="#{front:06x}"/></svg>"##,
+            back = p.folder_back,
+            front = p.folder_front,
+        );
+        let renderer = cx.svg_renderer();
+        let parsed = renderer.parse_svg(svg.as_bytes()).ok()?;
+        let image = renderer
+            .render_parsed(
+                &parsed,
+                SvgSize::ExactSize(size(DevicePixels(px as i32), DevicePixels(px as i32))),
+            )
+            .ok()?;
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+        Some(image)
+    })
+}
+
 fn file_icon_element(entry: &Entry, p: Palette, cx: &App) -> AnyElement {
     if entry.is_dir() {
-        folder_icon(p).into_any_element()
+        folder_icon_sized(p, 16., cx)
     } else {
         file_icon_sized(entry, p, 16., cx)
     }
@@ -197,7 +247,7 @@ fn file_icon_element(entry: &Entry, p: Palette, cx: &App) -> AnyElement {
 
 fn file_icon_sized(entry: &Entry, p: Palette, size: f32, cx: &App) -> AnyElement {
     if entry.is_dir() {
-        folder_icon_sized(p, size).into_any_element()
+        folder_icon_sized(p, size, cx)
     } else if let Some(image) = file_icon_image(fs::file_icon(entry), size, cx) {
         img(image)
             .w(px(size))
@@ -216,20 +266,23 @@ fn file_thumb(
     thumbs: &HashMap<PathBuf, ThumbState>,
     previews: bool,
 ) -> Option<AnyElement> {
-    if !previews || !thumbs::is_previewable(&entry.path) {
+    if !previews || thumbs.is_empty() {
         return None;
     }
-    match thumbs.get(&entry.path) {
-        Some(ThumbState::Ready(image)) => Some(
-            img(image.clone())
-                .w(px(size))
-                .h(px(size))
-                .flex_none()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element(),
-        ),
-        _ => None,
+    let Some(ThumbState::Ready(image)) = thumbs.get(&entry.path) else {
+        return None;
+    };
+    if !thumbs::is_previewable(&entry.path) {
+        return None;
     }
+    Some(
+        img(image.clone())
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+    )
 }
 
 fn sidebar_width(app: &FileManagerApp) -> f32 {
@@ -243,7 +296,120 @@ fn sidebar_width(app: &FileManagerApp) -> f32 {
 }
 
 fn format_size_es(bytes: u64) -> String {
-    fs::format_size(bytes).replace('.', ",")
+    format_size_es_shared(bytes).to_string()
+}
+
+fn format_size_es_shared(bytes: u64) -> SharedString {
+    if bytes == 0 {
+        return SharedString::new_static("0 KB");
+    }
+    let b = bytes as f64;
+    if b < 1024.0 {
+        return SharedString::new_static("1 KB");
+    }
+    let units = ["KB", "MB", "GB", "TB", "PB"];
+    let mut value = b / 1024.0;
+    let mut idx = 0;
+    while value >= 1024.0 && idx < units.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    let decimals = if value < 10.0 {
+        2
+    } else if value < 100.0 || (value.fract() * 10.0).round() >= 0.5 {
+        1
+    } else {
+        0
+    };
+    let mut raw_buf = [0u8; 48];
+    let raw_total = raw_buf.len();
+    let raw_len = {
+        let mut cursor: &mut [u8] = &mut raw_buf;
+        if write!(&mut cursor, "{value:.decimals$}").is_err() {
+            return SharedString::from(fs::format_size(bytes).replace('.', ","));
+        }
+        raw_total - cursor.len()
+    };
+    let raw = &raw_buf[..raw_len];
+    let (int_part, frac_part) = match raw.iter().position(|&c| c == b'.') {
+        Some(i) => (&raw[..i], &raw[i + 1..]),
+        None => (raw, &raw[raw.len()..]),
+    };
+    let mut out = [0u8; 64];
+    let mut len = 0usize;
+    for (i, &c) in int_part.iter().enumerate() {
+        if i > 0 && (int_part.len() - i) % 3 == 0 {
+            out[len] = b'.';
+            len += 1;
+        }
+        out[len] = c;
+        len += 1;
+    }
+    if decimals > 0 && !frac_part.is_empty() {
+        out[len] = b',';
+        len += 1;
+        out[len..len + frac_part.len()].copy_from_slice(frac_part);
+        len += frac_part.len();
+    }
+    out[len] = b' ';
+    len += 1;
+    let unit = units[idx].as_bytes();
+    out[len..len + unit.len()].copy_from_slice(unit);
+    len += unit.len();
+    for c in &mut out[..len] {
+        if *c == b'.' {
+            *c = b',';
+        }
+    }
+    std::str::from_utf8(&out[..len])
+        .map(SharedString::from)
+        .unwrap_or_default()
+}
+
+fn format_date_shared(time: SystemTime) -> SharedString {
+    let secs = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&secs, &mut tm);
+    }
+    let mut buf = [0u8; 32];
+    let total = buf.len();
+    let len = {
+        let mut cursor: &mut [u8] = &mut buf;
+        if write!(
+            &mut cursor,
+            "{:02}/{:02}/{:04} {:02}:{:02}",
+            tm.tm_mday,
+            tm.tm_mon + 1,
+            tm.tm_year + 1900,
+            tm.tm_hour,
+            tm.tm_min
+        )
+        .is_err()
+        {
+            return SharedString::default();
+        }
+        total - cursor.len()
+    };
+    std::str::from_utf8(&buf[..len])
+        .map(SharedString::from)
+        .unwrap_or_default()
+}
+
+fn is_selected(selected: &HashSet<PathBuf>, path: &Path) -> bool {
+    if selected.is_empty() {
+        false
+    } else if selected.len() == 1 {
+        selected
+            .iter()
+            .next()
+            .is_some_and(|selected_path| selected_path.as_path() == path)
+    } else {
+        selected.contains(path)
+    }
 }
 
 fn place_label(label: &str) -> String {
@@ -355,10 +521,18 @@ fn nav_button(
     el
 }
 
-fn display_name(name: &str) -> String {
+fn display_name(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => stem.to_string(),
-        _ => name.to_string(),
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => stem,
+        _ => name,
+    }
+}
+
+fn entry_name(entry: &Entry, show_extensions: bool) -> &str {
+    if !show_extensions && !entry.is_dir() {
+        display_name(&entry.name)
+    } else {
+        entry.name.as_str()
     }
 }
 
@@ -891,12 +1065,29 @@ impl AppCx {
     }
 }
 
+#[derive(Default)]
+struct RowCache {
+    name: SharedString,
+    modified_key: Option<SystemTime>,
+    modified: SharedString,
+    size_key: Option<u64>,
+    size: SharedString,
+}
+
+struct RowPaint<'a> {
+    focused: bool,
+    hovered: bool,
+    app: &'a App,
+    cache: &'a mut RowCache,
+}
+
 struct RowView {
     app: WeakEntity<FileManagerApp>,
     visible_ix: usize,
     hovered: bool,
     hover_gen: u64,
     hover_epoch: Rc<Cell<u64>>,
+    cache: RowCache,
 }
 
 impl Render for RowView {
@@ -910,17 +1101,24 @@ impl Render for RowView {
         let ix = self.visible_ix;
         let focused = window.is_window_active();
         let hovered = self.hovered;
+        let cache = &mut self.cache;
         let element = app_entity.read_with(cx, |app, cx| {
             let view_mode = app.tab().view_mode;
             let width = list_viewport_width(app, window);
+            let paint = RowPaint {
+                focused,
+                hovered,
+                app: cx,
+                cache,
+            };
             match view_mode {
-                ViewMode::Details => app.render_row(ix, focused, width, &row_cx, hovered, cx),
-                ViewMode::List => app.render_list_row(ix, focused, &row_cx, hovered, cx),
+                ViewMode::Details => app.render_row(ix, width, &row_cx, paint),
+                ViewMode::List => app.render_list_row(ix, &row_cx, paint),
                 _ => {
                     let columns = app.columns_for(view_mode, width).max(1);
                     let (_, cell_h) = app.cell_size_for(view_mode);
                     let cell_w = width / columns as f32;
-                    app.render_icon_cell(ix, (cell_w, cell_h), focused, &row_cx, hovered, cx)
+                    app.render_icon_cell(ix, (cell_w, cell_h), &row_cx, paint)
                 }
             }
         });
@@ -1061,6 +1259,7 @@ fn row_view(
         hovered: false,
         hover_gen: 0,
         hover_epoch: hover_epoch.clone(),
+        cache: RowCache::default(),
     });
     rows.insert(visible_ix, view.clone());
     if rows.len() > 512 {
@@ -1758,26 +1957,31 @@ impl FileManagerApp {
         &self,
         visible_ix: usize,
         cell: (f32, f32),
-        focused: bool,
         cx: &AppCx,
-        hovered: bool,
-        app: &App,
+        paint: RowPaint,
     ) -> Stateful<Div> {
+        let RowPaint {
+            focused,
+            hovered,
+            app,
+            cache,
+        } = paint;
         let (cell_w, cell_h) = cell;
         let p = self.palette;
-        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+        let tab = self.tab();
+        let Some(&entry_ix) = tab.visible.get(visible_ix) else {
             return div().id(("icon-cell", visible_ix));
         };
-        let entry = &self.tab().entries[entry_ix];
-        let selected = self.tab().selected.contains(&entry.path);
+        let entry = &tab.entries[entry_ix];
+        let selected = is_selected(&tab.selected, &entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
         let cut = self.is_cut(&entry.path);
-        let name = if !self.tab().show_extensions && !entry.is_dir() {
-            display_name(&entry.name)
-        } else {
-            entry.name.clone()
-        };
-        let glyph = self.icon_size_for(self.tab().view_mode);
+        let expected_name = entry_name(entry, tab.show_extensions);
+        if cache.name.as_str() != expected_name {
+            cache.name = SharedString::from(expected_name);
+        }
+        let name = cache.name.clone();
+        let glyph = self.icon_size_for(tab.view_mode);
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
         let sel_bg = if focused {
@@ -1810,22 +2014,12 @@ impl FileManagerApp {
             .when(selected, |el| el.bg(rgb(sel_bg)))
             .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
             .when(cut, |el| el.opacity(0.5))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    app.cancel_path_edit(cx);
-                    app.blur_search(cx);
-                    app.click_row(visible_ix, event, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    app.cancel_path_edit(cx);
-                    app.blur_search(cx);
-                    app.click_row(visible_ix, event, cx);
-                }),
-            )
+            .on_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                if event.button != MouseButton::Left && event.button != MouseButton::Right {
+                    return;
+                }
+                app.click_row(visible_ix, event, cx);
+            }))
             .child(icon_element)
             .when(renaming, |el| {
                 el.child(rename_box(self.rename.as_ref().unwrap(), p))
@@ -1844,36 +2038,40 @@ impl FileManagerApp {
             })
     }
 
-    fn render_list_row(
-        &self,
-        visible_ix: usize,
-        focused: bool,
-        cx: &AppCx,
-        hovered: bool,
-        app: &App,
-    ) -> Stateful<Div> {
+    fn render_list_row(&self, visible_ix: usize, cx: &AppCx, paint: RowPaint) -> Stateful<Div> {
+        let RowPaint {
+            focused,
+            hovered,
+            app,
+            cache,
+        } = paint;
         let p = self.palette;
-        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+        let tab = self.tab();
+        let Some(&entry_ix) = tab.visible.get(visible_ix) else {
             return div().id(("list-row", visible_ix));
         };
-        let entry = &self.tab().entries[entry_ix];
-        let selected = self.tab().selected.contains(&entry.path);
+        let entry = &tab.entries[entry_ix];
+        let selected = is_selected(&tab.selected, &entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
         let cut = self.is_cut(&entry.path);
-        let name = if !self.tab().show_extensions && !entry.is_dir() {
-            display_name(&entry.name)
-        } else {
-            entry.name.clone()
-        };
+        let expected_name = entry_name(entry, tab.show_extensions);
+        if cache.name.as_str() != expected_name {
+            cache.name = SharedString::from(expected_name);
+        }
+        let name = cache.name.clone();
         let size = if entry.is_dir() {
-            String::new()
+            SharedString::default()
         } else {
-            format_size_es(entry.size)
+            if cache.size_key != Some(entry.size) {
+                cache.size_key = Some(entry.size);
+                cache.size = format_size_es_shared(entry.size);
+            }
+            cache.size.clone()
         };
-        let location = if self.tab().searching {
-            entry.location.clone()
+        let location = if tab.searching {
+            SharedString::from(entry.location.as_str())
         } else {
-            String::new()
+            SharedString::default()
         };
         let icon_element = file_thumb(entry, 18., &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_element(entry, p, app));
@@ -1882,12 +2080,13 @@ impl FileManagerApp {
         } else {
             p.bg_selected_inactive
         };
+        let row_h = self.cell_size_for(tab.view_mode).1;
         div()
             .id(("list-row", visible_ix))
             .relative()
             .flex()
             .items_center()
-            .h(px(self.cell_size_for(self.tab().view_mode).1))
+            .h(px(row_h))
             .w_full()
             .flex_none()
             .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
@@ -1911,22 +2110,12 @@ impl FileManagerApp {
                         })),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    app.cancel_path_edit(cx);
-                    app.blur_search(cx);
-                    app.click_row(visible_ix, event, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    app.cancel_path_edit(cx);
-                    app.blur_search(cx);
-                    app.click_row(visible_ix, event, cx);
-                }),
-            )
+            .on_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                if event.button != MouseButton::Left && event.button != MouseButton::Right {
+                    return;
+                }
+                app.click_row(visible_ix, event, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -1970,38 +2159,56 @@ impl FileManagerApp {
     fn render_row(
         &self,
         visible_ix: usize,
-        focused: bool,
         list_w: f32,
         cx: &AppCx,
-        hovered: bool,
-        app: &App,
+        paint: RowPaint,
     ) -> Stateful<Div> {
+        let RowPaint {
+            focused,
+            hovered,
+            app,
+            cache,
+        } = paint;
         let p = self.palette;
-        let Some(&entry_ix) = self.tab().visible.get(visible_ix) else {
+        let tab = self.tab();
+        let Some(&entry_ix) = tab.visible.get(visible_ix) else {
             return div().id(("row", visible_ix));
         };
-        let entry = &self.tab().entries[entry_ix];
-        let selected = self.tab().selected.contains(&entry.path);
+        let entry = &tab.entries[entry_ix];
+        let selected = is_selected(&tab.selected, &entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
         let cut = self.is_cut(&entry.path);
-        let searching = self.tab().searching;
+        let searching = tab.searching;
         let plan = column_plan(list_w, searching);
-        let name = if !self.tab().show_extensions && !entry.is_dir() {
-            display_name(&entry.name)
-        } else {
-            entry.name.clone()
+        let expected_name = entry_name(entry, tab.show_extensions);
+        if cache.name.as_str() != expected_name {
+            cache.name = SharedString::from(expected_name);
+        }
+        let name = cache.name.clone();
+        let modified = match entry.modified {
+            None => SharedString::default(),
+            Some(time) => {
+                if cache.modified_key != Some(time) {
+                    cache.modified_key = Some(time);
+                    cache.modified = format_date_shared(time);
+                }
+                cache.modified.clone()
+            }
         };
-        let modified = entry.modified.map(fs::format_date).unwrap_or_default();
-        let type_label = fs::type_label(entry);
+        let type_label = SharedString::new_static(fs::type_label(entry));
         let size = if entry.is_dir() {
-            String::new()
+            SharedString::default()
         } else {
-            format_size_es(entry.size)
+            if cache.size_key != Some(entry.size) {
+                cache.size_key = Some(entry.size);
+                cache.size = format_size_es_shared(entry.size);
+            }
+            cache.size.clone()
         };
         let location = if searching {
-            entry.location.clone()
+            SharedString::from(entry.location.as_str())
         } else {
-            String::new()
+            SharedString::default()
         };
         let icon_element = file_thumb(entry, 18., &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_element(entry, p, app));
@@ -2039,22 +2246,12 @@ impl FileManagerApp {
                         })),
                 )
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    app.cancel_path_edit(cx);
-                    app.blur_search(cx);
-                    app.click_row(visible_ix, event, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
-                    app.cancel_path_edit(cx);
-                    app.blur_search(cx);
-                    app.click_row(visible_ix, event, cx);
-                }),
-            )
+            .on_any_mouse_down(cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                if event.button != MouseButton::Left && event.button != MouseButton::Right {
+                    return;
+                }
+                app.click_row(visible_ix, event, cx);
+            }))
             .child(
                 div()
                     .flex()
