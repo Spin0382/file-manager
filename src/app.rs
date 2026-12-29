@@ -2822,13 +2822,31 @@ impl FileManagerApp {
                 .background_spawn(async move { fs::list_dir(&path) })
                 .await;
             this.update(cx, |app, cx| {
-                let Some(tab) = app.tabs.get_mut(tab_ix) else {
-                    return;
+                let refresh_results = {
+                    let Some(tab) = app.tabs.get_mut(tab_ix) else {
+                        return;
+                    };
+                    let mut refresh_results = false;
+                    if tab.searching
+                        && let Ok(entries) = result
+                    {
+                        let query = tab.filter.trim().to_string();
+                        if tab.search_scope == SearchScope::CurrentFolder && !query.is_empty() {
+                            let location = tab.path.to_string_lossy().into_owned();
+                            tab.entries = search::filter_entries(
+                                &entries,
+                                &query,
+                                tab.show_hidden,
+                                &location,
+                            );
+                            refresh_results = true;
+                        }
+                        tab.folder_entries = Some(entries);
+                    }
+                    refresh_results
                 };
-                if tab.searching
-                    && let Ok(entries) = result
-                {
-                    tab.folder_entries = Some(entries);
+                if refresh_results {
+                    app.finish_load(tab_ix);
                 }
                 cx.notify();
             })
