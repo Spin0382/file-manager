@@ -1,4 +1,5 @@
 use crate::archive::{self, ArchiveFormat};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -797,6 +798,144 @@ pub fn rename_selection_range(name: &str, is_dir: bool) -> (usize, usize) {
     }
 }
 
+pub fn split_name_extension(name: &str) -> Option<(&str, &str)> {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => Some((stem, ext)),
+        _ => None,
+    }
+}
+
+pub fn rename_display_text(
+    name: &str,
+    is_dir: bool,
+    show_extensions: bool,
+) -> (String, Option<String>) {
+    if !is_dir
+        && !show_extensions
+        && let Some((stem, ext)) = split_name_extension(name)
+    {
+        return (stem.to_string(), Some(format!(".{ext}")));
+    }
+    (name.to_string(), None)
+}
+
+pub fn rename_final_name(edited: &str, original_name: &str, hidden_ext: Option<&str>) -> String {
+    let edited = edited.trim();
+    if edited.is_empty() {
+        return String::new();
+    }
+    let Some(ext) = hidden_ext else {
+        return edited.to_string();
+    };
+    let Some(stem) = original_name.strip_suffix(ext) else {
+        return edited.to_string();
+    };
+    if edited == stem {
+        return original_name.to_string();
+    }
+    if edited.contains('.') {
+        return edited.to_string();
+    }
+    format!("{edited}{ext}")
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2]))
+        {
+            out.push((high << 4) | low);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let local_path;
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else {
+        let (host, tail) = rest.split_once('/')?;
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        local_path = format!("/{tail}");
+        &local_path
+    };
+    let bytes = percent_decode(path_part);
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// Parses clipboard text made of plain paths or file:// URIs, including the
+/// GNOME `x-special/gnome-copied-files` text form ("copy"/"cut" + URIs).
+/// Returns existing, deduplicated paths and whether the operation is a cut.
+pub fn parse_clipboard_paths(text: &str) -> (Vec<PathBuf>, bool) {
+    let mut cut = false;
+    let mut first_line = true;
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if first_line {
+            first_line = false;
+            if line.eq_ignore_ascii_case("cut") {
+                cut = true;
+                continue;
+            }
+            if line.eq_ignore_ascii_case("copy") {
+                continue;
+            }
+        }
+        let is_uri = line
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
+        let path = if is_uri {
+            file_uri_to_path(line)
+        } else {
+            Some(PathBuf::from(line))
+        };
+        let Some(path) = path else {
+            continue;
+        };
+        if path.as_os_str().is_empty() || std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    }
+    (paths, cut)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1275,108 @@ mod tests {
         assert_eq!(rename_selection_range("sin_extension", false), (0, 13));
         assert_eq!(rename_selection_range(".bashrc", false), (0, 7));
         assert_eq!(rename_selection_range("carpeta.vieja", true), (0, 13));
+    }
+
+    #[test]
+    fn rename_with_hidden_extension_keeps_or_replaces_extension() {
+        assert_eq!(
+            rename_display_text("documento.txt", false, false),
+            ("documento".to_string(), Some(".txt".to_string()))
+        );
+        assert_eq!(
+            rename_display_text("documento.txt", false, true),
+            ("documento.txt".to_string(), None)
+        );
+        assert_eq!(
+            rename_display_text("carpeta.vieja", true, false),
+            ("carpeta.vieja".to_string(), None)
+        );
+        assert_eq!(
+            rename_display_text(".bashrc", false, false),
+            (".bashrc".to_string(), None)
+        );
+        assert_eq!(
+            rename_display_text("sin_extension", false, false),
+            ("sin_extension".to_string(), None)
+        );
+
+        let hidden = Some(".txt");
+        assert_eq!(
+            rename_final_name("prueba", "documento.txt", hidden),
+            "prueba.txt"
+        );
+        assert_eq!(
+            rename_final_name("prueba.txt", "documento.txt", hidden),
+            "prueba.txt"
+        );
+        assert_eq!(
+            rename_final_name("prueba.md", "documento.txt", hidden),
+            "prueba.md"
+        );
+        assert_eq!(
+            rename_final_name("documento", "documento.txt", hidden),
+            "documento.txt"
+        );
+        assert_eq!(
+            rename_final_name("documento.v2", "documento.v2.txt", hidden),
+            "documento.v2.txt"
+        );
+        assert_eq!(rename_final_name("  ", "documento.txt", hidden), "");
+        assert_eq!(
+            rename_final_name("prueba.txt", "documento.txt", None),
+            "prueba.txt"
+        );
+        assert_eq!(
+            rename_final_name("prueba.txt.txt", "documento.txt", None),
+            "prueba.txt.txt"
+        );
+    }
+
+    #[test]
+    fn file_uris_and_clipboard_text_parse_paths() {
+        assert_eq!(percent_decode("a%20b%2Fc"), b"a b/c");
+        assert_eq!(percent_decode("100%ZZ%2"), b"100%ZZ%2");
+        assert_eq!(
+            file_uri_to_path("file:///tmp/a%20b.txt"),
+            Some(PathBuf::from("/tmp/a b.txt"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/tmp/x.txt"),
+            Some(PathBuf::from("/tmp/x.txt"))
+        );
+        assert_eq!(file_uri_to_path("file://remote/tmp/x.txt"), None);
+        assert_eq!(file_uri_to_path("http://example.com/x"), None);
+        assert_eq!(file_uri_to_path("file://"), None);
+
+        let dir = temp_dir("clip");
+        let con_espacio = dir.join("con espacio.txt");
+        let b = dir.join("b.txt");
+        fs::write(&con_espacio, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        let uri_a = format!("file://{}/con%20espacio.txt", dir.display());
+        let uri_b = format!("file://localhost{}", b.display());
+        let plain_a = con_espacio.display().to_string();
+        let plain_b = b.display().to_string();
+
+        let (paths, cut) = parse_clipboard_paths(&format!("{plain_a}\n{plain_b}\n{plain_a}"));
+        assert!(!cut);
+        assert_eq!(paths, vec![con_espacio.clone(), b.clone()]);
+
+        let (paths, cut) = parse_clipboard_paths(&format!("{uri_a}\n{uri_b}\n{plain_a}"));
+        assert!(!cut);
+        assert_eq!(paths, vec![con_espacio.clone(), b.clone()]);
+
+        let (paths, cut) = parse_clipboard_paths(&format!("cut\n{uri_b}\nmissing.txt"));
+        assert!(cut);
+        assert_eq!(paths, vec![b.clone()]);
+
+        let (paths, cut) = parse_clipboard_paths(&format!("copy\n{uri_a}"));
+        assert!(!cut);
+        assert_eq!(paths, vec![con_espacio.clone()]);
+
+        let (paths, cut) = parse_clipboard_paths("not a path\nfile:///no/existe\nhttp://x");
+        assert!(!cut);
+        assert!(paths.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

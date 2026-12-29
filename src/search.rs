@@ -80,13 +80,6 @@ fn term_score(lower: &str, term: &str) -> Option<u32> {
         }
         return Some(2);
     }
-    if term.chars().count() == 1 {
-        return if lower.starts_with(term) {
-            Some(0)
-        } else {
-            None
-        };
-    }
     if lower.starts_with(term) {
         return Some(0);
     }
@@ -387,12 +380,53 @@ mod tests {
     }
 
     #[test]
-    fn single_char_queries_only_match_prefix() {
-        assert!(matches_query("foto.png", "f"));
-        assert!(matches_query("foto.png", "F"));
-        assert!(!matches_query("foto.png", "o"));
-        assert!(!matches_query("foto.png", "."));
+    fn single_char_queries_use_full_relevance() {
+        assert_eq!(score_query("foto.png", "f"), Some(0));
+        assert_eq!(score_query("foto.png", "F"), Some(0));
+        assert_eq!(score_query("foto.png", "o"), Some(2));
+        assert_eq!(score_query("foto.png", "."), Some(2));
+        assert_eq!(score_query("notas.md", "s"), Some(2));
+        assert_eq!(score_query("notas.md", "m"), Some(1));
+        assert_eq!(score_query("mi_archivo.txt", "a"), Some(1));
+        assert_eq!(score_query("foto.png", "z"), None);
         assert_eq!(score_query("foto.png", "fo"), Some(0));
+        assert!(matches_query("notas.md", "s"));
+        assert!(matches_query("notas.md", "."));
+        assert!(matches_query("Informe final.pdf", "f p"));
+    }
+
+    #[test]
+    fn rerunning_search_reflects_renames_and_deletes() {
+        let root = temp_dir("refresh");
+        let file = root.join("notas.md");
+        fs::write(&file, b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let options = SearchOptions {
+            scope: SearchScope::CurrentFolder,
+            ..SearchOptions::default()
+        };
+        let outcome = search_dir(&root, "nota", &options, &cancel).unwrap();
+        let names: Vec<&str> = outcome.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["notas.md"]);
+
+        fs::rename(&file, root.join("nota_buscada.md")).unwrap();
+        let outcome = search_dir(&root, "nota", &options, &cancel).unwrap();
+        let names: Vec<&str> = outcome.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["nota_buscada.md"]);
+
+        let filtered = filter_entries(
+            &crate::fs::list_dir(&root).unwrap(),
+            "nota",
+            false,
+            &root.to_string_lossy(),
+        );
+        let names: Vec<&str> = filtered.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["nota_buscada.md"]);
+
+        fs::remove_file(root.join("nota_buscada.md")).unwrap();
+        let outcome = search_dir(&root, "nota", &options, &cancel).unwrap();
+        assert!(outcome.entries.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
