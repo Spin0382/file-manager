@@ -787,7 +787,7 @@ fn props_icon(
     cx: &App,
 ) -> AnyElement {
     if is_dir {
-        folder_icon_sized(p, size).into_any_element()
+        folder_icon_sized(p, size, cx)
     } else if let Some(image) = file_icon_image(icon_name, size, cx) {
         img(image)
             .w(px(size))
