@@ -479,17 +479,61 @@ pub fn launch(app: &AppEntry, path: &Path) -> Result<(), String> {
         .map_err(|error| format!("No se pudo abrir con {}: {error}", app.name))
 }
 
-pub fn launch_default(path: &Path) -> Result<(), String> {
-    match Command::new("xdg-open").arg(path).spawn() {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Command::new("gio")
-            .arg("open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|gio_error| format!("No se pudo abrir: {gio_error}")),
+pub fn spawn_default(path: &Path) -> Result<std::process::Child, String> {
+    let mut xdg = Command::new("xdg-open");
+    xdg.arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    match xdg.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut gio = Command::new("gio");
+            gio.arg("open")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+            gio.spawn()
+                .map_err(|gio_error| format!("No se pudo abrir: {gio_error}"))
+        }
         Err(error) => Err(format!("No se pudo abrir: {error}")),
     }
+}
+
+pub fn check_default_status(
+    output: std::io::Result<std::process::Output>,
+    path: &Path,
+) -> Result<(), String> {
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.display().to_string());
+            if stderr.is_empty() {
+                let code = output
+                    .status
+                    .code()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                Err(format!("No se pudo abrir «{name}» (código {code})"))
+            } else {
+                let first_line = stderr.lines().next().unwrap_or("").trim();
+                Err(format!("No se pudo abrir «{name}»: {first_line}"))
+            }
+        }
+        Err(error) => Err(format!("No se pudo abrir «{}»: {error}", path.display())),
+    }
+}
+
+pub fn launch_default(path: &Path) -> Result<(), String> {
+    let child = spawn_default(path)?;
+    let output = child.wait_with_output();
+    check_default_status(output, path)
 }
 
 #[cfg(test)]
@@ -613,6 +657,43 @@ MimeType=text/plain;application/x-zerosize;
             expand_exec(&["app".into(), "--file=%f".into(), "%i".into()], path),
             vec!["app", "--file=/tmp/foto.png"]
         );
+    }
+
+    #[test]
+    fn default_launch_reports_failures() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+        let path = Path::new("/tmp/raro.zzz");
+        let ok = check_default_status(
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            path,
+        );
+        assert!(ok.is_ok());
+        let failed = check_default_status(
+            Ok(Output {
+                status: ExitStatus::from_raw(4 << 8),
+                stdout: Vec::new(),
+                stderr: b"sin aplicacion\n".to_vec(),
+            }),
+            path,
+        )
+        .unwrap_err();
+        assert!(failed.contains("raro.zzz"));
+        assert!(failed.contains("sin aplicacion"));
+        let empty = check_default_status(
+            Ok(Output {
+                status: ExitStatus::from_raw(3 << 8),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+            path,
+        )
+        .unwrap_err();
+        assert!(empty.contains("código 3"));
     }
 
     #[test]

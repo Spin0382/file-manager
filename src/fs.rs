@@ -174,8 +174,14 @@ pub fn visible_indices(entries: &[Entry], query: &str, show_hidden: bool) -> Vec
         .collect()
 }
 
-fn fold_char(c: char) -> char {
-    match c {
+#[derive(Clone, Copy)]
+struct CollationChar {
+    ch: char,
+    weight: u32,
+}
+
+fn collate_char(c: char) -> CollationChar {
+    let folded = match c {
         'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' => 'a',
         'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'e',
         'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'i',
@@ -185,19 +191,25 @@ fn fold_char(c: char) -> char {
         'ç' | 'Ç' => 'c',
         'ý' | 'ÿ' | 'Ý' | 'Ÿ' => 'y',
         other => other.to_ascii_lowercase(),
-    }
+    };
+    let weight = if c == 'ñ' || c == 'Ñ' {
+        ('n' as u32) * 2 + 1
+    } else {
+        (folded as u32) * 2
+    };
+    CollationChar { ch: folded, weight }
 }
 
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().map(fold_char).peekable();
-    let mut bi = b.chars().map(fold_char).peekable();
+    let mut ai = a.chars().map(collate_char).peekable();
+    let mut bi = b.chars().map(collate_char).peekable();
     loop {
         match (ai.peek().copied(), bi.peek().copied()) {
             (None, None) => return a.cmp(b),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(ca), Some(cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                if ca.ch.is_ascii_digit() && cb.ch.is_ascii_digit() {
                     let na = take_number(&mut ai);
                     let nb = take_number(&mut bi);
                     if na != nb {
@@ -206,8 +218,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 } else {
                     ai.next();
                     bi.next();
-                    if ca != cb {
-                        return ca.cmp(&cb);
+                    if ca.weight != cb.weight {
+                        return ca.weight.cmp(&cb.weight);
                     }
                 }
             }
@@ -215,10 +227,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn take_number<I: Iterator<Item = char>>(it: &mut std::iter::Peekable<I>) -> u64 {
+fn take_number<I: Iterator<Item = CollationChar>>(it: &mut std::iter::Peekable<I>) -> u64 {
     let mut n = 0u64;
-    while let Some(&c) = it.peek() {
-        let Some(d) = c.to_digit(10) else { break };
+    while let Some(&item) = it.peek() {
+        let Some(d) = item.ch.to_digit(10) else { break };
         n = n.saturating_mul(10).saturating_add(u64::from(d));
         it.next();
     }
@@ -318,10 +330,14 @@ pub fn format_date_full(time: SystemTime) -> String {
 }
 
 pub fn type_label(entry: &Entry) -> &'static str {
-    if entry.is_symlink {
+    type_label_parts(entry.is_dir(), entry.is_symlink, &entry.ext)
+}
+
+pub fn type_label_parts(is_dir: bool, is_symlink: bool, ext: &str) -> &'static str {
+    if is_symlink {
         return "acceso directo";
     }
-    type_label_for(entry.is_dir(), &entry.ext)
+    type_label_for(is_dir, ext)
 }
 
 pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
@@ -521,6 +537,38 @@ mod tests {
     }
 
     #[test]
+    fn spanish_collation_places_enye_between_n_and_o() {
+        assert_eq!(natural_cmp("n", "ñ"), Ordering::Less);
+        assert_eq!(natural_cmp("ñ", "o"), Ordering::Less);
+        assert_eq!(natural_cmp("na", "ña"), Ordering::Less);
+        assert_eq!(natural_cmp("ña", "o"), Ordering::Less);
+        assert_eq!(natural_cmp("niño", "nube"), Ordering::Less);
+        assert_eq!(natural_cmp("canción", "casa"), Ordering::Less);
+        let mut entries = vec![
+            entry("o.txt", EntryKind::File, 1, "txt"),
+            entry("ñ.txt", EntryKind::File, 1, "txt"),
+            entry("na.txt", EntryKind::File, 1, "txt"),
+            entry("n.txt", EntryKind::File, 1, "txt"),
+        ];
+        sort_entries(&mut entries, SortKey::Name, true);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["n.txt", "na.txt", "ñ.txt", "o.txt"]);
+        sort_entries_with(&mut entries, SortKey::Name, false, false);
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["o.txt", "ñ.txt", "na.txt", "n.txt"]);
+
+        let mut accented = vec![
+            entry("o.txt", EntryKind::File, 1, "txt"),
+            entry("ñandú.txt", EntryKind::File, 1, "txt"),
+            entry("árbol.txt", EntryKind::File, 1, "txt"),
+            entry("avión.txt", EntryKind::File, 1, "txt"),
+        ];
+        sort_entries_with(&mut accented, SortKey::Name, true, false);
+        let names: Vec<&str> = accented.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["árbol.txt", "avión.txt", "ñandú.txt", "o.txt"]);
+    }
+
+    #[test]
     fn filter_hides_dotfiles_unless_enabled() {
         let entries = vec![
             entry("visible.txt", EntryKind::File, 1, "txt"),
@@ -568,6 +616,13 @@ mod tests {
 
     #[test]
     fn type_labels_cover_new_types() {
+        assert_eq!(type_label_parts(false, true, "txt"), "acceso directo");
+        assert_eq!(type_label_parts(true, true, ""), "acceso directo");
+        assert_eq!(type_label_parts(true, false, ""), "carpeta");
+        assert_eq!(
+            type_label_parts(false, false, "txt"),
+            "documento de texto sin formato"
+        );
         assert_eq!(type_label_for(false, "csv"), "hoja de cálculo CSV");
         assert_eq!(type_label_for(false, "zip"), "carpeta comprimida (en zip)");
         assert_eq!(type_label_for(false, "desktop"), "acceso directo");

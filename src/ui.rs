@@ -1,11 +1,11 @@
 use crate::app::{
-    ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag, FileManagerApp,
-    ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor, OpenWithState,
-    PropertiesState, ROW_HEIGHT, RenameState, Tab, TabDrag, ThemeChoice, ThumbState, ViewMode,
-    drop_target_allows, is_quick_action, tab_drop_target, tab_title,
+    COL_NAME_MIN, ColumnId, ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag,
+    FileManagerApp, ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor,
+    OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, Tab, TabDrag, ThemeChoice, ThumbState,
+    ViewMode, clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target, tab_title,
 };
 use crate::fs::{self, Entry, SortKey};
-use crate::ops::ConflictPolicy;
+use crate::ops::{self, ConflictPolicy};
 use crate::places::{self, Place, PlaceKind};
 use crate::props;
 use crate::theme::{Palette, ThemeMode};
@@ -33,10 +33,8 @@ const SLIDER_W: f32 = 180.0;
 const SCROLLBAR_GUTTER: f32 = 14.0;
 const DETAILS_PANE_W: f32 = 280.0;
 const PREVIEW_PANE_W: f32 = 320.0;
-const COL_LOCATION_W: f32 = 200.0;
-const COL_MODIFIED_W: f32 = 150.0;
-const COL_TYPE_W: f32 = 124.0;
 const COL_SIZE_W: f32 = 80.0;
+const HSCROLLBAR_H: f32 = 14.0;
 const TAB_H: f32 = 30.0;
 const TAB_MAX_W: f32 = 240.0;
 const TAB_MIN_W: f32 = 104.0;
@@ -730,6 +728,24 @@ fn user_name() -> String {
         .unwrap_or_else(|| "Inicio".to_string())
 }
 
+fn format_trash_date(raw: &str) -> String {
+    raw.trim().replace('T', " ")
+}
+
+fn display_location(location: &str) -> String {
+    let trash = places::trash_dir();
+    let path = Path::new(location);
+    if let Ok(rest) = path.strip_prefix(&trash) {
+        if rest.as_os_str().is_empty() {
+            "Papelera de reciclaje".to_string()
+        } else {
+            format!("Papelera de reciclaje/{}", rest.display())
+        }
+    } else {
+        location.to_string()
+    }
+}
+
 fn same_action(a: &MenuAction, b: &MenuAction) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
@@ -740,9 +756,31 @@ fn quick_action_meta(action: &MenuAction) -> Option<(&'static str, &'static str)
         MenuAction::Copy => Some(("copy", "Copiar")),
         MenuAction::Rename => Some(("rename", "Cambiar nombre")),
         MenuAction::Share => Some(("share", "Compartir")),
+        MenuAction::RestoreFromTrash => Some(("arrow_clockwise", "Restaurar")),
         MenuAction::Delete => Some(("delete", "Eliminar")),
         _ => None,
     }
+}
+
+fn quick_actions_for_menu(menu: &Menu) -> Vec<MenuAction> {
+    let mut actions = Vec::new();
+    for candidate in [
+        MenuAction::Cut,
+        MenuAction::Copy,
+        MenuAction::Rename,
+        MenuAction::Share,
+        MenuAction::RestoreFromTrash,
+        MenuAction::Delete,
+    ] {
+        if let Some(item) = menu
+            .items
+            .iter()
+            .find(|item| same_action(&item.action, &candidate))
+        {
+            actions.push(item.action.clone());
+        }
+    }
+    actions
 }
 
 fn quick_button_width(label: &str) -> f32 {
@@ -764,13 +802,7 @@ fn menu_size(menu: &Menu) -> (f32, f32) {
     let top = menu_has_top_row(menu);
     let mut width: f32 = if top {
         let mut w = 8.0;
-        for action in [
-            MenuAction::Cut,
-            MenuAction::Copy,
-            MenuAction::Rename,
-            MenuAction::Share,
-            MenuAction::Delete,
-        ] {
+        for action in quick_actions_for_menu(menu) {
             if let Some((_, label)) = quick_action_meta(&action) {
                 w += quick_button_width(label);
             }
@@ -1018,42 +1050,122 @@ fn props_icon(
     }
 }
 
-#[derive(Clone, Copy)]
-struct ColumnPlan {
-    location: bool,
-    modified: bool,
-    kind: bool,
-    size: bool,
+struct EffectiveColumns {
+    name: f32,
+    location: f32,
+    modified: f32,
+    kind: f32,
+    size: f32,
+    total: f32,
+    show_location: bool,
+    max_scroll: f32,
+    h_scroll: f32,
 }
 
-fn column_plan(width: f32, searching: bool) -> ColumnPlan {
-    let mut plan = ColumnPlan {
-        location: searching,
-        modified: true,
-        kind: true,
-        size: true,
+fn effective_columns(app: &FileManagerApp, list_w: f32) -> EffectiveColumns {
+    let tab = app.tab();
+    let searching = tab.searching;
+    let widths = app.column_widths;
+    let location = clamp_column_width(ColumnId::Location, widths.location);
+    let modified = clamp_column_width(ColumnId::Modified, widths.modified);
+    let kind = clamp_column_width(ColumnId::Kind, widths.kind);
+    let size = clamp_column_width(ColumnId::Size, widths.size);
+    let fixed = modified + kind + size + if searching { location } else { 0.0 };
+    let name = match widths.name {
+        Some(width) => clamp_column_width(ColumnId::Name, width),
+        None => (list_w - fixed).max(COL_NAME_MIN),
     };
-    let fixed = |plan: &ColumnPlan| -> f32 {
-        (if plan.location { COL_LOCATION_W } else { 0.0 })
-            + (if plan.modified { COL_MODIFIED_W } else { 0.0 })
-            + (if plan.kind { COL_TYPE_W } else { 0.0 })
-            + (if plan.size { COL_SIZE_W } else { 0.0 })
-    };
-    let min_name = 160.0;
-    while fixed(&plan) + min_name > width {
-        if plan.kind {
-            plan.kind = false;
-        } else if plan.modified {
-            plan.modified = false;
-        } else if plan.size {
-            plan.size = false;
-        } else if plan.location {
-            plan.location = false;
-        } else {
-            break;
+    let total = name + fixed;
+    let max_scroll = (total - list_w).max(0.0);
+    let h_scroll = tab.h_scroll.clamp(0.0, max_scroll);
+    app.h_scroll_max.set(max_scroll);
+    EffectiveColumns {
+        name,
+        location,
+        modified,
+        kind,
+        size,
+        total,
+        show_location: searching,
+        max_scroll,
+        h_scroll,
+    }
+}
+
+fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let factor = match ch {
+            'i' | 'l' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.32,
+            'm' | 'w' | 'M' | 'W' => 0.86,
+            ' ' => 0.28,
+            c if c.is_ascii_uppercase() => 0.68,
+            c if c.is_ascii_digit() => 0.56,
+            c if c.is_ascii() => 0.52,
+            _ => 0.62,
+        };
+        width += factor * font_size;
+    }
+    width
+}
+
+fn auto_fit_column_width(app: &FileManagerApp, column: ColumnId) -> f32 {
+    let tab = app.tab();
+    match column {
+        ColumnId::Name => {
+            let mut widest = estimate_text_width("Nombre", 12.5);
+            for &ix in &tab.visible {
+                if let Some(entry) = tab.entries.get(ix) {
+                    let text = entry_name(entry, tab.show_extensions);
+                    widest = widest.max(estimate_text_width(text, 13.5));
+                }
+            }
+            clamp_column_width(ColumnId::Name, widest + 56.0)
+        }
+        ColumnId::Location => {
+            let mut widest = estimate_text_width("Ubicación", 12.5);
+            for &ix in &tab.visible {
+                if let Some(entry) = tab.entries.get(ix) {
+                    let location = display_location(&entry.location);
+                    widest = widest.max(estimate_text_width(&location, 12.0));
+                }
+            }
+            clamp_column_width(ColumnId::Location, widest + 28.0)
+        }
+        ColumnId::Modified => {
+            let mut widest = estimate_text_width("Fecha de modificación", 12.5);
+            for &ix in &tab.visible {
+                if let Some(entry) = tab.entries.get(ix)
+                    && let Some(time) = entry.modified
+                {
+                    let text = format_date_shared(time);
+                    widest = widest.max(estimate_text_width(text.as_str(), 12.0));
+                }
+            }
+            clamp_column_width(ColumnId::Modified, widest + 28.0)
+        }
+        ColumnId::Kind => {
+            let mut widest = estimate_text_width("Tipo", 12.5);
+            for &ix in &tab.visible {
+                if let Some(entry) = tab.entries.get(ix) {
+                    widest = widest.max(estimate_text_width(fs::type_label(entry), 12.0));
+                }
+            }
+            clamp_column_width(ColumnId::Kind, widest + 28.0)
+        }
+        ColumnId::Size => {
+            let mut widest = estimate_text_width("Tamaño", 12.5);
+            for &ix in &tab.visible {
+                if let Some(entry) = tab.entries.get(ix)
+                    && !entry.is_dir()
+                {
+                    let text = format_size_es_shared(entry.size);
+                    widest = widest.max(estimate_text_width(text.as_str(), 12.0));
+                }
+            }
+            clamp_column_width(ColumnId::Size, widest + 28.0)
         }
     }
-    plan
 }
 
 #[derive(Clone, Copy)]
@@ -1225,6 +1337,19 @@ fn status_menu_button(
 
 #[derive(Clone)]
 struct SidebarDrag;
+
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    column: ColumnId,
+}
+
+#[derive(Clone)]
+struct HScrollDrag {
+    bounds: BoundsCell,
+    max_scroll: f32,
+    thumb_w: f32,
+    grab: Rc<Cell<f32>>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SliderKind {
@@ -1404,6 +1529,26 @@ impl Render for RowView {
             }
         });
         element
+            .on_scroll(cx.listener(|row, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(24.));
+                let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                let amount = if dx.abs() > 0.01 {
+                    dx
+                } else if event.modifiers.shift {
+                    dy
+                } else {
+                    0.0
+                };
+                if amount.abs() > 0.01 {
+                    let handled = row
+                        .app
+                        .update(cx, |app, cx| app.scroll_horizontal(amount, cx))
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_hover(cx.listener(|row, hovered: &bool, _, cx| {
                 if *hovered {
                     if row.hovered {
@@ -1553,6 +1698,7 @@ struct FileList {
     app: WeakEntity<FileManagerApp>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     hover_epoch: Rc<Cell<u64>>,
+    h_drag_grab: Rc<Cell<f32>>,
 }
 
 impl FileList {
@@ -1561,64 +1707,207 @@ impl FileList {
             app,
             rows: Rc::new(RefCell::new(HashMap::new())),
             hover_epoch: Rc::new(Cell::new(0)),
+            h_drag_grab: Rc::new(Cell::new(0.0)),
         }
     }
 
     fn render_list_header(&self, app: &FileManagerApp, list_w: f32, cx: &Context<Self>) -> Div {
         let p = app.palette;
-        let searching = app.tab().searching;
-        let plan = column_plan(list_w, searching);
-        let mut el = div()
+        let cols = effective_columns(app, list_w);
+        let mut inner = div()
             .flex()
             .items_center()
-            .h(px(LIST_HEADER_H))
+            .h_full()
             .flex_none()
-            .bg(rgb(p.bg_content))
-            .text_color(rgb(p.text_secondary))
-            .child(self.header_cell(app, "Nombre", SortKey::Name, None, false, cx));
-        if plan.location {
-            el = el.child(self.header_cell(
+            .w(px(cols.total))
+            .ml(px(-cols.h_scroll))
+            .child(self.header_cell(
+                app,
+                "Nombre",
+                SortKey::Name,
+                ColumnId::Name,
+                cols.name,
+                false,
+                cx,
+            ));
+        if cols.show_location {
+            inner = inner.child(self.header_cell(
                 app,
                 "Ubicación",
                 SortKey::Name,
-                Some(COL_LOCATION_W),
+                ColumnId::Location,
+                cols.location,
                 false,
                 cx,
             ));
         }
-        if plan.modified {
-            el = el.child(self.header_cell(
+        inner = inner
+            .child(self.header_cell(
                 app,
                 "Fecha de modificación",
                 SortKey::Modified,
-                Some(COL_MODIFIED_W),
+                ColumnId::Modified,
+                cols.modified,
                 false,
                 cx,
-            ));
-        }
-        if plan.kind {
-            el =
-                el.child(self.header_cell(app, "Tipo", SortKey::Type, Some(COL_TYPE_W), false, cx));
-        }
-        if plan.size {
-            el = el.child(self.header_cell(
+            ))
+            .child(self.header_cell(
+                app,
+                "Tipo",
+                SortKey::Type,
+                ColumnId::Kind,
+                cols.kind,
+                false,
+                cx,
+            ))
+            .child(self.header_cell(
                 app,
                 "Tamaño",
                 SortKey::Size,
-                Some(COL_SIZE_W),
+                ColumnId::Size,
+                cols.size,
                 true,
                 cx,
             ));
-        }
-        el
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(LIST_HEADER_H))
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .bg(rgb(p.bg_content))
+            .text_color(rgb(p.text_secondary))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(24.));
+                let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                let amount = if dx.abs() > 0.01 {
+                    dx
+                } else if event.modifiers.shift {
+                    dy
+                } else {
+                    0.0
+                };
+                if amount.abs() > 0.01 {
+                    let handled = this
+                        .app
+                        .update(cx, |app, cx| app.scroll_horizontal(amount, cx))
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .child(inner)
     }
 
+    fn render_hscrollbar(
+        &self,
+        app: &FileManagerApp,
+        list_w: f32,
+        cols: &EffectiveColumns,
+        cx: &Context<Self>,
+    ) -> Div {
+        let p = app.palette;
+        let track_w = (list_w + SCROLLBAR_GUTTER - 8.0).max(1.0);
+        let visible_ratio = if cols.total > 0.0 {
+            ((cols.total - cols.max_scroll) / cols.total).clamp(0.08, 1.0)
+        } else {
+            1.0
+        };
+        let thumb_w = (track_w * visible_ratio).clamp(28.0, track_w);
+        let travel = (track_w - thumb_w).max(0.0);
+        let thumb_left = if cols.max_scroll > 0.0 && travel > 0.0 {
+            (cols.h_scroll / cols.max_scroll).clamp(0.0, 1.0) * travel
+        } else {
+            0.0
+        };
+        let track_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+        let probe_bounds = track_bounds.clone();
+        let drag_bounds = track_bounds.clone();
+        let thumb_bounds = track_bounds.clone();
+        let click_bounds = track_bounds.clone();
+        let grab = self.h_drag_grab.clone();
+        let grab_down = grab.clone();
+        let grab_drag = grab.clone();
+        let max_scroll = cols.max_scroll;
+        let thumb = div()
+            .id("hscroll-thumb")
+            .absolute()
+            .top(px(2.))
+            .bottom(px(2.))
+            .left(px(thumb_left))
+            .w(px(thumb_w))
+            .rounded(px(4.))
+            .bg(rgb(p.scrollbar))
+            .hover(|s| s.bg(rgb(p.scrollbar_hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let bounds = thumb_bounds.get();
+                    let track_left = f32::from(bounds.origin.x);
+                    grab_down.set(f32::from(event.position.x) - track_left - thumb_left);
+                }),
+            )
+            .on_drag(
+                HScrollDrag {
+                    bounds: drag_bounds,
+                    max_scroll,
+                    thumb_w,
+                    grab: grab_drag,
+                },
+                |_, _, _, cx| cx.new(|_| EmptyView),
+            );
+        let track = div()
+            .id("hscroll-track")
+            .relative()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .h(px(10.))
+            .mx(px(4.))
+            .my(px(2.))
+            .rounded(px(5.))
+            .bg(rgb(p.bg_input))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let bounds = click_bounds.get();
+                    let left = f32::from(bounds.origin.x);
+                    let width = f32::from(bounds.size.width).max(1.0);
+                    let travel = (width - thumb_w).max(0.0);
+                    if travel <= 0.0 || max_scroll <= 0.0 {
+                        return;
+                    }
+                    let x = f32::from(event.position.x) - left - thumb_w / 2.0;
+                    let ratio = (x / travel).clamp(0.0, 1.0);
+                    let target = ratio * max_scroll;
+                    let _ = this.app.update(cx, |app, cx| app.set_h_scroll(target, cx));
+                }),
+            )
+            .child(bounds_probe(probe_bounds))
+            .child(thumb);
+        div()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(HSCROLLBAR_H))
+            .flex_none()
+            .child(track)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn header_cell(
         &self,
         app: &FileManagerApp,
         label: &'static str,
         key: SortKey,
-        width: Option<f32>,
+        column: ColumnId,
+        width: f32,
         right: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -1632,8 +1921,9 @@ impl FileList {
             .items_center()
             .gap(px(4.))
             .h_full()
-            .px(px(8.))
+            .w(px(width))
             .flex_none()
+            .px(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(p.bg_row_hover)))
             .on_mouse_down(
@@ -1642,11 +1932,6 @@ impl FileList {
                     let _ = this.app.update(cx, |app, cx| app.sort_by(key, cx));
                 }),
             );
-        if let Some(width) = width {
-            el = el.w(px(width)).px(px(6.));
-        } else {
-            el = el.flex_1().min_w_0();
-        }
         if right {
             el = el.justify_end();
         }
@@ -1671,18 +1956,39 @@ impl FileList {
             );
         }
         el = el.child(div().truncate().child(label));
-        if width.is_some() {
-            el = el.child(
-                div()
-                    .absolute()
-                    .right_0()
-                    .top(px(6.))
-                    .w(px(1.))
-                    .h(px(16.))
-                    .bg(rgb(p.border_subtle)),
-            );
-        }
-        el
+        let separator = div()
+            .id(SharedString::from(format!("hdr-resize-{label}")))
+            .absolute()
+            .right_0()
+            .top_0()
+            .h_full()
+            .w(px(7.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|s| s.bg(rgb(p.border_strong)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        let _ = this.app.update(cx, |app, cx| {
+                            let width = auto_fit_column_width(app, column);
+                            app.column_widths.set(column, width);
+                            cx.notify();
+                        });
+                    } else {
+                        let x = f32::from(event.position.x);
+                        let _ = this.app.update(cx, |app, _| {
+                            app.begin_column_resize(column, width, x);
+                        });
+                    }
+                }),
+            )
+            .on_drag(ColumnDrag { column }, |_, _, _, cx| cx.new(|_| EmptyView))
+            .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border_subtle)));
+        el.child(separator)
     }
 }
 
@@ -1750,6 +2056,16 @@ impl Render for FileList {
         } else {
             None
         };
+        let hbar = if view_mode == ViewMode::Details {
+            let cols = effective_columns(app, width);
+            if cols.total > width + 0.5 {
+                Some(self.render_hscrollbar(app, width, &cols, cx))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let app_weak = self.app.clone();
         let rows = self.rows.clone();
         let hover_epoch = self.hover_epoch.clone();
@@ -1770,13 +2086,22 @@ impl Render for FileList {
                 hover_epoch.clone(),
             )
         });
+        let list_row = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(list_view)
+            .child(scrollbar_view);
         let body = div()
             .relative()
             .flex()
+            .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
-            .child(list_view)
-            .child(scrollbar_view)
+            .child(list_row)
+            .when_some(hbar, |el, hbar| el.child(hbar))
             .when(loading && len == 0, |el| {
                 el.child(
                     div()
@@ -2539,12 +2864,13 @@ impl FileManagerApp {
                         .child(name),
                 )
             });
-        let el = if renaming {
+        let in_trash = entry.path.starts_with(places::trash_dir());
+        let el = if renaming || in_trash {
             el
         } else {
             attach_drag_source(el, entry, cx)
         };
-        if entry.is_dir() {
+        if entry.is_dir() && !in_trash {
             attach_drop_target(el, p, DropTarget::Folder(entry.path.clone()))
         } else {
             el
@@ -2589,7 +2915,7 @@ impl FileManagerApp {
             cache.size.clone()
         };
         let location = if tab.searching {
-            SharedString::from(entry.location.as_str())
+            SharedString::from(display_location(&entry.location))
         } else {
             SharedString::default()
         };
@@ -2658,12 +2984,14 @@ impl FileManagerApp {
                     .when(!location.is_empty(), |el| {
                         el.child(
                             div()
+                                .id(("list-row-location", visible_ix))
                                 .w(px(180.))
                                 .flex_none()
                                 .truncate()
                                 .text_xs()
                                 .text_color(rgb(p.text_secondary))
-                                .child(location),
+                                .tooltip(tooltip(location.clone(), p))
+                                .child(location.clone()),
                         )
                     }),
             )
@@ -2677,12 +3005,13 @@ impl FileManagerApp {
                     .text_color(rgb(p.text_secondary))
                     .child(size),
             );
-        let el = if renaming {
+        let in_trash = entry.path.starts_with(places::trash_dir());
+        let el = if renaming || in_trash {
             el
         } else {
             attach_drag_source(el, entry, cx)
         };
-        if entry.is_dir() {
+        if entry.is_dir() && !in_trash {
             attach_drop_target(el, p, DropTarget::Folder(entry.path.clone()))
         } else {
             el
@@ -2712,12 +3041,8 @@ impl FileManagerApp {
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
         let cut = self.is_cut(&entry.path);
         let searching = tab.searching;
-        let plan = column_plan(list_w, searching);
-        let fixed_cols = (if plan.location { COL_LOCATION_W } else { 0.0 })
-            + (if plan.modified { COL_MODIFIED_W } else { 0.0 })
-            + (if plan.kind { COL_TYPE_W } else { 0.0 })
-            + (if plan.size { COL_SIZE_W } else { 0.0 });
-        let rename_chars = rename_max_chars(list_w - fixed_cols - 100.0);
+        let cols = effective_columns(self, list_w);
+        let rename_chars = rename_max_chars(cols.name - 42.0);
         let expected_name = entry_name(entry, tab.show_extensions);
         if cache.name.as_str() != expected_name {
             cache.name = SharedString::from(expected_name);
@@ -2744,7 +3069,7 @@ impl FileManagerApp {
             cache.size.clone()
         };
         let location = if searching {
-            SharedString::from(entry.location.as_str())
+            SharedString::from(display_location(&entry.location))
         } else {
             SharedString::default()
         };
@@ -2763,6 +3088,7 @@ impl FileManagerApp {
             .h(px(ROW_HEIGHT))
             .w_full()
             .flex_none()
+            .overflow_hidden()
             .when(!selected && hovered, |el| el.bg(rgb(p.bg_row_hover)))
             .when(cut, |el| el.opacity(0.5))
             .when(selected, |el| {
@@ -2797,69 +3123,81 @@ impl FileManagerApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_w_0()
-                    .pl(px(8.))
-                    .pr(px(8.))
-                    .child(icon_element)
-                    .when(renaming, |el| {
-                        el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
+                    .h_full()
+                    .flex_none()
+                    .w(px(cols.total))
+                    .ml(px(-cols.h_scroll))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_none()
+                            .w(px(cols.name))
+                            .min_w_0()
+                            .h_full()
+                            .pl(px(8.))
+                            .pr(px(8.))
+                            .child(icon_element)
+                            .when(renaming, |el| {
+                                el.child(rename_box(
+                                    self.rename.as_ref().unwrap(),
+                                    p,
+                                    rename_chars,
+                                ))
+                            })
+                            .when(!renaming, |el| {
+                                el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                            }),
+                    )
+                    .when(cols.show_location, |el| {
+                        el.child(
+                            div()
+                                .id(("row-location", visible_ix))
+                                .w(px(cols.location))
+                                .flex_none()
+                                .px(px(6.))
+                                .truncate()
+                                .text_color(rgb(p.text_secondary))
+                                .tooltip(tooltip(location.clone(), p))
+                                .child(location.clone()),
+                        )
                     })
-                    .when(!renaming, |el| {
-                        el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
-                    }),
-            )
-            .when(plan.location, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_LOCATION_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .truncate()
-                        .text_color(rgb(p.text_secondary))
-                        .child(location),
-                )
-            })
-            .when(plan.modified, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_MODIFIED_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .truncate()
-                        .text_color(rgb(p.text_secondary))
-                        .child(modified),
-                )
-            })
-            .when(plan.kind, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_TYPE_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .truncate()
-                        .text_color(rgb(p.text_secondary))
-                        .child(type_label),
-                )
-            })
-            .when(plan.size, |el| {
-                el.child(
-                    div()
-                        .w(px(COL_SIZE_W))
-                        .flex_none()
-                        .px(px(6.))
-                        .text_right()
-                        .text_color(rgb(p.text_secondary))
-                        .child(size),
-                )
-            });
-        let el = if renaming {
+                    .child(
+                        div()
+                            .w(px(cols.modified))
+                            .flex_none()
+                            .px(px(6.))
+                            .truncate()
+                            .text_color(rgb(p.text_secondary))
+                            .child(modified),
+                    )
+                    .child(
+                        div()
+                            .w(px(cols.kind))
+                            .flex_none()
+                            .px(px(6.))
+                            .truncate()
+                            .text_color(rgb(p.text_secondary))
+                            .child(type_label),
+                    )
+                    .child(
+                        div()
+                            .w(px(cols.size))
+                            .flex_none()
+                            .px(px(6.))
+                            .text_right()
+                            .text_color(rgb(p.text_secondary))
+                            .child(size),
+                    ),
+            );
+        let in_trash = entry.path.starts_with(places::trash_dir());
+        let el = if renaming || in_trash {
             el
         } else {
             attach_drag_source(el, entry, cx)
         };
-        if entry.is_dir() {
+        if entry.is_dir() && !in_trash {
             attach_drop_target(el, p, DropTarget::Folder(entry.path.clone()))
         } else {
             el
@@ -2998,6 +3336,7 @@ impl FileManagerApp {
         let active = ix == self.active;
         let title = tab_title(&tab.path);
         let is_home = tab.path == places::home_dir();
+        let is_trash = tab.path.starts_with(places::trash_dir());
         let group = SharedString::from(format!("tab-{ix}"));
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
@@ -3075,6 +3414,8 @@ impl FileManagerApp {
             })
             .child(if is_home {
                 icon("home", 16., place_icon_color("home", p)).into_any_element()
+            } else if is_trash {
+                icon("delete", 16., p.icon).into_any_element()
             } else {
                 folder_icon(p).into_any_element()
             })
@@ -3112,7 +3453,12 @@ impl FileManagerApp {
                             .group_hover(group, |s| s.text_color(rgb(p.text))),
                     ),
             );
-        attach_drop_target(el, p, DropTarget::Folder(tab.path.clone()))
+        let drop_target = if is_trash {
+            DropTarget::Trash
+        } else {
+            DropTarget::Folder(tab.path.clone())
+        };
+        attach_drop_target(el, p, drop_target)
     }
 
     fn render_window_controls(&self, maximized: bool, cx: &AppCx) -> Div {
@@ -3329,7 +3675,23 @@ impl FileManagerApp {
         let path = &self.tab().path;
         let home = places::home_dir();
         let mut crumbs: Vec<(Option<&'static str>, String, PathBuf)> = Vec::new();
-        if let Ok(rest) = path.strip_prefix(&home) {
+        if let Ok(rest) = path.strip_prefix(places::trash_dir()) {
+            let trash = places::trash_dir();
+            crumbs.push((
+                Some("delete"),
+                "Papelera de reciclaje".into(),
+                trash.clone(),
+            ));
+            let mut acc = trash;
+            for comp in rest.components() {
+                acc.push(comp.as_os_str());
+                crumbs.push((
+                    None,
+                    comp.as_os_str().to_string_lossy().into_owned(),
+                    acc.clone(),
+                ));
+            }
+        } else if let Ok(rest) = path.strip_prefix(&home) {
             crumbs.push((Some("home"), user_name(), home.clone()));
             let mut acc = home.clone();
             for comp in rest.components() {
@@ -3466,7 +3828,12 @@ impl FileManagerApp {
                     if !label.is_empty() {
                         crumb = crumb.child(div().whitespace_nowrap().child(label));
                     }
-                    let crumb = attach_drop_target(crumb, p, DropTarget::Folder(crumb_path));
+                    let drop_target = if crumb_path.starts_with(places::trash_dir()) {
+                        DropTarget::Trash
+                    } else {
+                        DropTarget::Folder(crumb_path)
+                    };
+                    let crumb = attach_drop_target(crumb, p, drop_target);
                     out.push(crumb.into_any_element());
                 }
             }
@@ -3939,6 +4306,11 @@ impl FileManagerApp {
             } else {
                 format_size_es(entry.size)
             };
+            let trash_info = if entry.path.starts_with(places::trash_dir()) {
+                ops::trash_info(&entry.path)
+            } else {
+                None
+            };
             let location = entry
                 .path
                 .parent()
@@ -3946,6 +4318,31 @@ impl FileManagerApp {
                 .unwrap_or_default();
             let path = entry.path.clone();
             let app: &App = cx;
+            let label_w = if trash_info.is_some() { 112.0 } else { 84.0 };
+            let mut detail_rows: Vec<AnyElement> = Vec::new();
+            detail_rows.push(detail_row_w("Tipo", kind, label_w, p).into_any_element());
+            if let Some((original, date)) = trash_info {
+                detail_rows.push(
+                    detail_row_w(
+                        "Ubicación original",
+                        original.display().to_string(),
+                        label_w,
+                        p,
+                    )
+                    .into_any_element(),
+                );
+                if !date.trim().is_empty() {
+                    detail_rows.push(
+                        detail_row_w("Eliminación", format_trash_date(&date), label_w, p)
+                            .into_any_element(),
+                    );
+                }
+            } else {
+                detail_rows
+                    .push(detail_row_w("Ubicación", location, label_w, p).into_any_element());
+            }
+            detail_rows.push(detail_row_w("Tamaño", size, label_w, p).into_any_element());
+            detail_rows.push(detail_row_w("Modificado", modified, label_w, p).into_any_element());
             children.push(
                 div()
                     .flex()
@@ -3964,10 +4361,7 @@ impl FileManagerApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
-                    .child(detail_row_w("Tipo", kind, 84.0, p))
-                    .child(detail_row_w("Ubicación", location, 84.0, p))
-                    .child(detail_row_w("Tamaño", size, 84.0, p))
-                    .child(detail_row_w("Modificado", modified, 84.0, p))
+                    .children(detail_rows)
                     .into_any_element(),
             );
             children.push(
@@ -4162,13 +4556,35 @@ impl FileManagerApp {
         } else if summary.selected == 1 {
             let name = summary.selected_name.clone().unwrap_or_default();
             let kind = summary.selected_kind.clone().unwrap_or_default();
-            match summary.selected_size {
+            let base = match summary.selected_size {
                 Some(size) => format!(
                     "«{name}» | {} ({}) | {kind}",
                     fs::format_size(size),
                     fs::format_size_grouped(size)
                 ),
                 None => format!("«{name}» | — | {kind}"),
+            };
+            let trash_detail = self.tab().visible.iter().find_map(|&ix| {
+                let entry = self.tab().entries.get(ix)?;
+                if !self.tab().selected.contains(&entry.path)
+                    || !entry.path.starts_with(places::trash_dir())
+                {
+                    return None;
+                }
+                let (original, date) = ops::trash_info(&entry.path)?;
+                if date.trim().is_empty() {
+                    Some(format!(" | Original: {}", original.display()))
+                } else {
+                    Some(format!(
+                        " | Original: {} | Eliminado: {}",
+                        original.display(),
+                        format_trash_date(&date)
+                    ))
+                }
+            });
+            match trash_detail {
+                Some(extra) => format!("{base}{extra}"),
+                None => base,
             }
         } else {
             format!(
@@ -4381,6 +4797,12 @@ impl FileManagerApp {
         let mut info: Vec<AnyElement> = Vec::new();
         info.push(props_row("Nombre", p, props.name.clone()).into_any_element());
         info.push(props_row("Tipo", p, props.kind.to_string()).into_any_element());
+        if let Some(target) = props.link_target.as_ref() {
+            info.push(props_row("Destino", p, target.clone()).into_any_element());
+        }
+        if let Some(status) = props.link_status.as_ref() {
+            info.push(props_row("Estado del enlace", p, status.clone()).into_any_element());
+        }
         if props.multiple || props.path.as_os_str().is_empty() {
             info.push(props_row("Ubicación", p, props.location.clone()).into_any_element());
         } else {
@@ -4483,6 +4905,7 @@ impl FileManagerApp {
             let live_perm = props::format_permissions(props.edit_mode);
             let live_octal = format!("{:04o}", props.edit_mode & 0o7777);
             let exec_on = props.edit_mode & 0o111 != 0;
+            let editable = !props.is_symlink;
             let mut grid = div().flex().flex_col().gap(px(2.)).pt(px(2.)).child(
                 div()
                     .flex()
@@ -4555,27 +4978,36 @@ impl FileManagerApp {
                 {
                     let mask = bit << shift;
                     let checked = props.edit_mode & mask != 0;
+                    let mut cell = div()
+                        .id(("perm-cell", row_ix * 4 + col_ix))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .rounded(px(4.))
+                        .tooltip(tooltip(tip, p))
+                        .child(perm_box(p, checked));
+                    if editable {
+                        cell = cell
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_properties_bit(mask, cx);
+                                }),
+                            );
+                    } else {
+                        cell = cell.opacity(0.55);
+                    }
                     row = row.child(
-                        div().w(px(68.)).flex().items_center().flex_none().child(
-                            div()
-                                .id(("perm-cell", row_ix * 4 + col_ix))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(26.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .tooltip(tooltip(tip, p))
-                                .hover(|s| s.bg(rgb(p.bg_button_hover)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_properties_bit(mask, cx);
-                                    }),
-                                )
-                                .child(perm_box(p, checked)),
-                        ),
+                        div()
+                            .w(px(68.))
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .child(cell),
                     );
                 }
                 grid = grid.child(row);
@@ -4618,7 +5050,17 @@ impl FileManagerApp {
                         ),
                 )
                 .child(grid);
-            if !props.is_dir {
+            if props.is_symlink {
+                permissions = permissions.child(
+                    div()
+                        .mt(px(2.))
+                        .text_xs()
+                        .text_color(rgb(p.text_secondary))
+                        .child(
+                            "Los permisos de un acceso directo no se pueden cambiar; se aplican al destino.",
+                        ),
+                );
+            } else if !props.is_dir {
                 permissions = permissions
                     .child(
                         div()
@@ -5223,13 +5665,7 @@ impl FileManagerApp {
                     .h(px(56.))
                     .my(px(2.))
                     .px(px(4.));
-                for action in [
-                    MenuAction::Cut,
-                    MenuAction::Copy,
-                    MenuAction::Rename,
-                    MenuAction::Share,
-                    MenuAction::Delete,
-                ] {
+                for action in quick_actions_for_menu(menu) {
                     let Some((icon_name, label)) = quick_action_meta(&action) else {
                         continue;
                     };
@@ -5930,6 +6366,28 @@ impl Render for FileManagerApp {
                     cx.notify();
                 }
             }))
+            .on_drag_move::<ColumnDrag>(cx.listener(
+                |this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
+                    let x = f32::from(event.event.position.x);
+                    this.update_column_resize(x, cx);
+                },
+            ))
+            .on_drag_move::<HScrollDrag>(cx.listener(
+                |this, event: &DragMoveEvent<HScrollDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    let b = drag.bounds.get();
+                    let left = f32::from(b.origin.x);
+                    let width = f32::from(b.size.width).max(1.0);
+                    let travel = (width - drag.thumb_w).max(0.0);
+                    if travel <= 0.0 || drag.max_scroll <= 0.0 {
+                        return;
+                    }
+                    let x = f32::from(event.event.position.x) - left - drag.grab.get();
+                    let ratio = (x / travel).clamp(0.0, 1.0);
+                    let target = ratio * drag.max_scroll;
+                    this.set_h_scroll(target, cx);
+                },
+            ))
             .font_family("Selawik")
             .text_xs()
             .text_color(rgb(p.text))
