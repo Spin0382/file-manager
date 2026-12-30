@@ -478,6 +478,14 @@ def main():
                 f"rename click-caret failed: {sorted(p.name for p in pruebas.iterdir())[:3]}"
             )
         print("rename click-caret editing OK")
+        key("F2")
+        time.sleep(0.45)
+        type_text(" nombre largo de prueba para tres lineas")
+        time.sleep(0.35)
+        screenshot("rename_multiline", geom)
+        key("Escape")
+        time.sleep(0.35)
+        print("rename multiline editing OK")
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")
         print("GUI TESTS PASSED")

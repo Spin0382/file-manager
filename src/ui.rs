@@ -1359,6 +1359,10 @@ fn rename_box(
         )
 }
 
+fn icon_glyph_with_rename(glyph: f32, inner_h: f32, field_h: f32) -> f32 {
+    glyph.min((inner_h - field_h - 4.0).max(32.0))
+}
+
 fn rename_box_multiline(
     rename: &RenameState,
     p: Palette,
@@ -3392,7 +3396,25 @@ impl FileManagerApp {
         let name = cache.name.clone();
         let inner_w = (cell_w - ICON_CELL_GAP_X).max(0.0);
         let inner_h = (cell_h - ICON_CELL_GAP_Y).max(0.0);
+        let rename_field_h = if renaming {
+            let content_width = ((inner_w - 2.0) - 2.0 * RENAME_ICON_PAD_X - 2.0).max(24.0);
+            self.rename
+                .as_ref()
+                .map(|rename| {
+                    let lines = rename_layout(&rename.text, content_width, rename.text_size);
+                    let visible = lines.len().clamp(1, RENAME_ICON_MAX_LINES) as f32;
+                    visible * RENAME_ICON_LINE_HEIGHT + 2.0 * RENAME_ICON_PAD_Y + 2.0
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let glyph = self.icon_size_for(tab.view_mode);
+        let glyph = if renaming {
+            icon_glyph_with_rename(glyph, inner_h, rename_field_h)
+        } else {
+            glyph
+        };
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
         let sel_bg = if focused {
@@ -7800,6 +7822,19 @@ mod tests {
         let short = rename_layout("hola", 200.0, RENAME_ICON_TEXT_SIZE);
         assert_eq!(short.len(), 1);
         assert_eq!((short[0].start, short[0].end), (0, 4));
+    }
+
+    #[::core::prelude::v1::test]
+    fn icon_glyph_shrinks_so_rename_box_stays_inside_cell() {
+        let glyph = 85.69;
+        let inner_h = glyph + 36.0;
+        for lines in 1..=RENAME_ICON_MAX_LINES {
+            let field_h = lines as f32 * RENAME_ICON_LINE_HEIGHT + 2.0 * RENAME_ICON_PAD_Y + 2.0;
+            let fitted = icon_glyph_with_rename(glyph, inner_h, field_h);
+            assert!(fitted >= 32.0);
+            assert!(fitted + field_h + 4.0 <= inner_h + 0.01);
+        }
+        assert_eq!(icon_glyph_with_rename(glyph, inner_h, 21.0), glyph);
     }
 
     #[::core::prelude::v1::test]
