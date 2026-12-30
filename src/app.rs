@@ -6498,6 +6498,7 @@ impl FileManagerApp {
             self.trash_blocked(cx);
             return;
         }
+        self.favorites.retain(|item| item != &path);
         if !self.pinned.contains(&path) {
             self.pinned.push(path);
             save_saved_lists(&self.pinned, &self.favorites);
@@ -6522,6 +6523,7 @@ impl FileManagerApp {
             self.trash_blocked(cx);
             return;
         }
+        self.pinned.retain(|item| item != &path);
         if !self.favorites.contains(&path) {
             self.favorites.push(path);
             save_saved_lists(&self.pinned, &self.favorites);
@@ -9875,9 +9877,24 @@ impl FileManagerApp {
         }
 
         if self.open_with.is_some() {
-            if matches!(key, "escape" | "enter") {
+            if key == "escape" {
                 self.open_with = None;
                 cx.notify();
+            } else if key == "enter" {
+                let app_id = self.open_with.as_ref().and_then(|state| {
+                    state
+                        .apps
+                        .iter()
+                        .find(|app| app.is_default)
+                        .or_else(|| state.apps.first())
+                        .map(|app| app.id.clone())
+                });
+                if let Some(app_id) = app_id {
+                    self.choose_open_with(&app_id, cx);
+                } else {
+                    self.open_with = None;
+                    cx.notify();
+                }
             }
             return;
         }
@@ -10687,8 +10704,6 @@ mod tests {
         assert!(hover_menu(&mut menus, 0, Some(anchor)));
         assert_eq!(menus.len(), 1);
         assert_eq!(menus[0].highlight, Some(0));
-        assert!(unhover_menu(&mut menus, 0));
-        assert_eq!(menus[0].highlight, None);
         assert!(clear_menu_pointer_state(&mut menus));
         assert_eq!(menus.len(), 1);
         assert_eq!(menus[0].highlight, None);

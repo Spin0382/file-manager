@@ -1891,7 +1891,7 @@ fn list_viewport_width(app: &FileManagerApp, window: &Window) -> f32 {
         0.0
     };
     (f32::from(window.viewport_size().width) - sidebar_width(app) - panes - SCROLLBAR_GUTTER)
-        .max(120.0)
+        .max(0.0)
 }
 
 fn row_view(
