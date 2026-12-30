@@ -1133,7 +1133,7 @@ fn rename_box(
         .h(px(24.))
         .px(px(5.))
         .min_w_0()
-        .when(full_width, |el| el.w_full().flex_none())
+        .when(full_width, |el| el.w(px(available_width)).flex_none())
         .when(!full_width, |el| el.flex_1())
         .rounded(px(4.))
         .text_sm()
@@ -3116,7 +3116,7 @@ impl FileManagerApp {
                 el.child(rename_box(
                     self.rename.as_ref().unwrap(),
                     p,
-                    inner_w,
+                    cell_w - 2.0,
                     true,
                     cx,
                 ))

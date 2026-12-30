@@ -455,13 +455,15 @@ def main():
                 f"first={lines[:2]}, last={lines[-2:]}, expected {len(expected)}"
             )
         # Inline rename: clicking the text clears the selected stem and places the caret at the click.
+        key("ctrl+Home")
+        time.sleep(0.4)
         xtest.click(col0_center_x, list_top + 70)
         time.sleep(0.35)
         key("F2")
         time.sleep(0.45)
         screenshot("rename_open", geom)
         rename_click_x = wx + SIDEBAR_W + cell_w - 18
-        rename_click_y = list_top + 122
+        rename_click_y = list_top + 134
         xtest.click(rename_click_x, rename_click_y)
         time.sleep(0.25)
         type_text("_x")
