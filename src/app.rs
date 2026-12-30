@@ -529,13 +529,24 @@ impl ListMetrics {
     }
 }
 
-pub(crate) fn accumulate_marquee_hits(selected: &mut HashSet<PathBuf>, hits: &[PathBuf]) -> bool {
+pub(crate) fn apply_marquee_hits(
+    selected: &mut HashSet<PathBuf>,
+    base: &HashSet<PathBuf>,
+    previous: &mut HashSet<PathBuf>,
+    hits: HashSet<PathBuf>,
+) -> bool {
     let mut changed = false;
-    for path in hits {
+    for path in previous.difference(&hits) {
+        if !base.contains(path) && selected.remove(path) {
+            changed = true;
+        }
+    }
+    for path in hits.difference(previous) {
         if selected.insert(path.clone()) {
             changed = true;
         }
     }
+    *previous = hits;
     changed
 }
 
@@ -610,6 +621,11 @@ pub(crate) struct MarqueeState {
     pub start_y: f32,
     pub cur_x: f32,
     pub cur_y: f32,
+    pub start_cx: f32,
+    pub start_cy: f32,
+    pub base_selected: HashSet<PathBuf>,
+    pub last_hits: HashSet<PathBuf>,
+    pub paint_rect: Option<RectF>,
     pub moved: bool,
     pub focus_hit: Option<usize>,
 }
@@ -6631,11 +6647,26 @@ impl FileManagerApp {
     pub(crate) fn begin_marquee(&mut self, event: &MouseDownEvent) {
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
+        let (left, top, offset, base_selected) = {
+            let tab = self.tab();
+            let vp = tab.list.viewport_bounds();
+            (
+                f32::from(vp.origin.x),
+                f32::from(vp.origin.y),
+                Self::list_scroll_offset(&tab.list),
+                tab.selected.clone(),
+            )
+        };
         *self.marquee.borrow_mut() = Some(MarqueeState {
             start_x: x,
             start_y: y,
             cur_x: x,
             cur_y: y,
+            start_cx: x - left,
+            start_cy: y - top + offset,
+            base_selected,
+            last_hits: HashSet::new(),
+            paint_rect: None,
             moved: false,
             focus_hit: None,
         });
@@ -6694,7 +6725,7 @@ impl FileManagerApp {
         y: f32,
         cx: &mut Context<Self>,
     ) -> Option<(i8, f32)> {
-        let (start_x, start_y, moved, focus_hit) = {
+        let (start_cx, start_cy, moved, focus_hit) = {
             let mut guard = self.marquee.borrow_mut();
             let state = guard.as_mut()?;
             state.cur_x = x;
@@ -6702,7 +6733,7 @@ impl FileManagerApp {
             state.moved = state.moved
                 || (x - state.start_x).abs() > MARQUEE_DRAG_THRESHOLD
                 || (y - state.start_y).abs() > MARQUEE_DRAG_THRESHOLD;
-            (state.start_x, state.start_y, state.moved, state.focus_hit)
+            (state.start_cx, state.start_cy, state.moved, state.focus_hit)
         };
         if !moved {
             return None;
@@ -6733,8 +6764,21 @@ impl FileManagerApp {
         let offset = Self::list_scroll_offset(&list);
         let max_offset = Self::list_max_offset(&list, total_rows, row_h, height);
         let scroll = self.marquee_scroll_at(y, top, height, offset, max_offset);
-        let rect = RectF::from_points(start_x - left, start_y - top, x - left, y - top)
-            .clamp_to(width, height);
+        let cur_cx = x - left;
+        let cur_cy = y - top + offset;
+        let content_rect = RectF::from_points(start_cx, start_cy, cur_cx, cur_cy);
+        let view_rect = RectF {
+            left: content_rect.left,
+            top: content_rect.top - offset,
+            right: content_rect.right,
+            bottom: content_rect.bottom - offset,
+        };
+        let paint_rect = RectF {
+            left: left + content_rect.left,
+            top: top + content_rect.top - offset,
+            right: left + content_rect.right,
+            bottom: top + content_rect.bottom - offset,
+        };
         let metrics = ListMetrics {
             view_mode,
             columns,
@@ -6743,18 +6787,26 @@ impl FileManagerApp {
             offset,
             count,
         };
-        let hit_ixs = metrics.hit_indices(&rect);
-        let mut changed;
+        let hit_ixs = metrics.hit_indices(&view_rect);
+        let (base, mut old_hits) = {
+            let mut guard = self.marquee.borrow_mut();
+            let Some(state) = guard.as_mut() else {
+                return scroll;
+            };
+            let old_hits = std::mem::take(&mut state.last_hits);
+            (state.base_selected.clone(), old_hits)
+        };
+        let mut hits = HashSet::with_capacity(hit_ixs.len());
         let mut new_focus = None;
+        let mut changed;
         {
             let tab = self.tab_mut();
-            let mut hits = Vec::with_capacity(hit_ixs.len());
             for &ix in &hit_ixs {
                 if let Some(&entry_ix) = tab.visible.get(ix) {
-                    hits.push(tab.entries[entry_ix].path.clone());
+                    hits.insert(tab.entries[entry_ix].path.clone());
                 }
             }
-            changed = accumulate_marquee_hits(&mut tab.selected, &hits);
+            changed = apply_marquee_hits(&mut tab.selected, &base, &mut old_hits, hits);
             if focus_hit.is_none()
                 && let Some(&first) = hit_ixs.first()
             {
@@ -6766,10 +6818,12 @@ impl FileManagerApp {
                 new_focus = Some(first);
             }
         }
-        if let Some(first) = new_focus
-            && let Some(state) = self.marquee.borrow_mut().as_mut()
-        {
-            state.focus_hit = Some(first);
+        if let Some(state) = self.marquee.borrow_mut().as_mut() {
+            state.last_hits = old_hits;
+            state.paint_rect = Some(paint_rect);
+            if let Some(first) = new_focus {
+                state.focus_hit = Some(first);
+            }
         }
         if changed {
             cx.notify();
@@ -10512,21 +10566,52 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn marquee_accumulates_hits_without_dropping_earlier_items() {
-        let mut selected: HashSet<PathBuf> = [PathBuf::from("/a")].into_iter().collect();
-        let hits = [PathBuf::from("/b"), PathBuf::from("/c")];
-        assert!(accumulate_marquee_hits(&mut selected, &hits));
-        let expected: HashSet<PathBuf> = [
-            PathBuf::from("/a"),
+    fn marquee_recomputes_selection_and_keeps_base() {
+        let base: HashSet<PathBuf> = [PathBuf::from("/base")].into_iter().collect();
+        let mut selected: HashSet<PathBuf> = [
+            PathBuf::from("/base"),
             PathBuf::from("/b"),
             PathBuf::from("/c"),
         ]
         .into_iter()
         .collect();
+        let mut previous: HashSet<PathBuf> = [PathBuf::from("/b"), PathBuf::from("/c")]
+            .into_iter()
+            .collect();
+        let hits: HashSet<PathBuf> = [PathBuf::from("/c"), PathBuf::from("/d")]
+            .into_iter()
+            .collect();
+        assert!(apply_marquee_hits(
+            &mut selected,
+            &base,
+            &mut previous,
+            hits
+        ));
+        let expected: HashSet<PathBuf> = [
+            PathBuf::from("/base"),
+            PathBuf::from("/c"),
+            PathBuf::from("/d"),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(selected, expected);
-        assert!(!accumulate_marquee_hits(&mut selected, &hits));
-        assert!(!accumulate_marquee_hits(&mut selected, &[]));
-        assert_eq!(selected, expected);
+        let previous_expected: HashSet<PathBuf> = expected.difference(&base).cloned().collect();
+        assert_eq!(previous, previous_expected);
+        let same = previous.clone();
+        assert!(!apply_marquee_hits(
+            &mut selected,
+            &base,
+            &mut previous,
+            same
+        ));
+        assert!(apply_marquee_hits(
+            &mut selected,
+            &base,
+            &mut previous,
+            HashSet::new()
+        ));
+        assert_eq!(selected, base);
+        assert!(previous.is_empty());
     }
 
     #[::core::prelude::v1::test]

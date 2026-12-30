@@ -2234,19 +2234,20 @@ impl Render for MarqueeOverlay {
                     let guard = paint_marquee.borrow();
                     if let Some(state) = guard.as_ref()
                         && state.moved
+                        && let Some(marquee_rect) = state.paint_rect
                     {
                         let left = f32::from(bounds.left());
                         let top = f32::from(bounds.top());
                         let right = f32::from(bounds.right());
                         let bottom = f32::from(bounds.bottom());
-                        let x0 = state.start_x.min(state.cur_x).clamp(left, right);
-                        let x1 = state.start_x.max(state.cur_x).clamp(left, right);
-                        let y0 = state.start_y.min(state.cur_y).clamp(top, bottom);
-                        let y1 = state.start_y.max(state.cur_y).clamp(top, bottom);
+                        let x0 = marquee_rect.left.clamp(left, right);
+                        let x1 = marquee_rect.right.clamp(left, right);
+                        let y0 = marquee_rect.top.clamp(top, bottom);
+                        let y1 = marquee_rect.bottom.clamp(top, bottom);
                         if x1 > x0 && y1 > y0 {
                             let rect =
                                 Bounds::new(point(px(x0), px(y0)), size(px(x1 - x0), px(y1 - y0)));
-                            window.paint_quad(fill(rect, rgba((palette.accent << 8) | 0x33)));
+                            window.paint_quad(fill(rect, rgba((palette.accent << 8) | 0x44)));
                             window.paint_quad(outline(
                                 rect,
                                 rgb(palette.accent),
@@ -2339,6 +2340,8 @@ impl Render for MarqueeOverlay {
             },
         );
         div()
+            .relative()
+            .size_full()
             .child(overlay.absolute().top_0().left_0().size_full())
             .into_any_element()
     }
@@ -4728,10 +4731,11 @@ impl FileManagerApp {
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(div().truncate().child(summary_text))
+                    .child(div().min_w_0().truncate().child(summary_text))
                     .when_some(progress, |el, (label, ratio)| {
                         el.child(
                             div()
@@ -4759,6 +4763,7 @@ impl FileManagerApp {
                     .when_some(self.status.as_ref(), |el, status| {
                         el.child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_color(rgb(p.text_tertiary))
                                 .child(status.clone()),
