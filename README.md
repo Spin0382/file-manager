@@ -40,8 +40,8 @@ Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núc
 | Métrica | En reposo |
 | --- | --- |
 | RssAnon | 19,0 MB |
-| PSS | 47,6 MB |
-| VmRSS | 87,6 MB |
+| PSS | 47,8 MB |
+| VmRSS | 87,8 MB |
 | CPU | 1,07 % |
 | Hilos | 15 |
 | Binario | 26,3 MB |
