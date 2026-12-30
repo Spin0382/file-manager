@@ -163,12 +163,12 @@ fn date_order(a: Option<SystemTime>, b: Option<SystemTime>, ascending: bool) -> 
 }
 
 pub fn visible_indices(entries: &[Entry], query: &str, show_hidden: bool) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
+    let q = fold_text(query.trim());
     entries
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            (show_hidden || !e.hidden) && (q.is_empty() || e.name.to_lowercase().contains(&q))
+            (show_hidden || !e.hidden) && (q.is_empty() || fold_text(&e.name).contains(&q))
         })
         .map(|(i, _)| i)
         .collect()
@@ -198,6 +198,10 @@ fn collate_char(c: char) -> CollationChar {
         (folded as u32) * 2
     };
     CollationChar { ch: folded, weight }
+}
+
+pub fn fold_text(text: &str) -> String {
+    text.chars().map(|c| collate_char(c).ch).collect()
 }
 
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {

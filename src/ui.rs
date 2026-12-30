@@ -3270,7 +3270,7 @@ impl FileManagerApp {
             .flex_none()
             .rounded(px(4.))
             .cursor_pointer()
-            .tooltip(tooltip("Buscar pestañas (Ctrl+Shift+A)", p))
+            .tooltip(tooltip("Buscar pestañas (Ctrl+Mayús+A)", p))
             .when(panel_open, |el| el.bg(rgb(p.bg_tab_pressed)))
             .when(!panel_open, |el| {
                 el.hover(|s| s.bg(rgb(p.bg_tab_hover)))
@@ -3367,13 +3367,13 @@ impl FileManagerApp {
                 format!("{title} — {path_text}")
             }
         };
-        let tab_icon = || -> AnyElement {
+        let tab_icon = |size: f32| -> AnyElement {
             if is_home {
-                icon("home", 16., place_icon_color("home", p)).into_any_element()
+                icon("home", size, place_icon_color("home", p)).into_any_element()
             } else if is_trash {
-                icon("delete", 16., p.icon).into_any_element()
+                icon("delete", size, p.icon).into_any_element()
             } else {
-                folder_icon(p).into_any_element()
+                folder_icon_div_sized(p, size).into_any_element()
             }
         };
         let mut el = div()
@@ -3446,48 +3446,53 @@ impl FileManagerApp {
                 })
             });
         if icon_only {
-            let icon_el = tab_icon();
-            el = el.child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(16.))
-                    .h(px(16.))
-                    .flex_none()
-                    .child(
-                        div()
-                            .group_hover(group.clone(), |s| s.opacity(0.0))
-                            .child(icon_el),
-                    )
-                    .child(
-                        div()
-                            .id(("tab-close", ix))
-                            .absolute()
-                            .top(px(-4.))
-                            .left(px(-4.))
-                            .size(px(24.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .opacity(0.0)
-                            .group_hover(group.clone(), |s| s.opacity(1.0))
-                            .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |app, _, window, cx| {
-                                    cx.stop_propagation();
-                                    app.close_tab(ix, window, cx);
-                                }),
-                            )
-                            .child(icon("dismiss", 12., p.icon_muted)),
-                    ),
-            );
+            let icon_el = tab_icon(width.clamp(4.0, 16.0));
+            let show_hover_close = width >= 24.0;
+            let mut icon_wrap = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(16.))
+                .h(px(16.))
+                .flex_none();
+            if show_hover_close {
+                icon_wrap = icon_wrap.child(
+                    div()
+                        .group_hover(group.clone(), |s| s.opacity(0.0))
+                        .child(icon_el),
+                );
+                icon_wrap = icon_wrap.child(
+                    div()
+                        .id(("tab-close", ix))
+                        .absolute()
+                        .top(px(-4.))
+                        .left(px(-4.))
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .opacity(0.0)
+                        .group_hover(group.clone(), |s| s.opacity(1.0))
+                        .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                        .cursor_pointer()
+                        .tooltip(tooltip("Cerrar la pestaña", p))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.close_tab(ix, window, cx);
+                            }),
+                        )
+                        .child(icon("dismiss", 12., p.icon_muted)),
+                );
+            } else {
+                icon_wrap = icon_wrap.child(icon_el);
+            }
+            el = el.child(icon_wrap);
         } else {
-            el = el.child(tab_icon());
+            el = el.child(tab_icon(16.));
             if show_title {
                 el = el.child(
                     div()
@@ -3499,7 +3504,7 @@ impl FileManagerApp {
                         .child(title.clone()),
                 );
             }
-            let mut close = div()
+            let close = div()
                 .id(("tab-close", ix))
                 .flex()
                 .items_center()
@@ -3509,6 +3514,7 @@ impl FileManagerApp {
                 .flex_none()
                 .rounded(px(4.))
                 .cursor_pointer()
+                .tooltip(tooltip("Cerrar la pestaña", p))
                 .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -3518,12 +3524,19 @@ impl FileManagerApp {
                     }),
                 )
                 .child(icon("dismiss", 12., p.icon_muted));
-            if !active {
-                close = close
-                    .opacity(0.0)
-                    .group_hover(group.clone(), |s| s.opacity(1.0));
+            if active {
+                el = el.child(close);
+            } else {
+                el = el.child(
+                    close
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(3.))
+                        .bg(rgb(p.bg_tab_hover))
+                        .opacity(0.0)
+                        .group_hover(group.clone(), |s| s.opacity(1.0)),
+                );
             }
-            el = el.child(close);
         }
         let drop_target = if is_trash {
             DropTarget::Trash
@@ -4395,13 +4408,8 @@ impl FileManagerApp {
             detail_rows.push(detail_row_w("Tipo", kind, label_w, p).into_any_element());
             if let Some((original, date)) = trash_info {
                 detail_rows.push(
-                    detail_row_w(
-                        "Ubicación original",
-                        original.display().to_string(),
-                        label_w,
-                        p,
-                    )
-                    .into_any_element(),
+                    detail_row_w("Ruta original", original.display().to_string(), label_w, p)
+                        .into_any_element(),
                 );
                 if !date.trim().is_empty() {
                     detail_rows.push(
@@ -4620,21 +4628,21 @@ impl FileManagerApp {
             );
             match summary.free_bytes {
                 Some(free) => format!(
-                    "{folders} | {files} | Espacio libre: {}",
+                    "{folders}  |  {files}  |  Espacio libre: {}",
                     fs::format_size(free)
                 ),
-                None => format!("{folders} | {files}"),
+                None => format!("{folders}  |  {files}"),
             }
         } else if summary.selected == 1 {
             let name = summary.selected_name.clone().unwrap_or_default();
             let kind = summary.selected_kind.clone().unwrap_or_default();
             let base = match summary.selected_size {
                 Some(size) => format!(
-                    "«{name}» | {} ({}) | {kind}",
+                    "«{name}»  |  {} ({})  |  {kind}",
                     fs::format_size(size),
                     fs::format_size_grouped(size)
                 ),
-                None => format!("«{name}» | — | {kind}"),
+                None => format!("«{name}»  |  —  |  {kind}"),
             };
             let trash_detail = self.tab().visible.iter().find_map(|&ix| {
                 let entry = self.tab().entries.get(ix)?;
@@ -4645,10 +4653,10 @@ impl FileManagerApp {
                 }
                 let (original, date) = ops::trash_info(&entry.path)?;
                 if date.trim().is_empty() {
-                    Some(format!(" | Original: {}", original.display()))
+                    Some(format!("  |  Ruta original: {}", original.display()))
                 } else {
                     Some(format!(
-                        " | Original: {} | Eliminado: {}",
+                        "  |  Ruta original: {}  |  Eliminación: {}",
                         original.display(),
                         format_trash_date(&date)
                     ))
@@ -5899,7 +5907,7 @@ impl FileManagerApp {
                 .flex_none()
                 .text_sm()
                 .text_color(rgb(p.text_secondary))
-                .child("No se encontraron pestañas")
+                .child("No hay pestañas que coincidan")
                 .into_any_element()
         } else {
             let scrollbar = if max_scroll > 0.5 {

@@ -199,7 +199,7 @@ pub fn compress(
     } else {
         base
     };
-    let name = crate::ops::unique_name(&dir, &format!("{base}.{}", format.extension()));
+    let name = crate::ops::unique_name_ext(&dir, &format!("{base}.{}", format.extension()));
     let target = dir.join(&name);
     let total = count_sources(sources);
     set_progress(progress, 0, total, "");
