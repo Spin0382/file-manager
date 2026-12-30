@@ -56,10 +56,7 @@ pub fn score_query(name: &str, query: &str) -> Option<u32> {
 }
 
 fn query_terms(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(|term| term.to_lowercase())
-        .collect()
+    query.split_whitespace().map(fs::fold_text).collect()
 }
 
 fn is_word_separator(ch: char) -> bool {
@@ -107,7 +104,7 @@ fn score_terms(name: &str, terms: &[String]) -> Option<u32> {
     if terms.is_empty() {
         return Some(0);
     }
-    let lower = name.to_lowercase();
+    let lower = fs::fold_text(name);
     let mut total = 0u32;
     for term in terms {
         total = total.saturating_add(term_score(&lower, term)?);
@@ -439,6 +436,14 @@ mod tests {
         assert_eq!(score_query("nota [copia].txt", "copia"), Some(1));
         assert_eq!(score_query("informe final.pdf", "final pdf"), Some(2));
         assert_eq!(score_query("informe final.pdf", "final jpg"), None);
+    }
+
+    #[test]
+    fn query_matches_ignoring_accents_and_case() {
+        assert!(matches_query("Carpeta España.txt", "carpeta espana"));
+        assert!(matches_query("niño.png", "NINO"));
+        assert!(matches_query("canción.mp3", "cancion"));
+        assert!(!matches_query("cancion.mp3", "canción"));
     }
 
     #[test]

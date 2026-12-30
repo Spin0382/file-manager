@@ -213,6 +213,7 @@ pub struct Tab {
     pub list_key: Cell<Option<(usize, u32)>>,
     pub pending_reveal: Cell<Option<usize>>,
     pub restore_scroll: Cell<Option<f32>>,
+    pub dir_mtime: Cell<Option<SystemTime>>,
     pub search_scope: SearchScope,
     pub searching: bool,
     pub search_loading: bool,
@@ -254,6 +255,7 @@ impl Tab {
             list_key: Cell::new(None),
             pending_reveal: Cell::new(None),
             restore_scroll: Cell::new(None),
+            dir_mtime: Cell::new(None),
             search_scope: SearchScope::AllSubfolders,
             searching: false,
             search_loading: false,
@@ -2595,7 +2597,7 @@ pub(crate) const TAB_STANDARD_W: f32 = 240.0;
 pub(crate) const TAB_MIN_ACTIVE_W: f32 = 148.0;
 pub(crate) const TAB_MIN_INACTIVE_W: f32 = 28.0;
 pub(crate) const TAB_HARD_ACTIVE_W: f32 = 96.0;
-pub(crate) const TAB_HARD_INACTIVE_W: f32 = 12.0;
+pub(crate) const TAB_ICON_FLOOR_W: f32 = 4.0;
 pub(crate) const TAB_GAP: f32 = 2.0;
 pub(crate) const TAB_TITLE_MIN_W: f32 = 88.0;
 pub(crate) const TAB_PANEL_W: f32 = 360.0;
@@ -2645,47 +2647,50 @@ pub(crate) fn tab_strip_layout(strip_w: f32, count: usize) -> TabStripLayout {
         let w_inactive = TAB_MIN_INACTIVE_W + f * (TAB_MIN_ACTIVE_W - TAB_MIN_INACTIVE_W);
         (TAB_MIN_ACTIVE_W, w_inactive)
     } else {
-        let hard_total = TAB_HARD_ACTIVE_W + inactive_count * TAB_HARD_INACTIVE_W;
-        if avail <= hard_total {
-            let scale = if hard_total > 0.0 {
-                (avail / hard_total).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (TAB_HARD_ACTIVE_W * scale, TAB_HARD_INACTIVE_W * scale)
+        let active_target = TAB_MIN_ACTIVE_W.min(avail);
+        let remaining = (avail - active_target).max(0.0);
+        let inactive_w = if inactive_count > 0.0 {
+            remaining / inactive_count
         } else {
-            let f = if min_total > hard_total {
-                ((avail - hard_total) / (min_total - hard_total)).clamp(0.0, 1.0)
+            0.0
+        };
+        if inactive_w >= TAB_ICON_FLOOR_W || inactive_count == 0.0 {
+            (active_target, inactive_w)
+        } else {
+            let needed = TAB_HARD_ACTIVE_W + inactive_count * TAB_ICON_FLOOR_W;
+            if avail >= needed {
+                let active_w = (avail - inactive_count * TAB_ICON_FLOOR_W)
+                    .clamp(TAB_HARD_ACTIVE_W, TAB_MIN_ACTIVE_W);
+                let inactive_w = ((avail - active_w) / inactive_count).max(0.0);
+                (active_w, inactive_w)
             } else {
-                1.0
-            };
-            (
-                TAB_HARD_ACTIVE_W + f * (TAB_MIN_ACTIVE_W - TAB_HARD_ACTIVE_W),
-                TAB_HARD_INACTIVE_W + f * (TAB_MIN_INACTIVE_W - TAB_HARD_INACTIVE_W),
-            )
+                let scale = if needed > 0.0 {
+                    (avail / needed).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (TAB_HARD_ACTIVE_W * scale, TAB_ICON_FLOOR_W * scale)
+            }
         }
     };
     TabStripLayout {
         active_w,
         inactive_w,
-        show_active_title: active_w >= TAB_HARD_ACTIVE_W,
+        show_active_title: active_w >= TAB_TITLE_MIN_W,
         show_inactive_title: inactive_w >= TAB_TITLE_MIN_W,
     }
 }
 
 pub(crate) fn filter_tabs(tabs: &[Tab], query: &str) -> Vec<usize> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(|term| term.to_lowercase())
-        .collect();
+    let terms: Vec<String> = query.split_whitespace().map(fs::fold_text).collect();
     tabs.iter()
         .enumerate()
         .filter_map(|(ix, tab)| {
             if terms.is_empty() {
                 return Some(ix);
             }
-            let title = tab_title(&tab.path).to_lowercase();
-            let path = tab.path.display().to_string().to_lowercase();
+            let title = fs::fold_text(&tab_title(&tab.path));
+            let path = fs::fold_text(&tab.path.display().to_string());
             if terms
                 .iter()
                 .all(|term| title.contains(term) || path.contains(term))
@@ -3093,34 +3098,55 @@ impl FileManagerApp {
         if self.rename.is_some() || self.path_edit.is_some() || marquee_active {
             return;
         }
-        let active = self.active;
-        let (tab_path, focus_path, searching) = {
-            let tab = self.tab();
+        if self.tab().path.as_path() != changed {
+            return;
+        }
+        self.refresh_tab_from_disk(self.active, cx);
+    }
+
+    fn refresh_tab_from_disk(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        let (focus_path, searching, offset) = {
+            let Some(tab) = self.tabs.get(tab_ix) else {
+                return;
+            };
             let focus = tab.focus.and_then(|ix| {
                 tab.visible
                     .get(ix)
                     .and_then(|&entry_ix| tab.entries.get(entry_ix))
                     .map(|entry| entry.path.clone())
             });
-            (tab.path.clone(), focus, !tab.filter.trim().is_empty())
+            let offset = (-f32::from(tab.list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+            (focus, !tab.filter.trim().is_empty(), offset)
         };
-        if tab_path.as_path() != changed {
-            return;
-        }
         if searching {
-            self.refresh_folder_cache(active, cx);
+            self.refresh_folder_cache(tab_ix, cx);
             cx.notify();
             return;
         }
-        let offset = (-f32::from(self.tab().list.scroll_px_offset_for_scrollbar().y)).max(0.0);
-        {
-            let tab = self.tab_mut();
+        if let Some(tab) = self.tabs.get_mut(tab_ix) {
             tab.pending_scroll = Some(offset);
             tab.pending_focus = focus_path;
             tab.anchor = None;
         }
-        self.load_tab_force(active, cx);
+        self.load_tab_force(tab_ix, cx);
         cx.notify();
+    }
+
+    fn refresh_if_dir_changed(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(tab_ix) else {
+            return;
+        };
+        if !tab.filter.trim().is_empty() {
+            return;
+        }
+        let path = tab.path.clone();
+        let mtime = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        if mtime.is_none() || mtime == tab.dir_mtime.get() {
+            return;
+        }
+        self.refresh_tab_from_disk(tab_ix, cx);
     }
 
     pub(crate) fn load_tab(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
@@ -3191,8 +3217,14 @@ impl FileManagerApp {
         }
         let path_bg = path.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { fs::list_dir(&path_bg) })
+            let (result, mtime) = cx
+                .background_spawn(async move {
+                    let entries = fs::list_dir(&path_bg);
+                    let mtime = std::fs::metadata(&path_bg)
+                        .and_then(|meta| meta.modified())
+                        .ok();
+                    (entries, mtime)
+                })
                 .await;
             this.update(cx, |app, cx| {
                 let Some(tab) = app.tabs.get_mut(tab_ix) else {
@@ -3202,6 +3234,7 @@ impl FileManagerApp {
                     return;
                 }
                 tab.loading = false;
+                tab.dir_mtime.set(if result.is_ok() { mtime } else { None });
                 match result {
                     Ok(mut entries) => {
                         fs::sort_entries_with(
@@ -3569,10 +3602,14 @@ impl FileManagerApp {
     }
 
     pub(crate) fn begin_path_edit(&mut self, cx: &mut Context<Self>) {
-        self.finish_rename(cx);
         let text = self.tab().path.display().to_string();
+        self.begin_path_edit_with(text, true, cx);
+    }
+
+    fn begin_path_edit_with(&mut self, text: String, fresh: bool, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
         self.path_edit = Some(PathEdit::new(text));
-        self.path_edit_fresh = true;
+        self.path_edit_fresh = fresh;
         self.search_active = false;
         self.search_selection = None;
         self.menus.clear();
@@ -4791,7 +4828,7 @@ impl FileManagerApp {
         self.finish_rename(cx);
         self.menus.clear();
         self.confirm = Some(ConfirmDialog {
-            title: "Vaciar Papelera de reciclaje".into(),
+            title: "Vaciar la Papelera de reciclaje".into(),
             message: "¿Seguro que quieres eliminar permanentemente todos los elementos de la Papelera de reciclaje?".into(),
             confirm_label: "Vaciar".into(),
             action: ConfirmAction::EmptyTrash,
@@ -4801,7 +4838,7 @@ impl FileManagerApp {
 
     fn execute_empty_trash(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
-        self.status = Some("Vaciando papelera…".into());
+        self.status = Some("Vaciando la Papelera de reciclaje…".into());
         self.menus.clear();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -5765,6 +5802,7 @@ impl FileManagerApp {
         let path = self.tab().path.clone();
         self.sync_thumbs_dir(&path, cx);
         self.sync_watcher();
+        self.refresh_if_dir_changed(ix, cx);
         cx.notify();
     }
 
@@ -6011,6 +6049,8 @@ impl FileManagerApp {
             let path = self.tab().path.clone();
             self.sync_thumbs_dir(&path, cx);
             self.sync_watcher();
+            let active = self.active;
+            self.refresh_if_dir_changed(active, cx);
             cx.notify();
         }
     }
@@ -6030,6 +6070,8 @@ impl FileManagerApp {
             let path = self.tab().path.clone();
             self.sync_thumbs_dir(&path, cx);
             self.sync_watcher();
+            let active = self.active;
+            self.refresh_if_dir_changed(active, cx);
             cx.notify();
         }
     }
@@ -7075,7 +7117,7 @@ impl FileManagerApp {
                 items.push(menu_item(
                     "Copiar como ruta de acceso",
                     Some("copy"),
-                    Some("Ctrl+Shift+C"),
+                    Some("Ctrl+Mayús+C"),
                     if multi {
                         MenuAction::CopyPathSelection
                     } else {
@@ -7280,7 +7322,7 @@ impl FileManagerApp {
                 items.push(menu_item(
                     "Copiar como ruta de acceso",
                     Some("copy"),
-                    Some("Ctrl+Shift+C"),
+                    Some("Ctrl+Mayús+C"),
                     if multi {
                         MenuAction::CopyPathSelection
                     } else {
@@ -7343,7 +7385,7 @@ impl FileManagerApp {
             ));
             if in_trash {
                 items.push(menu_item(
-                    "Vaciar Papelera de reciclaje",
+                    "Vaciar la Papelera de reciclaje",
                     Some("delete"),
                     None,
                     MenuAction::EmptyTrash,
@@ -7416,7 +7458,7 @@ impl FileManagerApp {
                 items.push(menu_item(
                     "Copiar como ruta de acceso",
                     Some("copy"),
-                    Some("Ctrl+Shift+C"),
+                    Some("Ctrl+Mayús+C"),
                     MenuAction::CopyPath(current.clone()),
                     true,
                     false,
@@ -7559,7 +7601,7 @@ impl FileManagerApp {
             menu_item(
                 "Copiar como ruta de acceso",
                 Some("copy"),
-                Some("Ctrl+Shift+C"),
+                Some("Ctrl+Mayús+C"),
                 MenuAction::CopyPathSelection,
                 true,
                 false,
@@ -7622,7 +7664,7 @@ impl FileManagerApp {
             menu_item(
                 "Reabrir pestaña cerrada",
                 Some("arrow_clockwise"),
-                Some("Ctrl+Shift+T"),
+                Some("Ctrl+Mayús+T"),
                 MenuAction::ReopenClosedTab,
                 !self.closed_tabs.is_empty(),
                 false,
@@ -7676,7 +7718,7 @@ impl FileManagerApp {
         }
         if in_trash {
             items.push(menu_item(
-                "Vaciar Papelera de reciclaje",
+                "Vaciar la Papelera de reciclaje",
                 Some("delete"),
                 None,
                 MenuAction::EmptyTrash,
@@ -7839,7 +7881,7 @@ impl FileManagerApp {
         ]);
         if place.kind == PlaceKind::Trash {
             items.push(menu_item(
-                "Vaciar Papelera de reciclaje",
+                "Vaciar la Papelera de reciclaje",
                 Some("delete"),
                 None,
                 MenuAction::EmptyTrash,
@@ -8249,12 +8291,34 @@ impl FileManagerApp {
             "right" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
                 text_move_right(text, cursor, selection, mods.shift);
             }),
-            "home" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
-                text_move_home(text, cursor, selection, mods.shift);
-            }),
-            "end" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
-                text_move_end(text, cursor, selection, mods.shift);
-            }),
+            "home" => {
+                if self
+                    .tab_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.query.is_empty())
+                {
+                    let len = self.filtered_tab_indices().len();
+                    self.move_tab_panel_highlight(-(len as isize), viewport_h, cx);
+                } else {
+                    self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                        text_move_home(text, cursor, selection, mods.shift);
+                    });
+                }
+            }
+            "end" => {
+                if self
+                    .tab_panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.query.is_empty())
+                {
+                    let len = self.filtered_tab_indices().len();
+                    self.move_tab_panel_highlight(len as isize, viewport_h, cx);
+                } else {
+                    self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                        text_move_end(text, cursor, selection, mods.shift);
+                    });
+                }
+            }
             "backspace" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
                 text_backspace(text, cursor, selection);
             }),
@@ -8293,7 +8357,7 @@ impl FileManagerApp {
                 false,
             ),
             menu_item(
-                "Cerrar",
+                "Cerrar pestaña",
                 Some("dismiss"),
                 Some("Ctrl+W"),
                 MenuAction::CloseTab,
@@ -9354,6 +9418,8 @@ impl FileManagerApp {
                 "a" => self.select_all(cx),
                 "z" => self.undo(cx),
                 "l" => self.begin_path_edit(cx),
+                "h" => self.toggle_hidden(cx),
+                "i" if mods.shift => self.invert_selection(cx),
                 "," => {
                     if self.settings_open {
                         self.close_settings(cx);
@@ -9384,6 +9450,8 @@ impl FileManagerApp {
                         self.next_tab(cx);
                     }
                 }
+                "pageup" => self.prev_tab(cx),
+                "pagedown" => self.next_tab(cx),
                 "!" | "@" | "#" | "$" | "%" | "^" | "&" | "*" | "(" => {
                     let mode = match key {
                         "!" => ViewMode::LargeIcons,
@@ -9421,9 +9489,17 @@ impl FileManagerApp {
                 "right" => self.go_forward(cx),
                 "up" => self.go_up(cx),
                 "d" => self.begin_path_edit(cx),
+                "home" => self.navigate_to(places::home_dir(), cx),
                 "enter" => self.open_properties_for_selection(cx),
                 "p" if mods.shift => self.toggle_details_pane(cx),
                 "p" => self.toggle_preview_pane(cx),
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "0" => {
+                    let number = key.parse::<usize>().unwrap_or(10);
+                    let index = if number == 0 { 9 } else { number - 1 };
+                    if index < self.tabs.len() {
+                        self.select_tab(index, cx);
+                    }
+                }
                 _ => {}
             }
             cx.notify();
@@ -9458,6 +9534,7 @@ impl FileManagerApp {
                 self.finish_rename(cx);
                 self.refresh_all(cx);
             }
+            "f9" => self.toggle_sidebar_collapsed(cx),
             "f11" => window.toggle_fullscreen(),
             "f10" if mods.shift => self.open_context_menu_keyboard(cx),
             "delete" => {
@@ -9488,8 +9565,12 @@ impl FileManagerApp {
                     && ch.chars().count() == 1
                     && !ch.trim().is_empty()
                 {
-                    self.menus.clear();
-                    self.type_ahead_select(ch, cx);
+                    if ch == "/" || ch == "~" {
+                        self.begin_path_edit_with(ch.to_string(), false, cx);
+                    } else {
+                        self.menus.clear();
+                        self.type_ahead_select(ch, cx);
+                    }
                 }
             }
         }
@@ -10486,10 +10567,14 @@ mod tests {
         assert!(thirty.show_active_title && !thirty.show_inactive_title);
 
         let forty = tab_strip_layout(1050.0, 40);
-        assert!(forty.active_w > 96.0 && forty.active_w < 148.0);
+        assert_eq!(forty.active_w, 148.0);
         assert!(forty.inactive_w < 28.0 && forty.inactive_w > 16.0);
         assert!(forty.show_active_title && !forty.show_inactive_title);
         assert!(forty.active_w > forty.inactive_w * 4.0);
+        let eighty = tab_strip_layout(1022.0, 80);
+        assert_eq!(eighty.active_w, 148.0);
+        assert!(eighty.show_active_title && !eighty.show_inactive_title);
+        assert!(eighty.inactive_w > 4.0);
 
         for count in [1usize, 5, 10, 20, 30, 40, 60, 100] {
             let layout = tab_strip_layout(1050.0, count);
@@ -10500,7 +10585,8 @@ mod tests {
             assert!(layout.active_w > 0.0 && layout.inactive_w > 0.0);
         }
         let squeezed = tab_strip_layout(1050.0, 100);
-        assert!(!squeezed.show_active_title && !squeezed.show_inactive_title);
+        assert_eq!(squeezed.active_w, 148.0);
+        assert!(squeezed.show_active_title && !squeezed.show_inactive_title);
         let tiny = tab_strip_layout(100.0, 10);
         assert!(tiny.active_w > 0.0 && tiny.inactive_w > 0.0);
         assert!(tiny.active_w + 9.0 * tiny.inactive_w + 9.0 * TAB_GAP <= 100.5);
@@ -10516,7 +10602,14 @@ mod tests {
         assert_eq!(filter_tabs(&tabs, "carpeta 13"), vec![1]);
         assert_eq!(filter_tabs(&tabs, "documentos"), vec![2]);
         assert_eq!(filter_tabs(&tabs, "carpeta"), vec![0, 1]);
+        assert_eq!(filter_tabs(&tabs, "CARPETA"), vec![0, 1]);
         assert!(filter_tabs(&tabs, "inexistente").is_empty());
+        let accented: Vec<Tab> = ["/tmp/España", "/tmp/Niño"]
+            .into_iter()
+            .map(|path| Tab::new(PathBuf::from(path)))
+            .collect();
+        assert_eq!(filter_tabs(&accented, "espana"), vec![0]);
+        assert_eq!(filter_tabs(&accented, "NINO"), vec![1]);
     }
 
     #[::core::prelude::v1::test]

@@ -17,6 +17,39 @@ pub fn unique_name(dir: &Path, base: &str) -> String {
     format!("{base} ({})", std::process::id())
 }
 
+fn split_unique_extension(base: &str) -> Option<(&str, &str)> {
+    for compound in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+        if let Some(stem) = base
+            .strip_suffix(compound)
+            .and_then(|stem| stem.strip_suffix('.'))
+            && !stem.is_empty()
+        {
+            return Some((stem, &base[stem.len() + 1..]));
+        }
+    }
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some((stem, ext))
+}
+
+pub fn unique_name_ext(dir: &Path, base: &str) -> String {
+    if !dir.join(base).exists() {
+        return base.to_string();
+    }
+    for n in 2..10_000 {
+        let candidate = match split_unique_extension(base) {
+            Some((stem, ext)) => format!("{stem} ({n}).{ext}"),
+            None => format!("{base} ({n})"),
+        };
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{base} ({})", std::process::id())
+}
+
 pub fn unique_file_name(dir: &Path, name: &str, is_dir: bool) -> String {
     let make = |n: u32| -> String {
         if is_dir {
@@ -73,35 +106,35 @@ pub fn new_folder(dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn new_text_file(dir: &Path) -> Result<PathBuf, String> {
-    let name = unique_name(dir, "Nuevo documento de texto.txt");
+    let name = unique_name_ext(dir, "Nuevo documento de texto.txt");
     let path = dir.join(name);
     fs::write(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
     Ok(path)
 }
 
 pub fn new_csv_file(dir: &Path) -> Result<PathBuf, String> {
-    let name = unique_name(dir, "Nuevo documento CSV.csv");
+    let name = unique_name_ext(dir, "Nuevo documento CSV.csv");
     let path = dir.join(name);
     fs::write(&path, b"").map_err(|e| format!("No se pudo crear la hoja de cálculo: {e}"))?;
     Ok(path)
 }
 
 pub fn new_markdown_file(dir: &Path) -> Result<PathBuf, String> {
-    let name = unique_name(dir, "Nuevo documento Markdown.md");
+    let name = unique_name_ext(dir, "Nuevo documento Markdown.md");
     let path = dir.join(name);
     fs::write(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
     Ok(path)
 }
 
 pub fn new_json_file(dir: &Path) -> Result<PathBuf, String> {
-    let name = unique_name(dir, "Nuevo documento JSON.json");
+    let name = unique_name_ext(dir, "Nuevo documento JSON.json");
     let path = dir.join(name);
     fs::write(&path, b"{}\n").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
     Ok(path)
 }
 
 pub fn new_zip_file(dir: &Path) -> Result<PathBuf, String> {
-    let name = unique_name(dir, "Nueva carpeta comprimida.zip");
+    let name = unique_name_ext(dir, "Nueva carpeta comprimida.zip");
     let path = dir.join(name);
     let empty_zip: [u8; 22] = [
         0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -111,7 +144,7 @@ pub fn new_zip_file(dir: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn new_shortcut(dir: &Path) -> Result<PathBuf, String> {
-    let name = unique_name(dir, "Nuevo acceso directo.desktop");
+    let name = unique_name_ext(dir, "Nuevo acceso directo.desktop");
     let path = dir.join(name);
     let home = crate::places::home_dir();
     let content = format!(
@@ -1005,6 +1038,16 @@ mod tests {
         assert_eq!(unique_name(&dir, "Nueva carpeta"), "Nueva carpeta (3)");
         assert_eq!(unique_file_name(&dir, "foto.png", false), "foto (2).png");
         assert_eq!(unique_file_name(&dir, "carpeta", true), "carpeta (2)");
+        assert_eq!(unique_name_ext(&dir, "nota.txt"), "nota.txt");
+        fs::write(dir.join("nota.txt"), b"x").unwrap();
+        assert_eq!(unique_name_ext(&dir, "nota.txt"), "nota (2).txt");
+        fs::write(dir.join("nota (2).txt"), b"x").unwrap();
+        assert_eq!(unique_name_ext(&dir, "nota.txt"), "nota (3).txt");
+        fs::write(dir.join("respaldo.tar.gz"), b"x").unwrap();
+        assert_eq!(
+            unique_name_ext(&dir, "respaldo.tar.gz"),
+            "respaldo (2).tar.gz"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
