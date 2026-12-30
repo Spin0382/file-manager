@@ -845,6 +845,31 @@ fn menu_size(menu: &Menu) -> (f32, f32) {
     (width.clamp(MENU_MIN_W, MENU_MAX_W), height)
 }
 
+fn submenu_position(
+    root_x: f32,
+    root_width: f32,
+    menu_width: f32,
+    parent_top: f32,
+    menu_height: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let margin = 4.0;
+    let right_x = root_x + root_width;
+    let left_x = root_x - menu_width;
+    let max_x = (viewport_width - menu_width - margin).max(margin);
+    let x = if right_x <= max_x {
+        right_x.max(margin)
+    } else if left_x >= margin {
+        left_x
+    } else {
+        right_x.clamp(margin, max_x)
+    };
+    let max_y = (viewport_height - menu_height - margin).max(margin);
+    let y = parent_top.clamp(margin, max_y);
+    (x, y)
+}
+
 fn text_with_cursor(
     text: &str,
     cursor: usize,
@@ -880,7 +905,7 @@ fn text_with_cursor(
         }
         let chunk = text[a..b].to_string();
         let selected = sel.is_some_and(|(start, end)| a >= start && b <= end);
-        let mut span = div().flex_none().child(chunk);
+        let mut span = div().flex_none().whitespace_nowrap().child(chunk);
         if selected {
             span = span
                 .bg(rgb(p.accent))
@@ -942,27 +967,99 @@ fn text_window(
     (window, adjusted_cursor, adjusted_selection)
 }
 
-fn rename_box(rename: &RenameState, p: Palette, max_chars: usize) -> Div {
+const RENAME_TEXT_SIZE: f32 = 14.0;
+const RENAME_CHROME_W: f32 = 12.0;
+
+fn text_window_width(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    max_width: f32,
+) -> (String, usize, Option<(usize, usize)>) {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let total = chars.len();
+    if total == 0 {
+        return (String::new(), 0, None);
+    }
+    let max_width = max_width.max(24.0);
+    let widths: Vec<f32> = chars
+        .iter()
+        .map(|(_, ch)| estimate_char_width(*ch, RENAME_TEXT_SIZE))
+        .collect();
+    let cursor_char = text[..cursor].chars().count();
+    let caret_w = if cursor_char == total { 1.0 } else { 0.0 };
+    let total_width: f32 = widths.iter().sum::<f32>() + caret_w;
+    if total_width <= max_width {
+        return (text.to_string(), cursor, selection);
+    }
+    let (start_char, end_char) = if cursor_char >= total.saturating_sub(1) {
+        let budget = (max_width - caret_w).max(1.0);
+        let mut used = 0.0;
+        let mut start = total;
+        while start > 0 && used + widths[start - 1] <= budget {
+            start -= 1;
+            used += widths[start];
+        }
+        (start, total)
+    } else {
+        let left_budget = (max_width * 0.45).max(0.0);
+        let mut left_used = 0.0;
+        let mut start = cursor_char;
+        while start > 0 && left_used + widths[start - 1] <= left_budget {
+            start -= 1;
+            left_used += widths[start];
+        }
+        let mut used = left_used;
+        let mut end = cursor_char;
+        while end < total && used + widths[end] + 1.0 <= max_width {
+            used += widths[end];
+            end += 1;
+        }
+        if end == cursor_char && end < total {
+            end += 1;
+        }
+        (start, end)
+    };
+    let start_byte = chars.get(start_char).map_or(text.len(), |(byte, _)| *byte);
+    let end_byte = chars.get(end_char).map_or(text.len(), |(byte, _)| *byte);
+    let window = text[start_byte..end_byte].to_string();
+    let adjusted_cursor = cursor.saturating_sub(start_byte).min(window.len());
+    let adjusted_selection = selection.and_then(|(start, end)| {
+        let start = start.min(text.len()).max(start_byte);
+        let end = end.min(text.len()).min(end_byte);
+        if start < end {
+            Some((start - start_byte, end - start_byte))
+        } else {
+            None
+        }
+    });
+    (window, adjusted_cursor, adjusted_selection)
+}
+
+fn rename_box(rename: &RenameState, p: Palette, available_width: f32, full_width: bool) -> Div {
+    let content_width = (available_width - RENAME_CHROME_W).max(24.0);
     let (visible, cursor, selection) =
-        text_window(&rename.text, rename.cursor, rename.selection, max_chars);
+        text_window_width(&rename.text, rename.cursor, rename.selection, content_width);
     div()
         .flex()
         .items_center()
-        .flex_1()
-        .min_w_0()
         .h(px(24.))
-        .px(px(4.))
+        .px(px(5.))
+        .min_w_0()
+        .when(full_width, |el| el.w_full().flex_none())
+        .when(!full_width, |el| el.flex_1())
+        .rounded(px(4.))
         .text_sm()
+        .text_color(rgb(p.text))
         .bg(rgb(p.bg_input))
         .border_1()
         .border_color(rgb(p.accent))
-        .rounded(px(4.))
         .overflow_hidden()
         .children(text_with_cursor(&visible, cursor, selection, p))
-}
-
-fn rename_max_chars(available_width: f32) -> usize {
-    ((available_width.max(48.0) - 16.0) / 7.0).floor().max(4.0) as usize
 }
 
 fn detail_row_w(label: &'static str, value: String, label_w: f32, p: Palette) -> Div {
@@ -1092,21 +1189,23 @@ fn effective_columns(app: &FileManagerApp, list_w: f32) -> EffectiveColumns {
     }
 }
 
+fn estimate_char_width(ch: char, font_size: f32) -> f32 {
+    let factor = match ch {
+        'i' | 'l' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.32,
+        'm' | 'w' | 'M' | 'W' => 0.86,
+        ' ' => 0.28,
+        c if c.is_ascii_uppercase() => 0.68,
+        c if c.is_ascii_digit() => 0.56,
+        c if c.is_ascii() => 0.52,
+        _ => 0.62,
+    };
+    factor * font_size
+}
+
 fn estimate_text_width(text: &str, font_size: f32) -> f32 {
-    let mut width = 0.0;
-    for ch in text.chars() {
-        let factor = match ch {
-            'i' | 'l' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.32,
-            'm' | 'w' | 'M' | 'W' => 0.86,
-            ' ' => 0.28,
-            c if c.is_ascii_uppercase() => 0.68,
-            c if c.is_ascii_digit() => 0.56,
-            c if c.is_ascii() => 0.52,
-            _ => 0.62,
-        };
-        width += factor * font_size;
-    }
-    width
+    text.chars()
+        .map(|ch| estimate_char_width(ch, font_size))
+        .sum()
 }
 
 fn auto_fit_column_width(app: &FileManagerApp, column: ColumnId) -> f32 {
@@ -1266,7 +1365,9 @@ fn dialog_header(
                 .size(px(32.))
                 .rounded(px(4.))
                 .cursor_pointer()
+                .tooltip(tooltip("Cerrar", p))
                 .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                .active(|s| s.bg(rgb(p.bg_menu_pressed)))
                 .on_mouse_down(MouseButton::Left, on_close)
                 .child(icon("dismiss", 16., p.icon_muted)),
         )
@@ -1392,6 +1493,14 @@ fn settings_toggle(
             p.border_strong
         }))
         .cursor_pointer()
+        .hover(|s| {
+            s.border_color(rgb(if checked {
+                p.accent_fill_hover
+            } else {
+                p.border_input_hover
+            }))
+        })
+        .active(|s| s.opacity(0.85))
         .on_mouse_down(MouseButton::Left, on_down)
         .child(
             div()
@@ -1427,7 +1536,10 @@ fn settings_segment(
         .text_xs()
         .cursor_pointer()
         .when(selected, |el| {
-            el.bg(rgb(p.accent_fill)).text_color(rgb(p.accent_text))
+            el.bg(rgb(p.accent_fill))
+                .text_color(rgb(p.accent_text))
+                .hover(|s| s.bg(rgb(p.accent_fill_hover)))
+                .active(|s| s.bg(rgb(p.accent_fill_pressed)))
         })
         .when(!selected, |el| {
             el.bg(rgb(p.bg_input))
@@ -1435,6 +1547,7 @@ fn settings_segment(
                 .border_color(rgb(p.border_strong))
                 .text_color(rgb(p.text))
                 .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                .active(|s| s.bg(rgb(p.bg_button_pressed)))
         })
         .on_mouse_down(MouseButton::Left, on_down)
         .child(label)
@@ -1932,6 +2045,7 @@ impl FileList {
             .px(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(p.bg_row_hover)))
+            .active(|s| s.bg(rgb(p.bg_button_pressed)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -2856,7 +2970,6 @@ impl FileManagerApp {
         let name = cache.name.clone();
         let inner_w = (cell_w - ICON_CELL_GAP_X).max(0.0);
         let inner_h = (cell_h - ICON_CELL_GAP_Y).max(0.0);
-        let rename_chars = rename_max_chars(inner_w);
         let glyph = self.icon_size_for(tab.view_mode);
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
@@ -2902,7 +3015,7 @@ impl FileManagerApp {
             }))
             .child(icon_element)
             .when(renaming, |el| {
-                el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
+                el.child(rename_box(self.rename.as_ref().unwrap(), p, inner_w, true))
             })
             .when(!renaming, |el| {
                 el.child(
@@ -2950,7 +3063,7 @@ impl FileManagerApp {
         let entry = &tab.entries[entry_ix];
         let selected = is_selected(&tab.selected, &entry.path);
         let renaming = self.rename.as_ref().is_some_and(|r| r.path == entry.path);
-        let rename_chars = rename_max_chars(list_w - COL_SIZE_W - 122.0);
+        let rename_width = list_w - COL_SIZE_W - if tab.searching { 230.0 } else { 42.0 };
         let cut = self.is_cut(&entry.path);
         let expected_name = entry_name(entry, tab.show_extensions);
         if cache.name.as_str() != expected_name {
@@ -3028,7 +3141,12 @@ impl FileManagerApp {
                     .pr(px(8.))
                     .child(icon_element)
                     .when(renaming, |el| {
-                        el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
+                        el.child(rename_box(
+                            self.rename.as_ref().unwrap(),
+                            p,
+                            rename_width,
+                            false,
+                        ))
                     })
                     .when(!renaming, |el| {
                         el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
@@ -3094,7 +3212,7 @@ impl FileManagerApp {
         let cut = self.is_cut(&entry.path);
         let searching = tab.searching;
         let cols = effective_columns(self, list_w);
-        let rename_chars = rename_max_chars(cols.name - 42.0);
+        let rename_width = cols.name - 42.0;
         let expected_name = entry_name(entry, tab.show_extensions);
         if cache.name.as_str() != expected_name {
             cache.name = SharedString::from(expected_name);
@@ -3192,7 +3310,12 @@ impl FileManagerApp {
                             .pr(px(8.))
                             .child(icon_element)
                             .when(renaming, |el| {
-                                el.child(rename_box(self.rename.as_ref().unwrap(), p, rename_chars))
+                                el.child(rename_box(
+                                    self.rename.as_ref().unwrap(),
+                                    p,
+                                    rename_width,
+                                    false,
+                                ))
                             })
                             .when(!renaming, |el| {
                                 el.child(div().flex_1().min_w_0().truncate().text_sm().child(name))
@@ -3479,6 +3602,7 @@ impl FileManagerApp {
                         .opacity(0.0)
                         .group_hover(group.clone(), |s| s.opacity(1.0))
                         .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                        .active(|s| s.bg(rgb(p.bg_tab_pressed)))
                         .cursor_pointer()
                         .tooltip(tooltip("Cerrar la pestaña", p))
                         .on_mouse_down(
@@ -3519,6 +3643,7 @@ impl FileManagerApp {
                 .cursor_pointer()
                 .tooltip(tooltip("Cerrar la pestaña", p))
                 .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                .active(|s| s.bg(rgb(p.bg_tab_pressed)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |app, _, window, cx| {
@@ -3861,6 +3986,7 @@ impl FileManagerApp {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
                         .tooltip(tooltip("Rutas ocultas", p))
                         .child(bounds_probe(probe_cell))
                         .on_mouse_down(
@@ -3903,6 +4029,7 @@ impl FileManagerApp {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |app, _, _, cx| {
@@ -4030,7 +4157,9 @@ impl FileManagerApp {
                         .flex_none()
                         .rounded(px(4.))
                         .cursor_pointer()
+                        .tooltip(tooltip("Opciones de búsqueda", p))
                         .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |app, _, _, cx| {
@@ -4050,7 +4179,9 @@ impl FileManagerApp {
                         .flex_none()
                         .rounded(px(4.))
                         .cursor_pointer()
+                        .tooltip(tooltip("Borrar búsqueda", p))
                         .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|app, _, _, cx| {
@@ -4163,6 +4294,7 @@ impl FileManagerApp {
                     .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
                     .when(!mounted, |el| el.opacity(0.7))
                     .cursor_pointer()
+                    .active(|s| s.opacity(0.85))
                     .child(bounds_probe(probe_cell))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -4209,6 +4341,7 @@ impl FileManagerApp {
                 .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_sidebar_hover))))
                 .when(!mounted, |el| el.opacity(0.7))
                 .cursor_pointer()
+                .active(|s| s.opacity(0.85))
                 .child(bounds_probe(probe_cell))
                 .on_mouse_down(
                     MouseButton::Left,
@@ -4252,6 +4385,7 @@ impl FileManagerApp {
                         .cursor_pointer()
                         .tooltip(tooltip(if can_eject { "Expulsar" } else { "Desmontar" }, p))
                         .hover(|s| s.bg(rgb(p.bg_sidebar_selected_hover)))
+                        .active(|s| s.opacity(0.8))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |app, _, _, cx| {
@@ -4286,6 +4420,7 @@ impl FileManagerApp {
                 p,
             ))
             .hover(|s| s.bg(rgb(p.bg_sidebar_hover)))
+            .active(|s| s.opacity(0.85))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| app.toggle_sidebar_collapsed(cx)),
@@ -4465,6 +4600,7 @@ impl FileManagerApp {
                             .text_sm()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                            .active(|s| s.bg(rgb(p.bg_button_pressed)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -4706,6 +4842,7 @@ impl FileManagerApp {
                     .tooltip(tooltip(tip, p))
                     .when(active, |el| el.bg(rgb(p.bg_button_hover)))
                     .when(!active, |el| el.hover(|s| s.bg(rgb(p.bg_button_hover))))
+                    .active(|s| s.bg(rgb(p.bg_button_pressed)))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -5076,6 +5213,7 @@ impl FileManagerApp {
                         cell = cell
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                            .active(|s| s.bg(rgb(p.bg_button_pressed)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -5158,6 +5296,7 @@ impl FileManagerApp {
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                            .active(|s| s.bg(rgb(p.bg_menu_pressed)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -5412,6 +5551,7 @@ impl FileManagerApp {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+                        .active(|s| s.bg(rgb(p.bg_menu_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -5595,7 +5735,12 @@ impl FileManagerApp {
                         .flex()
                         .items_center()
                         .gap(px(8.))
+                        .rounded(px(4.))
+                        .px(px(4.))
+                        .py(px(2.))
                         .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_button_hover)))
+                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -5773,7 +5918,9 @@ impl FileManagerApp {
                     .flex_none()
                     .rounded(px(4.))
                     .cursor_pointer()
+                    .tooltip(tooltip("Borrar búsqueda", p))
                     .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                    .active(|s| s.bg(rgb(p.bg_tab_pressed)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|app, _, _, cx| {
@@ -5836,6 +5983,7 @@ impl FileManagerApp {
                 .cursor_pointer()
                 .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
                 .when(!highlighted, |el| el.hover(|s| s.bg(rgb(p.bg_menu_hover))))
+                .active(|s| s.bg(rgb(p.bg_menu_pressed)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |app, _, _, cx| {
@@ -5884,7 +6032,9 @@ impl FileManagerApp {
                         .flex_none()
                         .rounded(px(4.))
                         .cursor_pointer()
+                        .tooltip(tooltip("Cerrar la pestaña", p))
                         .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                        .active(|s| s.bg(rgb(p.bg_tab_pressed)))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |app, _, window, cx| {
@@ -6046,6 +6196,7 @@ impl FileManagerApp {
             .border_color(rgb(p.separator))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+            .active(|s| s.bg(rgb(p.bg_menu_pressed)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
@@ -6164,10 +6315,15 @@ impl FileManagerApp {
                             .map(|(_, top)| *top)
                     })
                     .unwrap_or(root.y);
-                let max_x = (f32::from(viewport.width) - width - 4.0).max(4.0);
-                let max_y = (f32::from(viewport.height) - eff_h - 4.0).max(4.0);
-                let x = (root.x + root.width).clamp(4.0, max_x);
-                let y = parent_top.clamp(4.0, max_y);
+                let (x, y) = submenu_position(
+                    root.x,
+                    root.width,
+                    width,
+                    parent_top,
+                    eff_h,
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                );
                 (point(px(x), px(y)), x, y)
             } else {
                 let pos = menu.resolved_position(viewport, size(px(width), px(eff_h)));
@@ -6282,13 +6438,17 @@ impl FileManagerApp {
                 if enabled {
                     row = row
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(p.bg_menu_hover)))
                         .active(|s| s.bg(rgb(p.bg_menu_pressed)));
+                    if menu.highlight.is_none() {
+                        row = row.hover(|s| s.bg(rgb(p.bg_menu_hover)));
+                    }
                     if mi == 0 {
                         row =
                             row.on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                                 if *hovered {
                                     this.menu_hover(ix, Some(anchor), cx);
+                                } else {
+                                    this.menu_unhover(ix, cx);
                                 }
                             }));
                         if has_submenu {
@@ -6487,6 +6647,8 @@ impl FileManagerApp {
                     .border_2()
                     .border_color(rgb(p.bg_menu))
                     .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.accent_fill_hover)))
+                    .active(|s| s.bg(rgb(p.accent_fill_pressed)))
                     .on_drag(
                         SliderDrag {
                             bounds: icon_drag_bounds,
@@ -6644,6 +6806,8 @@ impl FileManagerApp {
                     .border_2()
                     .border_color(rgb(p.bg_menu))
                     .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.accent_fill_hover)))
+                    .active(|s| s.bg(rgb(p.accent_fill_pressed)))
                     .on_drag(
                         SliderDrag {
                             bounds: drag_bounds,
@@ -6964,6 +7128,14 @@ impl Render for FileManagerApp {
                         .left_0()
                         .size_full()
                         .occlude()
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.menu_pointer_left(cx);
+                            }
+                        }))
+                        .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+                            this.menu_pointer_left(cx);
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -7054,6 +7226,55 @@ mod tests {
         assert_eq!(selection, Some((0, 20)));
 
         let (visible, cursor, selection) = text_window("hola", 2, Some((1, 3)), 10);
+        assert_eq!(visible, "hola");
+        assert_eq!(cursor, 2);
+        assert_eq!(selection, Some((1, 3)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn submenu_position_flips_left_and_clamps_vertically() {
+        let (x, y) = submenu_position(100.0, 200.0, 220.0, 80.0, 180.0, 1000.0, 600.0);
+        assert_eq!(x, 300.0);
+        assert_eq!(y, 80.0);
+
+        let (x, y) = submenu_position(700.0, 240.0, 220.0, 80.0, 180.0, 1000.0, 600.0);
+        assert_eq!(x, 480.0);
+        assert_eq!(y, 80.0);
+
+        let (_, y) = submenu_position(100.0, 200.0, 220.0, 560.0, 180.0, 1000.0, 600.0);
+        assert_eq!(y, 416.0);
+        let (_, y) = submenu_position(100.0, 200.0, 220.0, -30.0, 180.0, 1000.0, 600.0);
+        assert_eq!(y, 4.0);
+
+        let (x, _) = submenu_position(30.0, 300.0, 300.0, 40.0, 180.0, 500.0, 600.0);
+        assert_eq!(x, 196.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn text_window_width_keeps_caret_and_tail_visible() {
+        let text = "nombre_de_archivo_muy_largo.txt";
+        let width = 90.0;
+        let (visible, cursor, selection) = text_window_width(text, text.len(), None, width);
+        assert!(text.ends_with(visible.as_str()));
+        assert!(visible.ends_with("largo.txt"));
+        assert_eq!(cursor, visible.len());
+        assert_eq!(selection, None);
+        assert!(estimate_text_width(&visible, RENAME_TEXT_SIZE) <= width);
+
+        let mid = 10;
+        let (visible, cursor, _) = text_window_width(text, mid, None, width);
+        assert!(!visible.is_empty());
+        assert!(cursor <= visible.len());
+        assert!(text[..mid].ends_with(&visible[..cursor]));
+        assert!(text[mid..].starts_with(&visible[cursor..]));
+        assert!(estimate_text_width(&visible, RENAME_TEXT_SIZE) <= width);
+
+        let (visible, cursor, selection) =
+            text_window_width(text, text.len(), Some((0, text.len())), width);
+        assert_eq!(cursor, visible.len());
+        assert_eq!(selection, Some((0, visible.len())));
+
+        let (visible, cursor, selection) = text_window_width("hola", 2, Some((1, 3)), 200.0);
         assert_eq!(visible, "hola");
         assert_eq!(cursor, 2);
         assert_eq!(selection, Some((1, 3)));

@@ -1749,6 +1749,30 @@ fn hover_menu(menus: &mut Vec<Menu>, ix: usize, anchor: Option<MenuAnchor>) -> b
     true
 }
 
+fn unhover_menu(menus: &mut Vec<Menu>, ix: usize) -> bool {
+    if menus.first().and_then(|menu| menu.highlight) != Some(ix) {
+        return false;
+    }
+    if let Some(root) = menus.first_mut() {
+        root.highlight = None;
+    }
+    true
+}
+
+fn clear_menu_pointer_state(menus: &mut Vec<Menu>) -> bool {
+    if menus.is_empty() {
+        return false;
+    }
+    let mut changed = menus.len() > 1;
+    menus.truncate(1);
+    if let Some(root) = menus.first_mut()
+        && root.highlight.take().is_some()
+    {
+        changed = true;
+    }
+    changed
+}
+
 fn move_menu_highlight(menus: &mut Vec<Menu>, step: isize) -> bool {
     let mut found = false;
     {
@@ -6204,6 +6228,18 @@ impl FileManagerApp {
         }
     }
 
+    pub(crate) fn menu_unhover(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if unhover_menu(&mut self.menus, ix) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn menu_pointer_left(&mut self, cx: &mut Context<Self>) {
+        if clear_menu_pointer_state(&mut self.menus) {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn open_history_menu(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         let tab = self.tab();
@@ -10050,6 +10086,39 @@ mod tests {
 
         assert!(!hover_menu(&mut menus, 9, None));
         assert_eq!(menus[0].highlight, Some(2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn menu_unhover_clears_matching_highlight_and_pointer_leave_closes_submenu() {
+        let mut menus = vec![test_menu(vec![
+            test_item("Uno", MenuAction::Noop, true),
+            menu_item_submenu(
+                "Sub",
+                None,
+                vec![test_item("A", MenuAction::Noop, true)],
+                true,
+                false,
+            ),
+        ])];
+        let anchor = test_anchor();
+        assert!(hover_menu(&mut menus, 1, Some(anchor)));
+        assert_eq!(menus[0].highlight, Some(1));
+        assert_eq!(menus.len(), 2);
+        assert!(!unhover_menu(&mut menus, 0));
+        assert_eq!(menus[0].highlight, Some(1));
+        assert!(unhover_menu(&mut menus, 1));
+        assert_eq!(menus[0].highlight, None);
+        assert_eq!(menus.len(), 2);
+        assert!(!unhover_menu(&mut menus, 1));
+        assert!(clear_menu_pointer_state(&mut menus));
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].highlight, None);
+        assert!(!clear_menu_pointer_state(&mut menus));
+
+        let mut single = vec![test_menu(vec![test_item("Uno", MenuAction::Noop, true)])];
+        assert!(hover_menu(&mut single, 0, None));
+        assert!(clear_menu_pointer_state(&mut single));
+        assert_eq!(single[0].highlight, None);
     }
 
     #[::core::prelude::v1::test]
