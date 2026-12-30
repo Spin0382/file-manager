@@ -454,6 +454,27 @@ def main():
                 f"marquee selection mismatch: got {len(lines)} lines, "
                 f"first={lines[:2]}, last={lines[-2:]}, expected {len(expected)}"
             )
+        # Inline rename: clicking the text clears the selected stem and places the caret at the click.
+        xtest.click(col0_center_x, list_top + 70)
+        time.sleep(0.35)
+        key("F2")
+        time.sleep(0.45)
+        screenshot("rename_open", geom)
+        rename_click_x = wx + SIDEBAR_W + cell_w - 18
+        rename_click_y = list_top + 122
+        xtest.click(rename_click_x, rename_click_y)
+        time.sleep(0.25)
+        type_text("_x")
+        time.sleep(0.25)
+        screenshot("rename_clicked", geom)
+        key("Return")
+        time.sleep(0.6)
+        renamed = pruebas / "archivo_001_x.txt"
+        if not renamed.exists() or (pruebas / "archivo_001.txt").exists():
+            raise AssertionError(
+                f"rename click-caret failed: {sorted(p.name for p in pruebas.iterdir())[:3]}"
+            )
+        print("rename click-caret editing OK")
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")
         print("GUI TESTS PASSED")
