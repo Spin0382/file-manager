@@ -1,8 +1,10 @@
 use crate::app::{
     COL_NAME_MIN, ColumnId, ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag,
-    FileManagerApp, ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor,
-    OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, Tab, TabDrag, ThemeChoice, ThumbState,
-    ViewMode, clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target, tab_title,
+    FileManagerApp, ICON_CELL_GAP_X, ICON_CELL_GAP_Y, ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState,
+    Menu, MenuAction, MenuAnchor, OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, TAB_GAP,
+    TAB_PANEL_ROW_H, TAB_PANEL_W, Tab, TabDrag, ThemeChoice, ThumbState, ViewMode,
+    clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
+    tab_panel_list_height, tab_panel_max_scroll, tab_strip_layout, tab_title,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::{self, ConflictPolicy};
@@ -36,10 +38,8 @@ const PREVIEW_PANE_W: f32 = 320.0;
 const COL_SIZE_W: f32 = 80.0;
 const HSCROLLBAR_H: f32 = 14.0;
 const TAB_H: f32 = 30.0;
-const TAB_MAX_W: f32 = 240.0;
-const TAB_MIN_W: f32 = 104.0;
-const TAB_GAP: f32 = 2.0;
-const TAB_OVERFLOW_W: f32 = 34.0;
+const TAB_SEARCH_W: f32 = 32.0;
+const TAB_SEARCH_MARGIN: f32 = 6.0;
 const CONTROL_H: f32 = 28.0;
 const NAV_BTN: f32 = 40.0;
 const CAPTION_W: f32 = 46.0;
@@ -1349,6 +1349,14 @@ struct HScrollDrag {
     grab: Rc<Cell<f32>>,
 }
 
+#[derive(Clone)]
+struct TabPanelScrollDrag {
+    bounds: BoundsCell,
+    max_scroll: f32,
+    thumb_h: f32,
+    grab: Rc<Cell<f32>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SliderKind {
     SidebarWidth,
@@ -2035,6 +2043,10 @@ impl Render for FileList {
             list_state.reset_with_uniform_height(total_rows, px(row_h));
             app.tab().list_key.set(Some(key));
         }
+        if let Some(offset) = app.tab().restore_scroll.take() {
+            let offset = offset.max(0.0);
+            list_state.set_offset_from_scrollbar(point(px(0.), px(-offset)));
+        }
         if let Some(ix) = app.tab().pending_reveal.take() {
             let row = if view_mode.is_icons() {
                 ix / columns
@@ -2068,12 +2080,15 @@ impl Render for FileList {
         let rows = self.rows.clone();
         let hover_epoch = self.hover_epoch.clone();
         let marquee = app.marquee.clone();
+        let marquee_overlay = keyed_view(window, cx, "marquee-overlay", || {
+            MarqueeOverlay::new(app_weak.clone(), marquee.clone())
+        });
         let list_view = keyed_view(window, cx, "list-view", || {
             ListView::new(
                 app_weak.clone(),
                 rows.clone(),
                 hover_epoch.clone(),
-                marquee.clone(),
+                marquee_overlay.clone(),
             )
         });
         let list_view_weak = list_view.downgrade();
@@ -2161,8 +2176,7 @@ struct ListView {
     app: WeakEntity<FileManagerApp>,
     rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
     hover_epoch: Rc<Cell<u64>>,
-    marquee: Rc<RefCell<Option<MarqueeState>>>,
-    auto_scroll: Rc<Cell<bool>>,
+    marquee_overlay: Entity<MarqueeOverlay>,
 }
 
 impl ListView {
@@ -2170,36 +2184,40 @@ impl ListView {
         app: WeakEntity<FileManagerApp>,
         rows: Rc<RefCell<HashMap<usize, Entity<RowView>>>>,
         hover_epoch: Rc<Cell<u64>>,
-        marquee: Rc<RefCell<Option<MarqueeState>>>,
+        marquee_overlay: Entity<MarqueeOverlay>,
     ) -> Self {
         Self {
             app,
             rows,
             hover_epoch,
+            marquee_overlay,
+        }
+    }
+}
+
+struct MarqueeOverlay {
+    app: WeakEntity<FileManagerApp>,
+    marquee: Rc<RefCell<Option<MarqueeState>>>,
+    auto_scroll: Rc<Cell<bool>>,
+}
+
+impl MarqueeOverlay {
+    fn new(app: WeakEntity<FileManagerApp>, marquee: Rc<RefCell<Option<MarqueeState>>>) -> Self {
+        Self {
+            app,
             marquee,
             auto_scroll: Rc::new(Cell::new(false)),
         }
     }
 }
 
-impl Render for ListView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for MarqueeOverlay {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app_entity) = self.app.upgrade() else {
             return div().into_any_element();
         };
-        let (list_state, view_mode, columns, cell_h, palette) = {
-            let app = app_entity.read(cx);
-            let tab = app.tab();
-            let view_mode = tab.view_mode;
-            let width = list_viewport_width(app, window);
-            let columns = app.columns_for(view_mode, width).max(1);
-            let (_, cell_h) = app.cell_size_for(view_mode);
-            (tab.list.clone(), view_mode, columns, cell_h, app.palette)
-        };
-        let app = self.app.clone();
-        let rows = self.rows.clone();
-        let hover_epoch = self.hover_epoch.clone();
-        let lv_id = cx.entity_id();
+        let palette = app_entity.read(cx).palette;
+        let overlay_id = cx.entity_id();
         let paint_marquee = self.marquee.clone();
         let move_marquee = self.marquee.clone();
         let move_app = self.app.clone();
@@ -2251,7 +2269,7 @@ impl Render for ListView {
                             .update(cx, |app, cx| app.update_marquee(x, y, cx))
                             .ok()
                             .flatten();
-                        cx.notify(lv_id);
+                        cx.notify(overlay_id);
                         if scroll.is_some() && !auto_move.get() {
                             auto_move.set(true);
                             let auto_loop = auto_move.clone();
@@ -2270,7 +2288,7 @@ impl Render for ListView {
                                         let cont = app_loop
                                             .update(cx, |app, cx| app.auto_scroll_marquee(cx))
                                             .unwrap_or(false);
-                                        cx.notify(lv_id);
+                                        cx.notify(overlay_id);
                                         cont
                                     });
                                     if !cont {
@@ -2298,7 +2316,7 @@ impl Render for ListView {
                     let y = f32::from(event.position.y);
                     let _ = app_up.update(cx, |app, cx| app.finish_marquee(x, y, cx));
                     window.release_mouse_events();
-                    cx.notify(lv_id);
+                    cx.notify(overlay_id);
                 });
                 let app_pending = pending_app.clone();
                 let marquee_pending = pending_marquee.clone();
@@ -2320,6 +2338,29 @@ impl Render for ListView {
                 });
             },
         );
+        div()
+            .child(overlay.absolute().top_0().left_0().size_full())
+            .into_any_element()
+    }
+}
+
+impl Render for ListView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app_entity) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let (list_state, view_mode, columns, cell_h) = {
+            let app = app_entity.read(cx);
+            let tab = app.tab();
+            let view_mode = tab.view_mode;
+            let width = list_viewport_width(app, window);
+            let columns = app.columns_for(view_mode, width).max(1);
+            let (_, cell_h) = app.cell_size_for(view_mode);
+            (tab.list.clone(), view_mode, columns, cell_h)
+        };
+        let app = self.app.clone();
+        let rows = self.rows.clone();
+        let hover_epoch = self.hover_epoch.clone();
         div()
             .relative()
             .flex()
@@ -2379,7 +2420,14 @@ impl Render for ListView {
                 .min_w_0()
                 .min_h_0(),
             )
-            .child(overlay.absolute().top_0().left_0().size_full())
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .child(self.marquee_overlay.clone()),
+            )
             .into_any_element()
     }
 }
@@ -2803,7 +2851,9 @@ impl FileManagerApp {
             cache.name = SharedString::from(expected_name);
         }
         let name = cache.name.clone();
-        let rename_chars = rename_max_chars(cell_w - 16.0);
+        let inner_w = (cell_w - ICON_CELL_GAP_X).max(0.0);
+        let inner_h = (cell_h - ICON_CELL_GAP_Y).max(0.0);
+        let rename_chars = rename_max_chars(inner_w);
         let glyph = self.icon_size_for(tab.view_mode);
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
@@ -2818,10 +2868,11 @@ impl FileManagerApp {
             .flex_col()
             .items_center()
             .justify_center()
-            .w(px(cell_w))
-            .h(px(cell_h))
+            .w(px(inner_w))
+            .h(px(inner_h))
+            .mx(px(ICON_CELL_GAP_X / 2.0))
+            .my(px(ICON_CELL_GAP_Y / 2.0))
             .flex_none()
-            .px(px(6.))
             .py(px(1.))
             .rounded(px(6.))
             .border_1()
@@ -3202,67 +3253,37 @@ impl FileManagerApp {
         let p = self.palette;
         let maximized = window.is_maximized();
         let win_w = f32::from(window.viewport_size().width);
-        let strip_w = (win_w - CAPTION_W * 3.0 - 36.0 - 2.0).max(0.0);
+        let strip_w = (win_w - CAPTION_W * 3.0 - TAB_SEARCH_W - TAB_SEARCH_MARGIN - 2.0).max(0.0);
         let n = self.tabs.len();
-        let fits_all = n == 0 || n as f32 * (TAB_MIN_W + TAB_GAP) <= strip_w;
-        let overflow = !fits_all;
-        let slots = if overflow {
-            (((strip_w - TAB_OVERFLOW_W) / (TAB_MIN_W + TAB_GAP)).floor() as usize).max(1)
-        } else {
-            n
-        };
-        let tab_w = if overflow {
-            (((strip_w - TAB_OVERFLOW_W) / slots as f32) - TAB_GAP).clamp(TAB_MIN_W, TAB_MAX_W)
-        } else if n > 0 {
-            ((strip_w / n as f32) - TAB_GAP).clamp(TAB_MIN_W, TAB_MAX_W)
-        } else {
-            TAB_MAX_W
-        };
-        let (start, end) = if overflow && n > slots {
-            let start = if self.active >= slots {
-                self.active + 1 - slots
-            } else {
-                0
-            };
-            let start = start.min(n - slots);
-            (start, start + slots)
-        } else {
-            (0, n)
-        };
+        let layout = tab_strip_layout(strip_w, n);
         self.tab_bounds.borrow_mut().clear();
-        let overflow_button = if overflow {
-            let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
-            let probe_cell = cell.clone();
-            let menu_cell = cell.clone();
-            Some(
-                div()
-                    .id("tab-overflow")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(TAB_OVERFLOW_W - 2.0))
-                    .h(px(24.))
-                    .ml(px(2.))
-                    .flex_none()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .tooltip(tooltip("Todas las pestañas", p))
-                    .hover(|s| s.bg(rgb(p.bg_tab_hover)))
+        let panel_open = self.tab_panel.is_some();
+        let search_button = div()
+            .id("tab-search")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(TAB_SEARCH_W))
+            .h(px(28.))
+            .ml(px(4.))
+            .mr(px(2.))
+            .flex_none()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .tooltip(tooltip("Buscar pestañas (Ctrl+Shift+A)", p))
+            .when(panel_open, |el| el.bg(rgb(p.bg_tab_pressed)))
+            .when(!panel_open, |el| {
+                el.hover(|s| s.bg(rgb(p.bg_tab_hover)))
                     .active(|s| s.bg(rgb(p.bg_tab_pressed)))
-                    .child(bounds_probe(probe_cell))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |app, _, _, cx| {
-                            cx.stop_propagation();
-                            app.open_tab_overflow_menu(anchor_from(&menu_cell, false), cx);
-                        }),
-                    )
-                    .child(icon("chevron_down", 14., p.icon)),
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.toggle_tab_panel(cx);
+                }),
             )
-        } else {
-            None
-        };
+            .child(icon("chevron_down", 14., p.icon));
         div()
             .flex()
             .items_center()
@@ -3295,37 +3316,35 @@ impl FileManagerApp {
                     .on_drop(cx.listener(|app, drag: &TabDrag, _window, cx| {
                         app.drop_tab_drag(drag.from, cx);
                     }))
-                    .children((start..end).map(|ix| self.render_tab(ix, &self.tabs[ix], tab_w, cx)))
-                    .children(overflow_button),
+                    .children((0..n).map(|ix| {
+                        let active = ix == self.active;
+                        let width = if active {
+                            layout.active_w
+                        } else {
+                            layout.inactive_w
+                        };
+                        let show_title = if active {
+                            layout.show_active_title
+                        } else {
+                            layout.show_inactive_title
+                        };
+                        let gap_after = if ix + 1 < n { TAB_GAP } else { 0.0 };
+                        self.render_tab(ix, &self.tabs[ix], width, show_title, gap_after, cx)
+                    })),
             )
-            .child(
-                div()
-                    .id("new-tab")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(32.))
-                    .h(px(24.))
-                    .ml(px(4.))
-                    .flex_none()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .tooltip(tooltip("Nueva pestaña", p))
-                    .hover(|s| s.bg(rgb(p.bg_tab_hover)))
-                    .active(|s| s.bg(rgb(p.bg_tab_pressed)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|app, _, _, cx| {
-                            cx.stop_propagation();
-                            app.new_tab(cx);
-                        }),
-                    )
-                    .child(icon("add", 16., p.icon)),
-            )
+            .child(search_button)
             .child(self.render_window_controls(maximized, cx))
     }
 
-    fn render_tab(&self, ix: usize, tab: &Tab, width: f32, cx: &AppCx) -> Stateful<Div> {
+    fn render_tab(
+        &self,
+        ix: usize,
+        tab: &Tab,
+        width: f32,
+        show_title: bool,
+        gap_after: f32,
+        cx: &AppCx,
+    ) -> Stateful<Div> {
         let p = self.palette;
         let active = ix == self.active;
         let title = tab_title(&tab.path);
@@ -3338,21 +3357,40 @@ impl FileManagerApp {
         let bounds_map = self.tab_bounds.clone();
         let drop_target = self.tab_drag_target == Some(ix);
         let drag_title = title.clone();
-        let el = div()
+        let icon_only = !active && !show_title;
+        let padded = show_title;
+        let tooltip_text = {
+            let path_text = tab.path.display().to_string();
+            if path_text == title {
+                title.clone()
+            } else {
+                format!("{title} — {path_text}")
+            }
+        };
+        let tab_icon = || -> AnyElement {
+            if is_home {
+                icon("home", 16., place_icon_color("home", p)).into_any_element()
+            } else if is_trash {
+                icon("delete", 16., p.icon).into_any_element()
+            } else {
+                folder_icon(p).into_any_element()
+            }
+        };
+        let mut el = div()
             .id(("tab", ix))
             .group(group.clone())
             .relative()
             .flex()
             .items_center()
-            .gap(px(8.))
             .h(px(TAB_H))
             .w(px(width))
             .my(px(4.))
-            .mr(px(TAB_GAP))
+            .mr(px(gap_after))
             .flex_none()
-            .pl(px(8.))
-            .pr(px(2.))
+            .overflow_hidden()
             .rounded(px(6.))
+            .when(padded, |el| el.pl(px(8.)).pr(px(2.)).gap(px(6.)))
+            .when(!padded, |el| el.justify_center().gap(px(4.)))
             .when(active, |el| el.bg(rgb(p.bg_tab_active)))
             .when(!active, |el| {
                 el.hover(|s| s.bg(rgb(p.bg_tab_hover)))
@@ -3364,6 +3402,7 @@ impl FileManagerApp {
                     .border_color(rgb(p.accent))
             })
             .cursor_pointer()
+            .tooltip(tooltip(tooltip_text, p))
             .child(
                 canvas(
                     move |bounds, _, _| {
@@ -3405,48 +3444,87 @@ impl FileManagerApp {
                     title: SharedString::from(drag_title),
                     palette: p,
                 })
-            })
-            .child(if is_home {
-                icon("home", 16., place_icon_color("home", p)).into_any_element()
-            } else if is_trash {
-                icon("delete", 16., p.icon).into_any_element()
-            } else {
-                folder_icon(p).into_any_element()
-            })
-            .child(
+            });
+        if icon_only {
+            let icon_el = tab_icon();
+            el = el.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .text_color(rgb(if active { p.text } else { p.text_secondary }))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .id(("tab-close", ix))
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(32.))
-                    .h(px(24.))
-                    .ml(px(4.))
+                    .w(px(16.))
+                    .h(px(16.))
                     .flex_none()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |app, _, window, cx| {
-                            cx.stop_propagation();
-                            app.close_tab(ix, window, cx);
-                        }),
+                    .child(
+                        div()
+                            .group_hover(group.clone(), |s| s.opacity(0.0))
+                            .child(icon_el),
                     )
                     .child(
-                        icon("dismiss", 16., p.icon_muted)
-                            .group_hover(group, |s| s.text_color(rgb(p.text))),
+                        div()
+                            .id(("tab-close", ix))
+                            .absolute()
+                            .top(px(-4.))
+                            .left(px(-4.))
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .opacity(0.0)
+                            .group_hover(group.clone(), |s| s.opacity(1.0))
+                            .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |app, _, window, cx| {
+                                    cx.stop_propagation();
+                                    app.close_tab(ix, window, cx);
+                                }),
+                            )
+                            .child(icon("dismiss", 12., p.icon_muted)),
                     ),
             );
+        } else {
+            el = el.child(tab_icon());
+            if show_title {
+                el = el.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(rgb(if active { p.text } else { p.text_secondary }))
+                        .child(title.clone()),
+                );
+            }
+            let mut close = div()
+                .id(("tab-close", ix))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(24.))
+                .h(px(24.))
+                .flex_none()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.close_tab(ix, window, cx);
+                    }),
+                )
+                .child(icon("dismiss", 12., p.icon_muted));
+            if !active {
+                close = close
+                    .opacity(0.0)
+                    .group_hover(group.clone(), |s| s.opacity(1.0));
+            }
+            el = el.child(close);
+        }
         let drop_target = if is_trash {
             DropTarget::Trash
         } else {
@@ -5616,6 +5694,440 @@ impl FileManagerApp {
         )
     }
 
+    fn render_tab_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let Some(panel) = self.tab_panel.as_ref() else {
+            return div().into_any_element();
+        };
+        let viewport_h = f32::from(window.viewport_size().height);
+        let filtered = self.filtered_tab_indices();
+        let list_h = if filtered.is_empty() {
+            80.0
+        } else {
+            tab_panel_list_height(filtered.len(), viewport_h)
+        };
+        let content_h = filtered.len() as f32 * TAB_PANEL_ROW_H;
+        let max_scroll = if filtered.is_empty() {
+            0.0
+        } else {
+            tab_panel_max_scroll(filtered.len(), viewport_h)
+        };
+        self.tab_panel_max_scroll.set(max_scroll);
+        let scroll = panel.scroll.clamp(0.0, max_scroll);
+        let query = panel.query.as_str();
+        let query_cursor = panel.cursor.min(panel.query.len());
+        let query_selection = panel.selection;
+        let highlight = panel.highlight;
+        let search_chars = (((TAB_PANEL_W - 64.0).max(80.0)) / 7.0).floor().max(8.0) as usize;
+        let panel_right = CAPTION_W * 3.0 + 6.0;
+        let panel_top = TITLEBAR_H - 2.0;
+        let mut search_children: Vec<AnyElement> = Vec::new();
+        search_children.push(icon("search", 14., p.icon_muted).into_any_element());
+        if query.is_empty() {
+            search_children.push(cursor_div(p).into_any_element());
+            search_children.push(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(p.text_tertiary))
+                    .child("Buscar pestañas")
+                    .into_any_element(),
+            );
+        } else {
+            let (visible, cursor, selection) =
+                text_window(query, query_cursor, query_selection, search_chars);
+            search_children.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_sm()
+                    .children(text_with_cursor(&visible, cursor, selection, p))
+                    .into_any_element(),
+            );
+            search_children.push(
+                div()
+                    .id("tab-panel-clear")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(18.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.set_tab_panel_query(String::new(), cx);
+                        }),
+                    )
+                    .child(icon("dismiss", 10., p.icon_muted))
+                    .into_any_element(),
+            );
+        }
+        let search_box = div()
+            .id("tab-panel-search")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(32.))
+            .w_full()
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_input))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .children(search_children);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
+        for (pos, &ix) in filtered.iter().enumerate() {
+            let tab = &self.tabs[ix];
+            let active = ix == self.active;
+            let is_home = tab.path == places::home_dir();
+            let is_trash = tab.path.starts_with(places::trash_dir());
+            let title = tab_title(&tab.path);
+            let subtitle = tab.path.display().to_string();
+            let highlighted = highlight == Some(pos);
+            let group = SharedString::from(format!("tab-panel-row-{pos}"));
+            let row_icon: AnyElement = if is_home {
+                icon("home", 16., place_icon_color("home", p)).into_any_element()
+            } else if is_trash {
+                icon("delete", 16., p.icon).into_any_element()
+            } else {
+                folder_icon(p).into_any_element()
+            };
+            let close_id = SharedString::from(format!("tab-panel-close-{pos}"));
+            let row = div()
+                .id(("tab-panel-row", pos))
+                .group(group)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(TAB_PANEL_ROW_H))
+                .w_full()
+                .flex_none()
+                .px(px(8.))
+                .cursor_pointer()
+                .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
+                .when(!highlighted, |el| el.hover(|s| s.bg(rgb(p.bg_menu_hover))))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.select_tab(ix, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |app, _, window, cx| {
+                        cx.stop_propagation();
+                        app.close_tab_from_panel(ix, window, cx);
+                    }),
+                )
+                .child(row_icon)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .when(active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(rgb(p.text))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(p.text_secondary))
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(close_id)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.))
+                        .flex_none()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.bg_tab_close_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, window, cx| {
+                                cx.stop_propagation();
+                                app.close_tab_from_panel(ix, window, cx);
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(icon("dismiss", 12., p.icon_muted)),
+                );
+            rows.push(row.into_any_element());
+        }
+        let list_content = if filtered.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(list_h))
+                .w_full()
+                .flex_none()
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child("No se encontraron pestañas")
+                .into_any_element()
+        } else {
+            let scrollbar = if max_scroll > 0.5 {
+                let track_h = (list_h - 8.0).max(1.0);
+                let visible_ratio = if content_h > 0.0 {
+                    (list_h / content_h).clamp(0.08, 1.0)
+                } else {
+                    1.0
+                };
+                let thumb_h = (track_h * visible_ratio).clamp(24.0, track_h);
+                let travel = (track_h - thumb_h).max(0.0);
+                let thumb_top = if max_scroll > 0.0 && travel > 0.0 {
+                    (scroll / max_scroll).clamp(0.0, 1.0) * travel
+                } else {
+                    0.0
+                };
+                let track_bounds: BoundsCell = Rc::new(Cell::new(Bounds::default()));
+                let probe_bounds = track_bounds.clone();
+                let click_bounds = track_bounds.clone();
+                let drag_bounds = track_bounds.clone();
+                let thumb_bounds = track_bounds.clone();
+                let grab = Rc::new(Cell::new(0.0));
+                let grab_down = grab.clone();
+                let grab_drag = grab.clone();
+                let thumb = div()
+                    .id("tab-panel-thumb")
+                    .absolute()
+                    .left(px(3.))
+                    .right(px(3.))
+                    .top(px(4.0 + thumb_top))
+                    .h(px(thumb_h))
+                    .rounded(px(3.))
+                    .bg(rgb(p.scrollbar))
+                    .hover(|s| s.bg(rgb(p.scrollbar_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let bounds = thumb_bounds.get();
+                            let thumb_top_abs = f32::from(bounds.origin.y) + 4.0 + thumb_top;
+                            grab_down.set(f32::from(event.position.y) - thumb_top_abs);
+                        }),
+                    )
+                    .on_drag(
+                        TabPanelScrollDrag {
+                            bounds: drag_bounds,
+                            max_scroll,
+                            thumb_h,
+                            grab: grab_drag,
+                        },
+                        |_, _, _, cx| cx.new(|_| EmptyView),
+                    );
+                Some(
+                    div()
+                        .id("tab-panel-track")
+                        .relative()
+                        .w(px(12.))
+                        .h(px(list_h))
+                        .flex_none()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                let bounds = click_bounds.get();
+                                let top = f32::from(bounds.origin.y) + 4.0;
+                                let track_h = (f32::from(bounds.size.height) - 8.0).max(1.0);
+                                let travel = (track_h - thumb_h).max(0.0);
+                                if travel <= 0.0 || max_scroll <= 0.0 {
+                                    return;
+                                }
+                                let y = f32::from(event.position.y) - top - thumb_h / 2.0;
+                                let ratio = (y / travel).clamp(0.0, 1.0);
+                                this.set_tab_panel_scroll(ratio * max_scroll, cx);
+                            }),
+                        )
+                        .child(bounds_probe(probe_bounds))
+                        .child(thumb)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+            div()
+                .relative()
+                .flex()
+                .w_full()
+                .h(px(list_h))
+                .flex_none()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("tab-panel-list")
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .on_scroll(cx.listener(|app, event: &ScrollEvent, _, cx| {
+                            let delta = event.delta.pixel_delta(px(24.));
+                            let dy = f32::from(delta.y);
+                            if dy.abs() > 0.01 {
+                                app.scroll_tab_panel(dy, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-scroll))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .flex_col()
+                                .children(rows),
+                        ),
+                )
+                .when_some(scrollbar, |el, bar| el.child(bar))
+                .into_any_element()
+        };
+        let new_tab = div()
+            .id("tab-panel-new")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(40.))
+            .w_full()
+            .flex_none()
+            .px(px(10.))
+            .border_t_1()
+            .border_color(rgb(p.separator))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(p.bg_menu_hover)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.new_tab(cx);
+                }),
+            )
+            .child(icon("add", 14., p.accent))
+            .child(div().flex_1().min_w_0().truncate().child("Nueva pestaña"))
+            .child(div().text_color(rgb(p.text_tertiary)).child("Ctrl+T"));
+        let panel_el = div()
+            .id("tab-panel")
+            .absolute()
+            .top(px(panel_top))
+            .right(px(panel_right))
+            .w(px(TAB_PANEL_W))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(rgb(p.bg_menu))
+            .border_1()
+            .border_color(rgb(p.border_menu))
+            .shadow(menu_shadow(p))
+            .overflow_hidden()
+            .text_xs()
+            .text_color(rgb(p.text))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .on_scroll(cx.listener(|app, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(24.));
+                let dy = f32::from(delta.y);
+                if dy.abs() > 0.01 {
+                    app.scroll_tab_panel(dy, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .flex_none()
+                    .child(search_box)
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_color(rgb(p.text_secondary))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Pestañas abiertas"),
+                    ),
+            )
+            .child(list_content)
+            .child(new_tab);
+        let backdrop = div()
+            .id("tab-panel-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.close_tab_panel(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.close_tab_panel(cx);
+                }),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(backdrop)
+            .child(panel_el)
+            .into_any_element()
+    }
+
     fn render_menus(&self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = self.palette;
         let viewport = window.viewport_size();
@@ -6382,6 +6894,22 @@ impl Render for FileManagerApp {
                     this.set_h_scroll(target, cx);
                 },
             ))
+            .on_drag_move::<TabPanelScrollDrag>(cx.listener(
+                |this, event: &DragMoveEvent<TabPanelScrollDrag>, _, cx| {
+                    let drag = event.drag(cx);
+                    let b = drag.bounds.get();
+                    let top = f32::from(b.origin.y) + 4.0;
+                    let track_h = (f32::from(b.size.height) - 8.0).max(0.0);
+                    let travel = (track_h - drag.thumb_h).max(0.0);
+                    if travel <= 0.0 || drag.max_scroll <= 0.0 {
+                        return;
+                    }
+                    let y = f32::from(event.event.position.y) - top - drag.grab.get();
+                    let ratio = (y / travel).clamp(0.0, 1.0);
+                    let target = ratio * drag.max_scroll;
+                    this.set_tab_panel_scroll(target, cx);
+                },
+            ))
             .font_family("Selawik")
             .text_xs()
             .text_color(rgb(p.text))
@@ -6410,6 +6938,9 @@ impl Render for FileManagerApp {
             })
             .when(self.settings_open, |el| {
                 el.child(self.render_settings(viewport_h, cx))
+            })
+            .when(self.tab_panel.is_some(), |el| {
+                el.child(self.render_tab_panel(window, cx))
             })
             .when(!self.menus.is_empty(), |el| {
                 el.child(

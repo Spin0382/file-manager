@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""Headless GUI regression test for the file manager, meant to run in CI under Xvfb."""
+import ctypes
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from PIL import Image, ImageChops
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "dist" / "file-manager-linux-x86_64"
+ART = ROOT / "gui-artifacts"
+
+SIDEBAR_W = 240
+TITLEBAR_H = 40
+ADDRESSBAR_H = 48
+STATUSBAR_H = 28
+SCROLLBAR_GUTTER = 14
+ICON_SIZE = 96
+CELL_W = 120
+CELL_H = 148
+CAPTION_W = 46
+TAB_PANEL_W = 360
+TAB_PANEL_ROW_H = 44
+
+
+class XTest:
+    def __init__(self):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.xtst = ctypes.CDLL("libXtst.so.6")
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XStringToKeysym.restype = ctypes.c_ulong
+        self.x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        self.x11.XKeysymToKeycode.restype = ctypes.c_uint
+        self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.xtst.XTestFakeKeyEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self.xtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self.xtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        self.display = self.x11.XOpenDisplay(None)
+        if not self.display:
+            raise RuntimeError("cannot open X display")
+
+    def keycode(self, name):
+        sym = self.x11.XStringToKeysym(name.encode())
+        if not sym:
+            raise RuntimeError(f"unknown keysym {name}")
+        return self.x11.XKeysymToKeycode(self.display, sym)
+
+    def sync(self):
+        self.x11.XSync(self.display, 0)
+
+    def move(self, x, y):
+        self.xtst.XTestFakeMotionEvent(self.display, -1, int(x), int(y), 0)
+        self.sync()
+
+    def button(self, button, down):
+        self.xtst.XTestFakeButtonEvent(self.display, button, 1 if down else 0, 0)
+        self.sync()
+
+    def click(self, x, y, button=1, hold=0.04):
+        self.move(x, y)
+        time.sleep(0.05)
+        self.button(button, True)
+        time.sleep(hold)
+        self.button(button, False)
+        time.sleep(0.05)
+
+    def wheel(self, x, y, down=True, times=1):
+        self.move(x, y)
+        time.sleep(0.08)
+        button = 5 if down else 4
+        for _ in range(times):
+            self.button(button, True)
+            self.button(button, False)
+            time.sleep(0.08)
+
+    def drag(self, points, hold_after=0.0, step_delay=0.02):
+        start = points[0]
+        self.move(*start)
+        time.sleep(0.08)
+        self.button(1, True)
+        time.sleep(0.08)
+        for point in points[1:]:
+            self.move(*point)
+            time.sleep(step_delay)
+        if hold_after > 0:
+            time.sleep(hold_after)
+        self.button(1, False)
+        time.sleep(0.08)
+
+
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+
+def focus_window(wid):
+    run(["xdotool", "windowfocus", "--sync", wid])
+    run(["xdotool", "windowraise", wid])
+    time.sleep(0.15)
+
+
+def find_window(timeout=40):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = run(["xdotool", "search", "--onlyvisible", "--name", "Explorador de archivos"])
+        ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if ids:
+            return ids[-1]
+        time.sleep(0.25)
+    raise RuntimeError("app window did not appear")
+
+
+def window_geometry(wid):
+    out = subprocess.check_output(["xwininfo", "-id", wid], text=True)
+    values = {}
+    for line in out.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            values[key.strip()] = value.strip()
+    return (
+        int(values["Absolute upper-left X"]),
+        int(values["Absolute upper-left Y"]),
+        int(values["Width"]),
+        int(values["Height"]),
+    )
+
+
+def screenshot(name, geometry=None):
+    root = ART / "_root.png"
+    subprocess.run(["import", "-window", "root", str(root)], check=True)
+    image = Image.open(root).convert("RGB")
+    if geometry is not None:
+        x, y, w, h = geometry
+        image = image.crop((x, y, x + w, y + h))
+    path = ART / f"{name}.png"
+    image.save(path)
+    return path
+
+
+def image_diff_count(a_path, b_path, box=None):
+    a = Image.open(a_path).convert("RGB")
+    b = Image.open(b_path).convert("RGB")
+    if box is not None:
+        a = a.crop(box)
+        b = b.crop(box)
+    diff = ImageChops.difference(a, b)
+    return sum(1 for pixel in diff.getdata() if pixel != (0, 0, 0))
+
+
+def key(combo):
+    subprocess.run(["xdotool", "key", "--clearmodifiers", combo], check=True)
+    time.sleep(0.08)
+
+
+def type_text(text):
+    subprocess.run(["xdotool", "type", "--delay", "35", text], check=True)
+    time.sleep(0.1)
+
+
+def clipboard_text():
+    result = run(["xclip", "-selection", "clipboard", "-o"], timeout=5)
+    if result.returncode != 0:
+        return ""
+    return result.stdout
+
+
+def wait_clipboard(expected, timeout=3.0):
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        last = clipboard_text()
+        if last.strip() == expected.strip():
+            return last
+        time.sleep(0.1)
+    return last
+
+
+def copy_path_and_check(expected, label):
+    key("ctrl+shift+c")
+    actual = wait_clipboard(expected)
+    if actual.strip() != expected.strip():
+        raise AssertionError(f"{label}: expected clipboard {expected!r}, got {actual!r}")
+
+
+def copy_selection_lines(timeout=3.0):
+    before = clipboard_text()
+    key("ctrl+c")
+    deadline = time.time() + timeout
+    last = before
+    while time.time() < deadline:
+        last = clipboard_text()
+        if last.strip() and last != before:
+            return [line for line in last.splitlines() if line]
+        time.sleep(0.1)
+    return [line for line in last.splitlines() if line]
+
+
+def make_env(home, runtime):
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "XDG_RUNTIME_DIR": str(runtime),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "LANGUAGE": "es_VE:es",
+            "XDG_CURRENT_DESKTOP": "XFCE",
+            "XDG_SESSION_TYPE": "x11",
+            "RUST_BACKTRACE": "1",
+        }
+    )
+    icds = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
+    if icds:
+        env["VK_DRIVER_FILES"] = str(icds[0])
+        env["VK_ICD_FILENAMES"] = str(icds[0])
+    return env
+
+
+def main():
+    if not BIN.exists():
+        raise SystemExit(f"missing binary: {BIN}")
+    ART.mkdir(exist_ok=True)
+    home = Path(tempfile.mkdtemp(prefix="fm-gui-"))
+    runtime = home / "run"
+    runtime.mkdir(mode=0o700)
+    pruebas = home / "Pruebas"
+    pruebas.mkdir()
+    tabs_root = home / "Tabs"
+    tabs_root.mkdir()
+    for i in range(1, 61):
+        (pruebas / f"archivo_{i:03d}.txt").write_text(f"archivo {i}\n")
+    tab_dirs = []
+    for i in range(1, 26):
+        directory = tabs_root / f"Carpeta {i:02d}"
+        directory.mkdir()
+        tab_dirs.append(directory)
+
+    env = make_env(home, runtime)
+    log_path = ART / "app.log"
+    log_file = open(log_path, "w")
+    proc = subprocess.Popen(
+        [str(BIN), str(pruebas)],
+        env=env,
+        cwd=str(home),
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    xtest = XTest()
+    wid = None
+    try:
+        wid = find_window()
+        time.sleep(2.0)
+        if proc.poll() is not None:
+            raise RuntimeError(f"app exited early with code {proc.returncode}")
+        focus_window(wid)
+        geom = window_geometry(wid)
+        print(f"window {wid} geometry {geom}")
+        wx, wy, ww, wh = geom
+
+        # External folder creation/deletion refreshes the current folder automatically.
+        nueva = pruebas / "Zeta Nueva"
+        nueva.mkdir()
+        time.sleep(1.8)
+        key("ctrl+a")
+        time.sleep(0.3)
+        lines = copy_selection_lines()
+        if str(nueva) not in lines or len(lines) != 61:
+            raise AssertionError(
+                f"auto-refresh did not add new folder: got {len(lines)} lines"
+            )
+        key("Escape")
+        time.sleep(0.2)
+        shutil.rmtree(nueva)
+        time.sleep(1.8)
+        key("ctrl+a")
+        time.sleep(0.3)
+        lines = copy_selection_lines()
+        if str(nueva) in lines or len(lines) != 60:
+            raise AssertionError(
+                f"auto-refresh did not remove deleted folder: got {len(lines)} lines"
+            )
+        key("Escape")
+        time.sleep(0.2)
+        print("auto-refresh add/remove OK")
+
+        for directory in tab_dirs:
+            run([str(BIN), str(directory)], env=env, timeout=10)
+            time.sleep(0.14)
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            raise RuntimeError(f"app exited while opening tabs: {proc.returncode}")
+        focus_window(wid)
+        screenshot("tabs_26", geom)
+
+        # Tab search panel: open, wheel scroll, scrollbar/rows move, Escape keeps active tab.
+        key("ctrl+shift+a")
+        time.sleep(0.5)
+        panel_right = wx + ww - (CAPTION_W * 3 + 6)
+        panel_left = panel_right - TAB_PANEL_W
+        panel_top = wy + TITLEBAR_H - 2
+        list_x = panel_left + 170
+        list_y = panel_top + 70 + 100
+        xtest.move(list_x, list_y)
+        time.sleep(0.35)
+        shot_open = screenshot("tab_panel_open", geom)
+        xtest.wheel(list_x, list_y, down=True, times=4)
+        time.sleep(0.5)
+        shot_scrolled = screenshot("tab_panel_scrolled", geom)
+        panel_list_box = (
+            max(0, panel_left - wx + 2),
+            panel_top - wy + 70,
+            min(ww, panel_right - wx - 12),
+            min(wh, panel_top - wy + 70 + 352),
+        )
+        moved_pixels = image_diff_count(shot_open, shot_scrolled, panel_list_box)
+        print(f"tab panel scrolled diff pixels: {moved_pixels}")
+        if moved_pixels < 200:
+            raise AssertionError("tab panel did not scroll with mouse wheel")
+        key("Escape")
+        time.sleep(0.35)
+        copy_path_and_check(str(tab_dirs[-1]), "active tab before panel search")
+
+        # Tab search filter and Enter selects the matching tab.
+        key("ctrl+shift+a")
+        time.sleep(0.4)
+        type_text("Carpeta 13")
+        time.sleep(0.4)
+        screenshot("tab_panel_filter", geom)
+        key("Return")
+        time.sleep(0.5)
+        copy_path_and_check(str(tab_dirs[12]), "tab panel search selection")
+
+        # Ctrl+T opens a new tab at HOME (the + button is gone).
+        key("ctrl+t")
+        time.sleep(0.6)
+        copy_path_and_check(str(home), "new tab path")
+
+        # Back to the Pruebas tab via the panel.
+        key("ctrl+shift+a")
+        time.sleep(0.4)
+        type_text("Pruebas")
+        time.sleep(0.4)
+        key("Return")
+        time.sleep(0.5)
+        copy_path_and_check(str(pruebas), "Pruebas tab")
+
+        # Switch to large icons.
+        key("ctrl+shift+1")
+        time.sleep(0.7)
+        screenshot("icons_view", geom)
+
+        viewport_w = ww - SIDEBAR_W - SCROLLBAR_GUTTER
+        cols = max(1, int(viewport_w // CELL_W))
+        cell_w = viewport_w / cols
+        list_top = wy + TITLEBAR_H + ADDRESSBAR_H
+        list_h = wh - TITLEBAR_H - ADDRESSBAR_H - STATUSBAR_H
+        gap_x = wx + SIDEBAR_W + cell_w
+        row0_y = list_top + 40
+        col0_center_x = wx + SIDEBAR_W + cell_w * 0.5
+        print(f"grid cols={cols} cell_w={cell_w:.2f} gap_x={gap_x} list_top={list_top}")
+
+        # Clicking an icon selects exactly that file.
+        xtest.click(col0_center_x, list_top + 70)
+        time.sleep(0.35)
+        lines = copy_selection_lines()
+        if lines != [str(pruebas / "archivo_001.txt")]:
+            raise AssertionError(f"icon click selection mismatch: {lines}")
+
+        # Ctrl+A selects everything; clicking the gap clears the selection.
+        key("ctrl+a")
+        time.sleep(0.35)
+        all_selected = screenshot("all_selected", geom)
+        xtest.click(gap_x, row0_y)
+        time.sleep(0.35)
+        gap_cleared = screenshot("gap_cleared", geom)
+        list_box = (SIDEBAR_W, TITLEBAR_H + ADDRESSBAR_H, ww - SCROLLBAR_GUTTER, wh - STATUSBAR_H)
+        cleared_diff = image_diff_count(all_selected, gap_cleared, list_box)
+        print(f"gap click cleared selection diff pixels: {cleared_diff}")
+        if cleared_diff < 200:
+            raise AssertionError("clicking the gap did not clear selection")
+
+        # Marquee can start inside the gap between icon cells.
+        xtest.drag([(gap_x, row0_y), (gap_x + 20, row0_y + 10), (gap_x + 40, row0_y + 20)])
+        time.sleep(0.35)
+        lines = copy_selection_lines()
+        if lines != [str(pruebas / "archivo_002.txt")]:
+            raise AssertionError(f"gap marquee selection mismatch: {lines}")
+
+        # Long marquee with auto-scroll accumulates selection and reaches the true bottom.
+        key("Escape")
+        time.sleep(0.25)
+        end_x = wx + ww - 8
+        end_y = list_top + list_h - 6
+        points = [(gap_x, row0_y)]
+        steps = 12
+        for step in range(1, steps + 1):
+            t = step / steps
+            points.append((gap_x + (end_x - gap_x) * t, row0_y + (end_y - row0_y) * t))
+        xtest.drag(points, hold_after=3.2, step_delay=0.025)
+        time.sleep(0.5)
+        screenshot("marquee_selected", geom)
+        lines = copy_selection_lines()
+        total_rows = (60 + cols - 1) // cols
+        expected = []
+        for row in range(total_rows):
+            for col in range(1, cols):
+                idx = row * cols + col
+                if idx < 60:
+                    expected.append(str(pruebas / f"archivo_{idx + 1:03d}.txt"))
+        print(f"marquee selected {len(lines)} files (expected {len(expected)})")
+        if lines != expected:
+            raise AssertionError(
+                f"marquee selection mismatch: got {len(lines)} lines, "
+                f"first={lines[:2]}, last={lines[-2:]}, expected {len(expected)}"
+            )
+        if proc.poll() is not None:
+            raise RuntimeError(f"app exited during tests: {proc.returncode}")
+        print("GUI TESTS PASSED")
+    except Exception:
+        try:
+            if wid:
+                screenshot("failure", window_geometry(wid))
+            else:
+                screenshot("failure")
+        except Exception:
+            pass
+        log_file.flush()
+        print("---- app log tail ----")
+        try:
+            print(log_path.read_text()[-4000:])
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            pass
+        log_file.close()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
