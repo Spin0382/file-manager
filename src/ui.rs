@@ -366,7 +366,7 @@ fn file_icon_image(name: &'static str, px_size: f32, cx: &App) -> Option<Arc<Ren
     let px = if px_size <= 24.0 {
         32
     } else {
-        (((px_size.round() as u32).max(32) + 15) / 16) * 16
+        ((px_size.round() as u32).max(32).div_ceil(16)) * 16
     };
     FILE_ICON_CACHE.with(|cache| {
         if let Some(image) = cache.borrow().get(&(name, px)) {
@@ -394,7 +394,7 @@ fn folder_icon_image(p: Palette, px_size: f32, cx: &App) -> Option<Arc<RenderIma
     let px = if px_size <= 24.0 {
         32
     } else {
-        (((px_size.round().max(1.0) as u32).max(32) + 15) / 16) * 16
+        ((px_size.round().max(1.0) as u32).max(32).div_ceil(16)) * 16
     };
     let key = (p.folder_back, p.folder_front, px);
     FOLDER_ICON_CACHE.with(|cache| {
@@ -2126,7 +2126,6 @@ impl FileList {
             .child(track)
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn header_cell(
         &self,

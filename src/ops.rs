@@ -97,7 +97,7 @@ pub fn unique_file_name(dir: &Path, name: &str, is_dir: bool) -> String {
             return candidate;
         }
     }
-    free_fallback(dir, &make)
+    free_fallback(dir, make)
 }
 
 pub fn copy_name(dir: &Path, name: &str, is_dir: bool) -> String {

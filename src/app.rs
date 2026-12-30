@@ -1448,10 +1448,6 @@ impl PathEdit {
         }
     }
 
-    fn new(text: String) -> Self {
-        Self::new_with_selection(text, true)
-    }
-
     fn selected_range(&self) -> Option<(usize, usize)> {
         text_selected_range(&self.text, self.selection)
     }
@@ -1864,6 +1860,7 @@ fn submenu_push(menus: &mut Vec<Menu>, ix: usize, anchor: MenuAnchor) -> bool {
     true
 }
 
+#[cfg(test)]
 fn submenu_close(menus: &mut Vec<Menu>) -> bool {
     if menus.len() > 1 {
         menus.pop();
@@ -1922,7 +1919,7 @@ fn clear_menu_pointer_state(menus: &mut Vec<Menu>) -> bool {
     changed
 }
 
-fn move_menu_highlight(menus: &mut Vec<Menu>, step: isize) -> bool {
+fn move_menu_highlight(menus: &mut [Menu], step: isize) -> bool {
     let Some(menu) = menus.last_mut() else {
         return false;
     };
@@ -3793,9 +3790,7 @@ impl FileManagerApp {
         let cursor = self.search_cursor.min(text.len());
         let cursor_char = text[..cursor].chars().count().min(total);
         let max_chars = max_chars.max(1);
-        let start_char = if total <= max_chars {
-            0
-        } else if cursor_char < max_chars {
+        let start_char = if total <= max_chars || cursor_char < max_chars {
             0
         } else if cursor_char >= total.saturating_sub(1) {
             total - max_chars
@@ -6588,12 +6583,6 @@ impl FileManagerApp {
         }
     }
 
-    pub(crate) fn close_submenu(&mut self, cx: &mut Context<Self>) {
-        if submenu_close(&mut self.menus) {
-            cx.notify();
-        }
-    }
-
     pub(crate) fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.menus.clear();
         cx.notify();
@@ -6789,14 +6778,6 @@ impl FileManagerApp {
         }
         cx.notify();
         true
-    }
-
-    pub fn path_edit_cursor(&self) -> usize {
-        self.path_edit.as_ref().map(|edit| edit.cursor).unwrap_or(0)
-    }
-
-    pub fn path_edit_selection(&self) -> Option<(usize, usize)> {
-        self.path_edit.as_ref().and_then(|edit| edit.selection)
     }
 
     pub fn set_path_edit_cursor_at(&mut self, byte_index: usize, cx: &mut Context<Self>) {
@@ -11086,7 +11067,7 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn path_edit_supports_selection_words_and_clicks() {
-        let mut edit = PathEdit::new("/home/spin/Documentos".into());
+        let mut edit = PathEdit::new_with_selection("/home/spin/Documentos".into(), true);
         assert_eq!(edit.cursor, edit.text.len());
         assert_eq!(edit.selection, Some((0, edit.text.len())));
         edit.set_cursor(5);
@@ -11112,6 +11093,15 @@ mod tests {
         edit.move_end(false);
         edit.delete_word_back();
         assert_eq!(edit.text, "");
+
+        let mut typed = PathEdit::new_with_selection("/".into(), false);
+        assert_eq!(typed.cursor, 1);
+        assert_eq!(typed.selection, None);
+        typed.insert("tmp");
+        assert_eq!(typed.text, "/tmp");
+        let mut tilde = PathEdit::new_with_selection("~".into(), false);
+        tilde.insert("/Descargas");
+        assert_eq!(tilde.text, "~/Descargas");
     }
 
     #[::core::prelude::v1::test]
