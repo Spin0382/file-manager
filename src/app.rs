@@ -702,6 +702,10 @@ pub struct RenameState {
     pub cursor: usize,
     pub selection: Option<(usize, usize)>,
     pub hidden_ext: Option<String>,
+    pub view_start: Cell<usize>,
+    pub view_end: Cell<usize>,
+    pub text_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub drag_anchor: Option<usize>,
 }
 
 fn prev_boundary(text: &str, index: usize) -> usize {
@@ -764,6 +768,42 @@ fn next_word_boundary(text: &str, index: usize) -> usize {
         i = next;
     }
     i
+}
+
+fn rename_word_range(text: &str, index: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut ix = index.min(text.len());
+    while ix > 0 && !text.is_char_boundary(ix) {
+        ix -= 1;
+    }
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let at = if ix == text.len() {
+        text.char_indices().last().map_or(0, |(byte, _)| byte)
+    } else {
+        ix
+    };
+    let ch = text[at..].chars().next().unwrap_or('\0');
+    if !is_word(ch) {
+        return (at, at + ch.len_utf8());
+    }
+    let mut start = at;
+    while let Some((byte, prev)) = text[..start].char_indices().next_back() {
+        if !is_word(prev) {
+            break;
+        }
+        start = byte;
+    }
+    let mut end = at + ch.len_utf8();
+    while end < text.len() {
+        let next = text[end..].chars().next().unwrap_or('\0');
+        if !is_word(next) {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    (start, end)
 }
 
 fn text_selected_range(text: &str, selection: Option<(usize, usize)>) -> Option<(usize, usize)> {
@@ -1091,7 +1131,88 @@ impl RenameState {
             cursor: end,
             selection: Some((start, end)),
             hidden_ext,
+            view_start: Cell::new(0),
+            view_end: Cell::new(0),
+            text_bounds: Rc::new(Cell::new(Bounds::default())),
+            drag_anchor: None,
         }
+    }
+
+    fn byte_at_x(&self, x: f32) -> usize {
+        let bounds = self.text_bounds.get();
+        let width = f32::from(bounds.size.width);
+        if width <= 0.0 {
+            return self.cursor.min(self.text.len());
+        }
+        let mut start = self.view_start.get().min(self.text.len());
+        let mut end = self.view_end.get().min(self.text.len());
+        if end <= start {
+            start = 0;
+            end = self.text.len();
+        }
+        crate::ui::rename_byte_at_x(&self.text, start, end, x - f32::from(bounds.left()))
+    }
+
+    fn mouse_down(&mut self, x: f32, shift: bool, click_count: usize) -> bool {
+        let before = (self.cursor, self.selection, self.drag_anchor);
+        let ix = self.byte_at_x(x);
+        if click_count >= 3 {
+            self.select_all();
+            self.drag_anchor = None;
+        } else if click_count == 2 {
+            let (start, end) = rename_word_range(&self.text, ix);
+            self.selection = if start < end {
+                Some((start, end))
+            } else {
+                None
+            };
+            self.cursor = end;
+            self.drag_anchor = Some(start);
+        } else if shift {
+            let anchor = match self.selection {
+                Some((start, end)) if self.cursor == start => end,
+                Some((start, _)) => start,
+                None => self.cursor,
+            };
+            self.selection = if anchor < ix {
+                Some((anchor, ix))
+            } else if ix < anchor {
+                Some((ix, anchor))
+            } else {
+                None
+            };
+            self.cursor = ix;
+            self.drag_anchor = Some(anchor);
+        } else {
+            self.cursor = ix;
+            self.selection = None;
+            self.drag_anchor = Some(ix);
+        }
+        before != (self.cursor, self.selection, self.drag_anchor)
+    }
+
+    fn mouse_drag(&mut self, x: f32) -> bool {
+        let Some(anchor) = self.drag_anchor else {
+            return false;
+        };
+        let ix = self.byte_at_x(x);
+        let selection = if anchor < ix {
+            Some((anchor, ix))
+        } else if ix < anchor {
+            Some((ix, anchor))
+        } else {
+            None
+        };
+        if self.cursor == ix && self.selection == selection {
+            return false;
+        }
+        self.cursor = ix;
+        self.selection = selection;
+        true
+    }
+
+    fn mouse_up(&mut self) -> bool {
+        self.drag_anchor.take().is_some()
     }
 
     fn final_name(&self) -> String {
@@ -3790,6 +3911,37 @@ impl FileManagerApp {
             true
         } else {
             false
+        }
+    }
+
+    pub(crate) fn rename_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let x = f32::from(event.position.x);
+        let Some(rename) = self.rename.as_mut() else {
+            return;
+        };
+        if rename.mouse_down(x, event.modifiers.shift, event.click_count) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn rename_mouse_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let x = f32::from(event.position.x);
+        let Some(rename) = self.rename.as_mut() else {
+            return;
+        };
+        if rename.mouse_drag(x) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn rename_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(rename) = self.rename.as_mut()
+            && rename.mouse_up()
+        {
+            cx.notify();
         }
     }
 
@@ -9873,6 +10025,64 @@ mod tests {
         assert_eq!(folder.cursor, 0);
         folder.move_end(true);
         assert_eq!(folder.selection, Some((0, 13)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_mouse_clicks_place_caret_clear_selection_and_drag_select() {
+        let mut state = RenameState::new(
+            PathBuf::from("/tmp/hola mundo"),
+            "hola mundo".into(),
+            false,
+            true,
+        );
+        state.text = "hola mundo".into();
+        state.cursor = state.text.len();
+        state.selection = Some((0, state.text.len()));
+        state.view_start.set(0);
+        state.view_end.set(state.text.len());
+        state
+            .text_bounds
+            .set(Bounds::new(point(px(10.), px(0.)), size(px(200.), px(16.))));
+
+        assert!(state.mouse_down(50.0, false, 1));
+        assert_eq!(state.selection, None);
+        assert!(state.cursor > 0 && state.cursor < state.text.len());
+        assert!(state.mouse_up());
+
+        assert!(state.mouse_down(10.0, false, 1));
+        assert_eq!(state.cursor, 0);
+        assert_eq!(state.selection, None);
+        assert!(state.mouse_drag(55.0));
+        assert_eq!(state.selection, Some((0, 6)));
+        assert_eq!(state.cursor, 6);
+        assert!(state.mouse_up());
+
+        assert!(state.mouse_down(15.0, true, 1));
+        assert_eq!(state.selection, Some((0, 1)));
+        assert_eq!(state.cursor, 1);
+        assert!(state.mouse_up());
+
+        assert!(state.mouse_down(50.0, false, 2));
+        assert_eq!(state.selection, Some((5, 10)));
+        assert_eq!(state.cursor, 10);
+        assert!(state.mouse_up());
+
+        assert!(state.mouse_down(22.0, false, 1));
+        assert_eq!(state.selection, None);
+        assert_eq!(state.cursor, 1);
+        assert!(state.mouse_up());
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_word_range_selects_tokens_and_punctuation() {
+        assert_eq!(rename_word_range("archivo_002.txt", 3), (0, 11));
+        assert_eq!(rename_word_range("archivo_002.txt", 11), (11, 12));
+        assert_eq!(rename_word_range("archivo_002.txt", 12), (12, 15));
+        assert_eq!(rename_word_range("hola mundo", 6), (5, 10));
+        assert_eq!(rename_word_range("hola mundo", 4), (4, 5));
+        assert_eq!(rename_word_range("niño_áé", 2), (0, 10));
+        assert_eq!(rename_word_range("", 0), (0, 0));
+        assert_eq!(rename_word_range("abc", 99), (0, 3));
     }
 
     #[::core::prelude::v1::test]
