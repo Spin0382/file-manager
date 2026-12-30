@@ -381,11 +381,7 @@ fn file_icon_image(name: &'static str, px_size: f32, cx: &App) -> Option<Arc<Ren
                 SvgSize::ExactSize(size(DevicePixels(px as i32), DevicePixels(px as i32))),
             )
             .ok()?;
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 32 {
-            cache.clear();
-        }
-        cache.insert((name, px), image.clone());
+        cache.borrow_mut().insert((name, px), image.clone());
         Some(image)
     })
 }

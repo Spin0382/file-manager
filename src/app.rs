@@ -122,7 +122,7 @@ pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
 const FOLDER_CACHE_LIMIT: usize = 8;
-const THUMB_CACHE_LIMIT: usize = 16;
+const THUMB_CACHE_LIMIT: usize = 32;
 const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
@@ -6054,14 +6054,21 @@ impl FileManagerApp {
         }
         let visible: HashSet<PathBuf> = paths.iter().cloned().collect();
         let mut queued = false;
+        let mut prefilled = false;
         for path in paths {
             if !thumbs::is_previewable(path) {
                 continue;
             }
             if !self.thumbs.contains_key(path) {
-                self.thumbs.insert(path.clone(), ThumbState::Loading);
-                self.thumb_queue.push_back(path.clone());
-                queued = true;
+                if let Some(rgba) = thumbs::load_cached_thumb(path, thumbs::THUMB_SIZE) {
+                    let image = Arc::new(RenderImage::new([image::Frame::new(to_bgra(rgba))]));
+                    self.thumbs.insert(path.clone(), ThumbState::Ready(image));
+                    prefilled = true;
+                } else {
+                    self.thumbs.insert(path.clone(), ThumbState::Loading);
+                    self.thumb_queue.push_back(path.clone());
+                    queued = true;
+                }
             }
             let _ = lru_insert(&mut self.thumb_order, path, usize::MAX);
         }
@@ -6122,6 +6129,9 @@ impl FileManagerApp {
                 }
             })
             .detach();
+        }
+        if prefilled {
+            cx.notify();
         }
     }
 
@@ -11067,6 +11077,19 @@ mod tests {
             order,
             VecDeque::from(vec![PathBuf::from("/a"), PathBuf::from("/d")])
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_cache_keeps_several_folders_without_reloading() {
+        let mut order = VecDeque::new();
+        for folder in ["a", "b", "c"] {
+            for i in 0..10 {
+                order.push_back(PathBuf::from(format!("/{folder}/foto{i}.png")));
+            }
+        }
+        let visible = HashSet::from([PathBuf::from("/c/foto0.png")]);
+        assert!(thumb_cache_evictions(&mut order, &visible, THUMB_CACHE_LIMIT).is_empty());
+        assert_eq!(order.len(), 30);
     }
 
     #[::core::prelude::v1::test]

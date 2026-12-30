@@ -288,6 +288,24 @@ pub fn load_thumb(path: &Path, max_side: u32) -> Option<RgbaImage> {
     load_thumb_with_cache(path, max_side, &cache_dir())
 }
 
+pub fn load_cached_thumb(path: &Path, max_side: u32) -> Option<RgbaImage> {
+    load_cached_thumb_with_cache(path, max_side, &cache_dir())
+}
+
+fn load_cached_thumb_with_cache(
+    path: &Path,
+    max_side: u32,
+    cache_root: &Path,
+) -> Option<RgbaImage> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = file_stamp(&meta);
+    let cache_path = cache_root.join(cache_file_name(path, max_side));
+    read_cache(&cache_path, stamp)
+}
+
 fn decode_image_limited(path: &Path) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
@@ -887,6 +905,24 @@ squashfs-root/usr/share/icons/hicolor/128x128/apps/../evil.png
         let other = load_thumb_with_cache(&src, 32, &cache).unwrap();
         assert_eq!(other.dimensions(), (32, 16));
         assert!(cache.join(cache_file_name(&src, 32)).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_thumb_reads_disk_without_decoding_source() {
+        let dir = temp_dir("cached");
+        let cache = dir.join("cache");
+        let src = dir.join("foto.png");
+        RgbaImage::from_pixel(40, 20, Rgba([255, 0, 0, 255]))
+            .save(&src)
+            .unwrap();
+        assert!(load_cached_thumb_with_cache(&src, 16, &cache).is_none());
+        let thumb = load_thumb_with_cache(&src, 16, &cache).unwrap();
+        assert_eq!(thumb.dimensions(), (16, 8));
+        let cached = load_cached_thumb_with_cache(&src, 16, &cache).unwrap();
+        assert_eq!(cached.dimensions(), (16, 8));
+        fs::remove_file(&src).unwrap();
+        assert!(load_cached_thumb_with_cache(&src, 16, &cache).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
