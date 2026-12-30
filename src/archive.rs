@@ -676,12 +676,16 @@ mod tests {
 
     fn has_tool(name: &str) -> bool {
         let flag = if name == "tar" { "--version" } else { "-v" };
-        Command::new(name)
+        let available = Command::new(name)
             .arg(flag)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_ok()
+            .is_ok();
+        if !available && std::env::var_os("CI").is_some() {
+            panic!("herramienta requerida no instalada en CI: {name}");
+        }
+        available
     }
 
     #[test]

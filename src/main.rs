@@ -46,6 +46,8 @@ fn main() {
         }
         let _ = std::fs::remove_file(&path);
         if let Ok(listener) = UnixListener::bind(&path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
             let pending_bg = pending.clone();
             std::thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
@@ -97,10 +99,20 @@ fn resolve_cli_path(arg: &str) -> PathBuf {
 fn socket_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .filter(|path| path.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+        .filter(|path| path.is_dir());
+    let dir = match base {
+        Some(base) => base,
+        None => {
+            let uid = unsafe { libc::getuid() };
+            let dir = std::env::temp_dir().join(format!("file-manager-{uid}"));
+            let _ = std::fs::create_dir_all(&dir);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            dir
+        }
+    };
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    Some(base.join(format!("file-manager-{user}.sock")))
+    Some(dir.join(format!("file-manager-{user}.sock")))
 }
 
 fn tune_memory() {
@@ -179,7 +191,12 @@ fn limit_vulkan_drivers() {
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(prefix) && !name.contains("hasvk"))
+                    .is_some_and(|name| {
+                        name.starts_with(prefix)
+                            && !name.contains("hasvk")
+                            && !name.contains("i686")
+                            && !name.contains("i386")
+                    })
         })
         .collect();
     icds.sort();

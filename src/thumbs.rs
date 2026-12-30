@@ -335,7 +335,11 @@ fn load_thumb_with_cache(path: &Path, max_side: u32, cache_root: &Path) -> Optio
 
 #[cfg(test)]
 fn tool_exists(name: &str) -> bool {
-    Command::new(name).arg("--version").output().is_ok()
+    let available = Command::new(name).arg("--version").output().is_ok();
+    if !available && std::env::var_os("CI").is_some() {
+        panic!("herramienta requerida no instalada en CI: {name}");
+    }
+    available
 }
 
 fn read_rendered_png(path: &Path) -> Option<Vec<u8>> {

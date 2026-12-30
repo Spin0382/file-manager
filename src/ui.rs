@@ -730,7 +730,18 @@ fn user_name() -> String {
 }
 
 fn format_trash_date(raw: &str) -> String {
-    raw.trim().replace('T', " ")
+    let raw = raw.trim();
+    if let Some((date, time)) = raw.split_once('T') {
+        let date_parts: Vec<&str> = date.split('-').collect();
+        let time_parts: Vec<&str> = time.split(':').collect();
+        if date_parts.len() == 3 && time_parts.len() >= 2 {
+            return format!(
+                "{}/{}/{} {}:{}",
+                date_parts[2], date_parts[1], date_parts[0], time_parts[0], time_parts[1]
+            );
+        }
+    }
+    raw.replace('T', " ")
 }
 
 fn display_location(location: &str) -> String {

@@ -1339,6 +1339,9 @@ mod tests {
         if Command::new("zip").arg("-v").output().is_err()
             || Command::new("unzip").arg("-v").output().is_err()
         {
+            if std::env::var_os("CI").is_some() {
+                panic!("zip/unzip requeridos no instalados en CI");
+            }
             let _ = fs::remove_dir_all(&dir);
             return;
         }

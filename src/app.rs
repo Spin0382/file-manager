@@ -2753,6 +2753,15 @@ fn menu_item_submenu(
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
