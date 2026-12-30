@@ -430,6 +430,7 @@ impl RectF {
         self.right <= self.left || self.bottom <= self.top
     }
 
+    #[cfg(test)]
     pub(crate) fn clamp_to(&self, width: f32, height: f32) -> Self {
         let width = width.max(0.0);
         let height = height.max(0.0);
@@ -1750,7 +1751,7 @@ fn hover_menu(menus: &mut Vec<Menu>, ix: usize, anchor: Option<MenuAnchor>) -> b
     true
 }
 
-fn unhover_menu(menus: &mut Vec<Menu>, ix: usize) -> bool {
+fn unhover_menu(menus: &mut [Menu], ix: usize) -> bool {
     if menus.first().and_then(|menu| menu.highlight) != Some(ix) {
         return false;
     }
