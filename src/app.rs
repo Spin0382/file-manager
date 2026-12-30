@@ -122,7 +122,7 @@ pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
 const FOLDER_CACHE_LIMIT: usize = 8;
-const THUMB_CACHE_LIMIT: usize = 32;
+const THUMB_CACHE_LIMIT: usize = 16;
 const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
