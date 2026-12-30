@@ -398,8 +398,10 @@ impl ColumnWidths {
 
 const MARQUEE_EDGE: f32 = 24.0;
 const MARQUEE_MIN_SPEED: f32 = 2.0;
-const MARQUEE_MAX_SPEED: f32 = 16.0;
+const MARQUEE_MAX_SPEED: f32 = 20.0;
 const MARQUEE_DRAG_THRESHOLD: f32 = 2.0;
+pub(crate) const ICON_CELL_GAP_X: f32 = 16.0;
+pub(crate) const ICON_CELL_GAP_Y: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RectF {
@@ -458,13 +460,13 @@ impl ListMetrics {
             let columns = self.columns.max(1);
             let row = ix / columns;
             let col = ix % columns;
-            let left = col as f32 * self.cell_w;
-            let top = row as f32 * self.row_h - self.offset;
+            let left = col as f32 * self.cell_w + ICON_CELL_GAP_X / 2.0;
+            let top = row as f32 * self.row_h - self.offset + ICON_CELL_GAP_Y / 2.0;
             RectF {
                 left,
                 top,
-                right: left + self.cell_w,
-                bottom: top + self.row_h,
+                right: left + (self.cell_w - ICON_CELL_GAP_X).max(0.0),
+                bottom: top + (self.row_h - ICON_CELL_GAP_Y).max(0.0),
             }
         } else {
             let top = ix as f32 * self.row_h - self.offset;
@@ -523,22 +525,14 @@ impl ListMetrics {
     }
 }
 
-pub(crate) fn apply_marquee_selection(
-    current: &mut HashSet<PathBuf>,
-    hits: Vec<PathBuf>,
-    base: Option<&HashSet<PathBuf>>,
-) -> bool {
-    let mut next = HashSet::with_capacity(hits.len() + base.map_or(0, HashSet::len));
-    if let Some(base) = base {
-        next.extend(base.iter().cloned());
+pub(crate) fn accumulate_marquee_hits(selected: &mut HashSet<PathBuf>, hits: &[PathBuf]) -> bool {
+    let mut changed = false;
+    for path in hits {
+        if selected.insert(path.clone()) {
+            changed = true;
+        }
     }
-    next.extend(hits);
-    if *current == next {
-        false
-    } else {
-        *current = next;
-        true
-    }
+    changed
 }
 
 pub(crate) fn can_drop_paths(paths: &[PathBuf], dest: &Path, copy: bool) -> bool {
@@ -613,10 +607,7 @@ pub(crate) struct MarqueeState {
     pub cur_x: f32,
     pub cur_y: f32,
     pub moved: bool,
-    pub additive: bool,
-    pub base: Option<HashSet<PathBuf>>,
-    pub base_focus: Option<usize>,
-    pub base_anchor: Option<usize>,
+    pub focus_hit: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -1641,7 +1632,6 @@ pub enum MenuAction {
     CloseOtherTabs,
     CloseTabsRight,
     ReopenClosedTab,
-    SelectTab(usize),
     OpenSettings,
     #[allow(dead_code)]
     Noop,
@@ -2025,6 +2015,8 @@ pub struct FileManagerApp {
     pub search_active: bool,
     pub search_cursor: usize,
     pub search_selection: Option<(usize, usize)>,
+    pub tab_panel: Option<TabPanelState>,
+    tab_panel_max_scroll: Cell<f32>,
     pub menus: Vec<Menu>,
     pub settings: Settings,
     pub settings_open: bool,
@@ -2254,7 +2246,7 @@ fn icon_size_for_value(icon_size: f32, mode: ViewMode) -> f32 {
 fn cell_size_for_value(icon_size: f32, mode: ViewMode) -> (f32, f32) {
     if mode.is_icons() {
         let icon = icon_size_for_value(icon_size, mode);
-        (icon + 24.0, icon + 36.0)
+        (icon + 24.0, icon + 36.0 + ICON_CELL_GAP_Y)
     } else {
         mode.cell_size()
     }
@@ -2595,6 +2587,131 @@ pub(crate) fn tab_drop_target(
     }
 }
 
+pub(crate) const TAB_STANDARD_W: f32 = 240.0;
+pub(crate) const TAB_MIN_ACTIVE_W: f32 = 148.0;
+pub(crate) const TAB_MIN_INACTIVE_W: f32 = 28.0;
+pub(crate) const TAB_HARD_ACTIVE_W: f32 = 96.0;
+pub(crate) const TAB_HARD_INACTIVE_W: f32 = 12.0;
+pub(crate) const TAB_GAP: f32 = 2.0;
+pub(crate) const TAB_TITLE_MIN_W: f32 = 88.0;
+pub(crate) const TAB_PANEL_W: f32 = 360.0;
+pub(crate) const TAB_PANEL_ROW_H: f32 = 44.0;
+pub(crate) const TAB_PANEL_LIST_MAX_H: f32 = 352.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TabStripLayout {
+    pub active_w: f32,
+    pub inactive_w: f32,
+    pub show_active_title: bool,
+    pub show_inactive_title: bool,
+}
+
+pub(crate) fn tab_strip_layout(strip_w: f32, count: usize) -> TabStripLayout {
+    if count == 0 {
+        return TabStripLayout {
+            active_w: 0.0,
+            inactive_w: 0.0,
+            show_active_title: false,
+            show_inactive_title: false,
+        };
+    }
+    let n = count as f32;
+    let gaps = TAB_GAP * (count as f32 - 1.0);
+    let avail = (strip_w - gaps).max(0.0);
+    let inactive_count = (count - 1) as f32;
+    let min_total = TAB_MIN_ACTIVE_W + inactive_count * TAB_MIN_INACTIVE_W;
+    let cross_total = n * TAB_MIN_ACTIVE_W;
+    let pref_total = n * TAB_STANDARD_W;
+    let (active_w, inactive_w) = if avail >= pref_total {
+        (TAB_STANDARD_W, TAB_STANDARD_W)
+    } else if avail >= cross_total {
+        let f = if pref_total > cross_total {
+            ((avail - cross_total) / (pref_total - cross_total)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let w = TAB_MIN_ACTIVE_W + f * (TAB_STANDARD_W - TAB_MIN_ACTIVE_W);
+        (w, w)
+    } else if avail >= min_total {
+        let f = if cross_total > min_total {
+            ((avail - min_total) / (cross_total - min_total)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let w_inactive = TAB_MIN_INACTIVE_W + f * (TAB_MIN_ACTIVE_W - TAB_MIN_INACTIVE_W);
+        (TAB_MIN_ACTIVE_W, w_inactive)
+    } else {
+        let hard_total = TAB_HARD_ACTIVE_W + inactive_count * TAB_HARD_INACTIVE_W;
+        if avail <= hard_total {
+            let scale = if hard_total > 0.0 {
+                (avail / hard_total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (TAB_HARD_ACTIVE_W * scale, TAB_HARD_INACTIVE_W * scale)
+        } else {
+            let f = if min_total > hard_total {
+                ((avail - hard_total) / (min_total - hard_total)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (
+                TAB_HARD_ACTIVE_W + f * (TAB_MIN_ACTIVE_W - TAB_HARD_ACTIVE_W),
+                TAB_HARD_INACTIVE_W + f * (TAB_MIN_INACTIVE_W - TAB_HARD_INACTIVE_W),
+            )
+        }
+    };
+    TabStripLayout {
+        active_w,
+        inactive_w,
+        show_active_title: active_w >= TAB_HARD_ACTIVE_W,
+        show_inactive_title: inactive_w >= TAB_TITLE_MIN_W,
+    }
+}
+
+pub(crate) fn filter_tabs(tabs: &[Tab], query: &str) -> Vec<usize> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .collect();
+    tabs.iter()
+        .enumerate()
+        .filter_map(|(ix, tab)| {
+            if terms.is_empty() {
+                return Some(ix);
+            }
+            let title = tab_title(&tab.path).to_lowercase();
+            let path = tab.path.display().to_string().to_lowercase();
+            if terms
+                .iter()
+                .all(|term| title.contains(term) || path.contains(term))
+            {
+                Some(ix)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn tab_panel_list_height(count: usize, viewport_h: f32) -> f32 {
+    let max_h = (viewport_h - 40.0 - 124.0).clamp(88.0, TAB_PANEL_LIST_MAX_H);
+    (count as f32 * TAB_PANEL_ROW_H).min(max_h)
+}
+
+pub(crate) fn tab_panel_max_scroll(count: usize, viewport_h: f32) -> f32 {
+    (count as f32 * TAB_PANEL_ROW_H - tab_panel_list_height(count, viewport_h)).max(0.0)
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TabPanelState {
+    pub query: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+    pub scroll: f32,
+    pub highlight: Option<usize>,
+}
+
 fn transfer_conflicts(paths: &[PathBuf], dest: &Path) -> Vec<ConflictItem> {
     let dest = normalize_path(dest);
     let mut conflicts = Vec::new();
@@ -2709,6 +2826,8 @@ impl FileManagerApp {
             search_active: false,
             search_cursor: 0,
             search_selection: None,
+            tab_panel: None,
+            tab_panel_max_scroll: Cell::new(0.0),
             menus: Vec::new(),
             settings,
             settings_open: false,
@@ -5286,6 +5405,7 @@ impl FileManagerApp {
 
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.tab_panel = None;
         self.menus.clear();
         self.settings_open = true;
         self.default_explorer_error = None;
@@ -5580,6 +5700,7 @@ impl FileManagerApp {
         self.reset_pointer_state();
         self.active = ix;
         self.status = None;
+        self.tab_panel = None;
         self.menus.clear();
         self.search_active = false;
         self.search_selection = None;
@@ -5640,6 +5761,7 @@ impl FileManagerApp {
         self.apply_settings_to_tab(&mut tab);
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.tab_panel = None;
         self.menus.clear();
         self.search_active = false;
         self.search_selection = None;
@@ -5674,6 +5796,7 @@ impl FileManagerApp {
         }
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.tab_panel = None;
         self.menus.clear();
         self.search_active = false;
         self.search_selection = None;
@@ -5720,6 +5843,7 @@ impl FileManagerApp {
         self.copy_view_settings(&mut tab);
         self.tabs.insert(ix + 1, tab);
         self.active = ix + 1;
+        self.tab_panel = None;
         self.menus.clear();
         self.search_active = false;
         self.search_selection = None;
@@ -5819,6 +5943,7 @@ impl FileManagerApp {
             self.finish_rename(cx);
             self.reset_pointer_state();
             self.active = (self.active + 1) % self.tabs.len();
+            self.tab_panel = None;
             self.menus.clear();
             self.search_active = false;
             self.search_selection = None;
@@ -5836,6 +5961,7 @@ impl FileManagerApp {
             self.finish_rename(cx);
             self.reset_pointer_state();
             self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            self.tab_panel = None;
             self.menus.clear();
             self.search_active = false;
             self.search_selection = None;
@@ -6401,15 +6527,6 @@ impl FileManagerApp {
     }
 
     pub(crate) fn begin_marquee(&mut self, event: &MouseDownEvent) {
-        let additive = event.modifiers.control || event.modifiers.shift;
-        let (base, base_focus, base_anchor) = {
-            let tab = self.tab();
-            (
-                additive.then(|| tab.selected.clone()),
-                tab.focus,
-                tab.anchor,
-            )
-        };
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
         *self.marquee.borrow_mut() = Some(MarqueeState {
@@ -6418,36 +6535,32 @@ impl FileManagerApp {
             cur_x: x,
             cur_y: y,
             moved: false,
-            additive,
-            base,
-            base_focus,
-            base_anchor,
+            focus_hit: None,
         });
         self.pending_click = None;
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn list_scroll_offset(list: &ListState) -> f32 {
+        (-f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0)
+    }
+
+    fn list_max_offset(list: &ListState, total_rows: usize, row_h: f32, viewport_h: f32) -> f32 {
+        if f32::from(list.viewport_bounds().size.height) > 0.0 {
+            f32::from(list.max_offset_for_scrollbar().y).max(0.0)
+        } else {
+            (total_rows as f32 * row_h - viewport_h).max(0.0)
+        }
+    }
+
     fn marquee_scroll_at(
         &self,
         y: f32,
         top: f32,
         height: f32,
         offset: f32,
-        row_h: f32,
-        count: usize,
-        columns: usize,
-        view_mode: ViewMode,
+        max_offset: f32,
     ) -> Option<(i8, f32)> {
-        if height <= 0.0 || row_h <= 0.0 || count == 0 {
-            return None;
-        }
-        let total_rows = if view_mode.is_icons() {
-            count.div_ceil(columns.max(1))
-        } else {
-            count
-        };
-        let max_offset = (total_rows as f32 * row_h - height).max(0.0);
-        if max_offset <= 0.0 {
+        if height <= 0.0 || max_offset <= 0.0 {
             return None;
         }
         let bottom = top + height;
@@ -6479,7 +6592,7 @@ impl FileManagerApp {
         y: f32,
         cx: &mut Context<Self>,
     ) -> Option<(i8, f32)> {
-        let (start_x, start_y, additive, base, base_focus, base_anchor, moved) = {
+        let (start_x, start_y, moved, focus_hit) = {
             let mut guard = self.marquee.borrow_mut();
             let state = guard.as_mut()?;
             state.cur_x = x;
@@ -6487,15 +6600,7 @@ impl FileManagerApp {
             state.moved = state.moved
                 || (x - state.start_x).abs() > MARQUEE_DRAG_THRESHOLD
                 || (y - state.start_y).abs() > MARQUEE_DRAG_THRESHOLD;
-            (
-                state.start_x,
-                state.start_y,
-                state.additive,
-                state.base.clone(),
-                state.base_focus,
-                state.base_anchor,
-                state.moved,
-            )
+            (state.start_x, state.start_y, state.moved, state.focus_hit)
         };
         if !moved {
             return None;
@@ -6517,10 +6622,15 @@ impl FileManagerApp {
         } else {
             width
         };
-        let offset = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0);
         let count = self.tab().visible.len();
-        let scroll =
-            self.marquee_scroll_at(y, top, height, offset, row_h, count, columns, view_mode);
+        let total_rows = if view_mode.is_icons() {
+            count.div_ceil(columns)
+        } else {
+            count
+        };
+        let offset = Self::list_scroll_offset(&list);
+        let max_offset = Self::list_max_offset(&list, total_rows, row_h, height);
+        let scroll = self.marquee_scroll_at(y, top, height, offset, max_offset);
         let rect = RectF::from_points(start_x - left, start_y - top, x - left, y - top)
             .clamp_to(width, height);
         let metrics = ListMetrics {
@@ -6532,34 +6642,32 @@ impl FileManagerApp {
             count,
         };
         let hit_ixs = metrics.hit_indices(&rect);
-        let tab = self.tab_mut();
-        let mut hits = Vec::with_capacity(hit_ixs.len());
-        for &ix in &hit_ixs {
-            if let Some(&entry_ix) = tab.visible.get(ix) {
-                hits.push(tab.entries[entry_ix].path.clone());
+        let mut changed = false;
+        let mut new_focus = None;
+        {
+            let tab = self.tab_mut();
+            let mut hits = Vec::with_capacity(hit_ixs.len());
+            for &ix in &hit_ixs {
+                if let Some(&entry_ix) = tab.visible.get(ix) {
+                    hits.push(tab.entries[entry_ix].path.clone());
+                }
+            }
+            changed = accumulate_marquee_hits(&mut tab.selected, &hits);
+            if focus_hit.is_none()
+                && let Some(&first) = hit_ixs.first()
+            {
+                if tab.focus != Some(first) || tab.anchor != Some(first) {
+                    tab.focus = Some(first);
+                    tab.anchor = Some(first);
+                    changed = true;
+                }
+                new_focus = Some(first);
             }
         }
-        let mut changed = apply_marquee_selection(
-            &mut tab.selected,
-            hits,
-            if additive { base.as_ref() } else { None },
-        );
-        if let Some(&first) = hit_ixs.first() {
-            if tab.focus != Some(first) || tab.anchor != Some(first) {
-                tab.focus = Some(first);
-                tab.anchor = Some(first);
-                changed = true;
-            }
-        } else if additive {
-            if tab.focus != base_focus || tab.anchor != base_anchor {
-                tab.focus = base_focus;
-                tab.anchor = base_anchor;
-                changed = true;
-            }
-        } else if tab.focus.is_some() || tab.anchor.is_some() {
-            tab.focus = None;
-            tab.anchor = None;
-            changed = true;
+        if let Some(first) = new_focus
+            && let Some(state) = self.marquee.borrow_mut().as_mut()
+        {
+            state.focus_hit = Some(first);
         }
         if changed {
             cx.notify();
@@ -6576,13 +6684,13 @@ impl FileManagerApp {
         else {
             return false;
         };
-        let Some((dir, speed)) = self.update_marquee(x, y, cx) else {
-            return false;
-        };
         let list = self.tab().list.clone();
         let vp = list.viewport_bounds();
         let width = f32::from(vp.size.width).max(0.0);
         let height = f32::from(vp.size.height).max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return false;
+        }
         let view_mode = self.tab().view_mode;
         let columns = self.columns_for(view_mode, width).max(1);
         let (_, row_h) = self.cell_size_for(view_mode);
@@ -6592,15 +6700,18 @@ impl FileManagerApp {
         } else {
             count
         };
-        let max_offset = (total_rows as f32 * row_h - height).max(0.0);
-        let offset = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+        let offset = Self::list_scroll_offset(&list);
+        let max_offset = Self::list_max_offset(&list, total_rows, row_h, height);
+        let top = f32::from(vp.origin.y);
+        let Some((dir, speed)) = self.marquee_scroll_at(y, top, height, offset, max_offset) else {
+            return false;
+        };
         let target = (offset + dir as f32 * speed).clamp(0.0, max_offset);
-        let delta = target - offset;
-        if delta.abs() < 0.01 {
+        if (target - offset).abs() < 0.01 {
             return false;
         }
-        list.scroll_by(px(delta));
-        self.update_marquee(x, y, cx);
+        list.set_offset_from_scrollbar(point(px(0.), px(-target)));
+        let _ = self.update_marquee(x, y, cx);
         true
     }
 
@@ -7761,33 +7872,366 @@ impl FileManagerApp {
         cx.notify();
     }
 
-    pub(crate) fn open_tab_overflow_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
+    pub(crate) fn open_tab_panel(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
-        let items: Vec<MenuItem> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(ix, tab)| {
-                let is_home = tab.path == places::home_dir();
-                menu_item(
-                    &tab_title(&tab.path),
-                    Some(if is_home { "home" } else { "folder" }),
-                    None,
-                    MenuAction::SelectTab(ix),
-                    true,
-                    ix == self.active,
-                    false,
-                )
-            })
-            .collect();
-        self.push_root_menu(anchor_fallback(anchor), items, Some(anchor));
+        self.menus.clear();
+        self.search_active = false;
+        self.search_selection = None;
+        let highlight = if self.tabs.is_empty() {
+            None
+        } else {
+            Some(self.active.min(self.tabs.len() - 1))
+        };
+        self.tab_panel = Some(TabPanelState {
+            highlight,
+            ..Default::default()
+        });
+        self.tab_panel_max_scroll.set(0.0);
+        cx.notify();
+    }
+
+    pub(crate) fn close_tab_panel(&mut self, cx: &mut Context<Self>) {
+        if self.tab_panel.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_tab_panel(&mut self, cx: &mut Context<Self>) {
+        if self.tab_panel.is_some() {
+            self.close_tab_panel(cx);
+        } else {
+            self.open_tab_panel(cx);
+        }
+    }
+
+    pub(crate) fn filtered_tab_indices(&self) -> Vec<usize> {
+        let query = self
+            .tab_panel
+            .as_ref()
+            .map(|panel| panel.query.as_str())
+            .unwrap_or("");
+        filter_tabs(&self.tabs, query)
+    }
+
+    pub(crate) fn edit_tab_panel_text(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut String, &mut usize, &mut Option<(usize, usize)>),
+    ) {
+        let changed = {
+            let Some(panel) = self.tab_panel.as_mut() else {
+                return;
+            };
+            let mut text = panel.query.clone();
+            let mut cursor = panel.cursor.min(text.len());
+            while !text.is_char_boundary(cursor) {
+                cursor -= 1;
+            }
+            let mut selection = panel.selection.and_then(|(start, end)| {
+                let start = start.min(text.len());
+                let end = end.min(text.len());
+                if start < end {
+                    Some((start, end))
+                } else {
+                    None
+                }
+            });
+            edit(&mut text, &mut cursor, &mut selection);
+            let changed = text != panel.query;
+            panel.query = text;
+            panel.cursor = cursor;
+            panel.selection = selection;
+            changed
+        };
+        if changed {
+            let query = self
+                .tab_panel
+                .as_ref()
+                .map(|panel| panel.query.clone())
+                .unwrap_or_default();
+            let filtered = filter_tabs(&self.tabs, &query);
+            if let Some(panel) = self.tab_panel.as_mut() {
+                panel.highlight = if filtered.is_empty() { None } else { Some(0) };
+                panel.scroll = 0.0;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_tab_panel_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(panel) = self.tab_panel.as_mut() else {
+            return;
+        };
+        panel.cursor = query.len();
+        panel.query = query;
+        panel.selection = None;
+        let filtered = self
+            .tab_panel
+            .as_ref()
+            .map(|panel| filter_tabs(&self.tabs, &panel.query))
+            .unwrap_or_default();
+        if let Some(panel) = self.tab_panel.as_mut() {
+            panel.highlight = if filtered.is_empty() { None } else { Some(0) };
+            panel.scroll = 0.0;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn scroll_tab_panel(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if !delta.is_finite() {
+            return;
+        }
+        let max = self.tab_panel_max_scroll.get();
+        let Some(panel) = self.tab_panel.as_mut() else {
+            return;
+        };
+        let next = (panel.scroll - delta).clamp(0.0, max);
+        if (next - panel.scroll).abs() > 0.01 {
+            panel.scroll = next;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_tab_panel_scroll(&mut self, value: f32, cx: &mut Context<Self>) {
+        let max = self.tab_panel_max_scroll.get();
+        let value = if value.is_finite() {
+            value.clamp(0.0, max)
+        } else {
+            0.0
+        };
+        let Some(panel) = self.tab_panel.as_mut() else {
+            return;
+        };
+        if (panel.scroll - value).abs() > 0.01 {
+            panel.scroll = value;
+            cx.notify();
+        }
+    }
+
+    fn ensure_tab_panel_highlight_visible(&mut self, viewport_h: f32) {
+        let len = self.filtered_tab_indices().len();
+        let Some(panel) = self.tab_panel.as_mut() else {
+            return;
+        };
+        if len == 0 {
+            panel.highlight = None;
+            panel.scroll = 0.0;
+            return;
+        }
+        let next = panel.highlight.unwrap_or(0).min(len - 1);
+        panel.highlight = Some(next);
+        let list_h = tab_panel_list_height(len, viewport_h);
+        let max_scroll = tab_panel_max_scroll(len, viewport_h);
+        let row_top = next as f32 * TAB_PANEL_ROW_H;
+        let row_bottom = row_top + TAB_PANEL_ROW_H;
+        if row_top < panel.scroll {
+            panel.scroll = row_top;
+        }
+        if row_bottom > panel.scroll + list_h {
+            panel.scroll = row_bottom - list_h;
+        }
+        panel.scroll = panel.scroll.clamp(0.0, max_scroll);
+    }
+
+    pub(crate) fn move_tab_panel_highlight(
+        &mut self,
+        step: isize,
+        viewport_h: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.filtered_tab_indices().len();
+        if len == 0 {
+            return;
+        }
+        let Some(panel) = self.tab_panel.as_mut() else {
+            return;
+        };
+        let current = panel.highlight.unwrap_or(0) as isize;
+        let next = (current + step).clamp(0, len as isize - 1) as usize;
+        panel.highlight = Some(next);
+        self.ensure_tab_panel_highlight_visible(viewport_h);
+        cx.notify();
+    }
+
+    fn sync_tab_panel_after_close(&mut self, viewport_h: f32) {
+        self.ensure_tab_panel_highlight_visible(viewport_h);
+    }
+
+    pub(crate) fn close_tab_from_panel(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        let viewport_h = f32::from(window.viewport_size().height);
+        self.close_tab(ix, window, cx);
+        if self.tab_panel.is_some() {
+            self.sync_tab_panel_after_close(viewport_h);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_tab_panel_key(
+        &mut self,
+        ks: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_panel.is_none() {
+            return;
+        }
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        let viewport_h = f32::from(window.viewport_size().height);
+        if mods.control {
+            match key {
+                "a" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    *selection = if text.is_empty() {
+                        None
+                    } else {
+                        Some((0, text.len()))
+                    };
+                    *cursor = text.len();
+                }),
+                "c" | "x" => {
+                    let selected = self.tab_panel.as_ref().and_then(|panel| {
+                        let range = text_selected_range(&panel.query, panel.selection);
+                        range
+                            .map(|(start, end)| panel.query[start..end].to_string())
+                            .or_else(|| Some(panel.query.clone()))
+                    });
+                    if let Some(text) = selected.filter(|text| !text.is_empty()) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if key == "x" {
+                            self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                                text_delete_selection(text, cursor, selection);
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text.replace(['\n', '\r'], " ");
+                        self.edit_tab_panel_text(cx, |query, cursor, selection| {
+                            text_insert(query, cursor, selection, &text);
+                        });
+                    } else {
+                        cx.notify();
+                    }
+                }
+                "w" => {
+                    let filtered = self.filtered_tab_indices();
+                    let ix = self
+                        .tab_panel
+                        .as_ref()
+                        .and_then(|panel| panel.highlight)
+                        .and_then(|pos| filtered.get(pos).copied())
+                        .unwrap_or(self.active);
+                    self.close_tab_from_panel(ix, window, cx);
+                }
+                "left" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    text_move_word(text, cursor, selection, true, mods.shift);
+                }),
+                "right" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    text_move_word(text, cursor, selection, false, mods.shift);
+                }),
+                "home" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    text_move_home(text, cursor, selection, mods.shift);
+                }),
+                "end" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    text_move_end(text, cursor, selection, mods.shift);
+                }),
+                "backspace" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    text_delete_word_back(text, cursor, selection);
+                }),
+                "delete" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                    text_delete_word_forward(text, cursor, selection);
+                }),
+                _ => {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        match key {
+            "escape" => self.close_tab_panel(cx),
+            "enter" => {
+                let filtered = self.filtered_tab_indices();
+                if !filtered.is_empty() {
+                    let pos = self
+                        .tab_panel
+                        .as_ref()
+                        .and_then(|panel| panel.highlight)
+                        .unwrap_or(0)
+                        .min(filtered.len() - 1);
+                    let ix = filtered[pos];
+                    self.select_tab(ix, cx);
+                }
+            }
+            "up" | "down" => {
+                let step = if key == "down" { 1 } else { -1 };
+                self.move_tab_panel_highlight(step, viewport_h, cx);
+            }
+            "pageup" | "pagedown" => {
+                let len = self.filtered_tab_indices().len();
+                let list_h = tab_panel_list_height(len, viewport_h);
+                let rows = (list_h / TAB_PANEL_ROW_H).floor().max(1.0) as isize;
+                let step = if key == "pagedown" { rows } else { -rows };
+                self.move_tab_panel_highlight(step, viewport_h, cx);
+            }
+            "left" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_move_left(text, cursor, selection, mods.shift);
+            }),
+            "right" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_move_right(text, cursor, selection, mods.shift);
+            }),
+            "home" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_move_home(text, cursor, selection, mods.shift);
+            }),
+            "end" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_move_end(text, cursor, selection, mods.shift);
+            }),
+            "backspace" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_backspace(text, cursor, selection);
+            }),
+            "delete" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_delete_forward(text, cursor, selection);
+            }),
+            "space" => self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                text_insert(text, cursor, selection, " ");
+            }),
+            "tab" => {}
+            _ => {
+                if let Some(ch) = Self::text_char(ks) {
+                    self.edit_tab_panel_text(cx, |text, cursor, selection| {
+                        text_insert(text, cursor, selection, ch);
+                    });
+                } else {
+                    cx.notify();
+                }
+            }
+        }
         cx.notify();
     }
 
     pub(crate) fn open_tab_menu(&mut self, anchor: MenuAnchor, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.tab_panel = None;
         let current = self.tab().path.clone();
         let items = vec![
+            menu_item(
+                "Nueva pestaña",
+                Some("add"),
+                Some("Ctrl+T"),
+                MenuAction::NewTab,
+                true,
+                false,
+                false,
+            ),
             menu_item(
                 "Cerrar",
                 Some("dismiss"),
@@ -8266,7 +8710,6 @@ impl FileManagerApp {
                 self.close_tabs_right(active, cx);
             }
             MenuAction::ReopenClosedTab => self.reopen_closed_tab(cx),
-            MenuAction::SelectTab(ix) => self.select_tab(ix, cx),
             MenuAction::OpenSettings => self.open_settings(cx),
             MenuAction::Noop => {}
         }
@@ -8831,8 +9274,14 @@ impl FileManagerApp {
             return;
         }
 
+        if self.tab_panel.is_some() {
+            self.handle_tab_panel_key(ks, window, cx);
+            return;
+        }
+
         if mods.control {
             match key {
+                "a" if mods.shift => self.toggle_tab_panel(cx),
                 "c" if mods.shift => self.copy_path(cx),
                 "n" if mods.shift => self.new_folder(cx),
                 "t" if mods.shift => self.reopen_closed_tab(cx),
@@ -9922,21 +10371,10 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn marquee_selection_replaces_or_adds_to_base() {
-        let base: HashSet<PathBuf> = [PathBuf::from("/a")].into_iter().collect();
-        let hits = vec![PathBuf::from("/b"), PathBuf::from("/c")];
-        let mut selected = base.clone();
-        assert!(apply_marquee_selection(&mut selected, hits.clone(), None));
-        let expected: HashSet<PathBuf> = [PathBuf::from("/b"), PathBuf::from("/c")]
-            .into_iter()
-            .collect();
-        assert_eq!(selected, expected);
-        assert!(!apply_marquee_selection(&mut selected, hits.clone(), None));
-        assert!(apply_marquee_selection(
-            &mut selected,
-            hits.clone(),
-            Some(&base)
-        ));
+    fn marquee_accumulates_hits_without_dropping_earlier_items() {
+        let mut selected: HashSet<PathBuf> = [PathBuf::from("/a")].into_iter().collect();
+        let hits = [PathBuf::from("/b"), PathBuf::from("/c")];
+        assert!(accumulate_marquee_hits(&mut selected, &hits));
         let expected: HashSet<PathBuf> = [
             PathBuf::from("/a"),
             PathBuf::from("/b"),
@@ -9945,12 +10383,80 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(selected, expected);
-        assert!(apply_marquee_selection(
-            &mut selected,
-            Vec::new(),
-            Some(&base)
-        ));
-        assert_eq!(selected, base);
+        assert!(!accumulate_marquee_hits(&mut selected, &hits));
+        assert!(!accumulate_marquee_hits(&mut selected, &[]));
+        assert_eq!(selected, expected);
+    }
+
+    #[::core::prelude::v1::test]
+    fn marquee_ignores_gaps_between_icon_cells() {
+        let icons = ListMetrics {
+            view_mode: ViewMode::LargeIcons,
+            columns: 4,
+            cell_w: 100.0,
+            row_h: 120.0,
+            offset: 0.0,
+            count: 10,
+        };
+        let horizontal_gap = RectF::from_points(93.0, 20.0, 107.0, 100.0);
+        assert_eq!(icons.hit_indices(&horizontal_gap), Vec::<usize>::new());
+        let vertical_gap = RectF::from_points(20.0, 114.0, 80.0, 126.0);
+        assert_eq!(icons.hit_indices(&vertical_gap), Vec::<usize>::new());
+        let left_edge = RectF::from_points(0.0, 20.0, 6.0, 100.0);
+        assert_eq!(icons.hit_indices(&left_edge), Vec::<usize>::new());
+        let inside = RectF::from_points(8.0, 8.0, 92.0, 112.0);
+        assert_eq!(icons.hit_indices(&inside), vec![0]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn tab_strip_layout_keeps_every_tab_visible() {
+        let single = tab_strip_layout(1050.0, 1);
+        assert_eq!(single.active_w, 240.0);
+        assert!(single.show_active_title);
+
+        let ten = tab_strip_layout(1050.0, 10);
+        assert_eq!(ten.active_w, 148.0);
+        assert!(ten.inactive_w > 90.0 && ten.inactive_w < 105.0);
+        assert!(ten.show_active_title && ten.show_inactive_title);
+        assert!(ten.active_w > ten.inactive_w);
+
+        let thirty = tab_strip_layout(1050.0, 30);
+        assert_eq!(thirty.active_w, 148.0);
+        assert!(thirty.inactive_w >= 28.0 && thirty.inactive_w < 31.0);
+        assert!(thirty.show_active_title && !thirty.show_inactive_title);
+
+        let forty = tab_strip_layout(1050.0, 40);
+        assert!(forty.active_w > 96.0 && forty.active_w < 148.0);
+        assert!(forty.inactive_w < 28.0 && forty.inactive_w > 16.0);
+        assert!(forty.show_active_title && !forty.show_inactive_title);
+        assert!(forty.active_w > forty.inactive_w * 4.0);
+
+        for count in [1usize, 5, 10, 20, 30, 40, 60, 100] {
+            let layout = tab_strip_layout(1050.0, count);
+            let total = layout.active_w
+                + (count - 1) as f32 * layout.inactive_w
+                + TAB_GAP * (count - 1) as f32;
+            assert!(total <= 1051.0, "count {count} total {total}");
+            assert!(layout.active_w > 0.0 && layout.inactive_w > 0.0);
+        }
+        let squeezed = tab_strip_layout(1050.0, 100);
+        assert!(!squeezed.show_active_title && !squeezed.show_inactive_title);
+        let tiny = tab_strip_layout(100.0, 10);
+        assert!(tiny.active_w > 0.0 && tiny.inactive_w > 0.0);
+        assert!(tiny.active_w + 9.0 * tiny.inactive_w + 9.0 * TAB_GAP <= 100.5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn filter_tabs_matches_title_and_path_terms() {
+        let tabs: Vec<Tab> = ["/tmp/Carpeta 01", "/tmp/Carpeta 13", "/tmp/Documentos"]
+            .into_iter()
+            .map(|path| Tab::new(PathBuf::from(path)))
+            .collect();
+        assert_eq!(filter_tabs(&tabs, ""), vec![0, 1, 2]);
+        assert_eq!(filter_tabs(&tabs, "carpeta 13"), vec![1]);
+        assert_eq!(filter_tabs(&tabs, "documentos"), vec![2]);
+        assert_eq!(filter_tabs(&tabs, "carpeta"), vec![0, 1]);
+        assert!(filter_tabs(&tabs, "inexistente").is_empty());
     }
 
     #[::core::prelude::v1::test]
