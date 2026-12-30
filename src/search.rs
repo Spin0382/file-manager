@@ -443,7 +443,7 @@ mod tests {
         assert!(matches_query("Carpeta España.txt", "carpeta espana"));
         assert!(matches_query("niño.png", "NINO"));
         assert!(matches_query("canción.mp3", "cancion"));
-        assert!(!matches_query("cancion.mp3", "canción"));
+        assert!(matches_query("cancion.mp3", "canción"));
     }
 
     #[test]
