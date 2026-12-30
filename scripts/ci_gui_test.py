@@ -331,7 +331,8 @@ def main():
         xtest.move(list_x, list_y)
         time.sleep(0.35)
         shot_open = screenshot("tab_panel_open", geom)
-        xtest.wheel(list_x, list_y, down=True, times=4)
+        # The panel opens scrolled to the active (last) tab; wheel up to verify scrolling.
+        xtest.wheel(list_x, list_y, down=False, times=4)
         time.sleep(0.5)
         shot_scrolled = screenshot("tab_panel_scrolled", geom)
         panel_list_box = (
