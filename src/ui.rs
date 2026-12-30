@@ -1231,7 +1231,7 @@ pub(crate) fn rename_layout(text: &str, max_width: f32, text_size: f32) -> Vec<R
     let mut last_break: Option<usize> = None;
     let mut i = 0usize;
     while i < chars.len() {
-        let (byte, ch) = chars[i];
+        let (_, ch) = chars[i];
         let w = rename_char_width_sized(ch, text_size);
         if i > line_start && width + w > budget {
             let break_at = last_break

@@ -1194,6 +1194,7 @@ impl RenameState {
         )
     }
 
+    #[cfg(test)]
     fn mouse_down(&mut self, x: f32, shift: bool, click_count: usize) -> bool {
         self.mouse_down_at(x, 0.0, shift, click_count)
     }
@@ -1236,6 +1237,7 @@ impl RenameState {
         before != (self.cursor, self.selection, self.drag_anchor)
     }
 
+    #[cfg(test)]
     fn mouse_drag(&mut self, x: f32) -> bool {
         self.mouse_drag_at(x, 0.0)
     }
