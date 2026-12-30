@@ -968,35 +968,45 @@ fn text_window(
 }
 
 const RENAME_TEXT_SIZE: f32 = 14.0;
-const RENAME_CHROME_W: f32 = 12.0;
+const RENAME_CHROME_W: f32 = 16.0;
+const RENAME_WIDTH_SLACK: f32 = 4.0;
 
-fn text_window_width(
+fn rename_char_width(ch: char) -> f32 {
+    let factor = match ch {
+        'i' | 'l' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.38,
+        'm' | 'w' | 'M' | 'W' => 1.0,
+        ' ' => 0.34,
+        c if c.is_ascii_uppercase() => 0.76,
+        c if c.is_ascii_digit() => 0.64,
+        c if c.is_ascii() => 0.64,
+        _ => 0.72,
+    };
+    factor * RENAME_TEXT_SIZE
+}
+
+fn rename_text_window(
     text: &str,
     cursor: usize,
     selection: Option<(usize, usize)>,
     max_width: f32,
-) -> (String, usize, Option<(usize, usize)>) {
+) -> (String, usize, Option<(usize, usize)>, usize, usize) {
     let mut cursor = cursor.min(text.len());
-    while !text.is_char_boundary(cursor) {
+    while cursor > 0 && !text.is_char_boundary(cursor) {
         cursor -= 1;
     }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let total = chars.len();
     if total == 0 {
-        return (String::new(), 0, None);
+        return (String::new(), 0, None, 0, 0);
     }
-    let max_width = max_width.max(24.0);
-    let widths: Vec<f32> = chars
-        .iter()
-        .map(|(_, ch)| estimate_char_width(*ch, RENAME_TEXT_SIZE))
-        .collect();
-    let cursor_char = text[..cursor].chars().count();
-    let caret_w = if cursor_char == total { 1.0 } else { 0.0 };
+    let max_width = (max_width - RENAME_WIDTH_SLACK).max(24.0);
+    let widths: Vec<f32> = chars.iter().map(|(_, ch)| rename_char_width(*ch)).collect();
+    let caret_w = 1.0;
     let total_width: f32 = widths.iter().sum::<f32>() + caret_w;
-    if total_width <= max_width {
-        return (text.to_string(), cursor, selection);
-    }
-    let (start_char, end_char) = if cursor_char >= total.saturating_sub(1) {
+    let cursor_char = text[..cursor].chars().count();
+    let (start_char, end_char) = if total_width <= max_width {
+        (0, total)
+    } else if cursor_char >= total {
         let budget = (max_width - caret_w).max(1.0);
         let mut used = 0.0;
         let mut start = total;
@@ -1005,8 +1015,20 @@ fn text_window_width(
             used += widths[start];
         }
         (start, total)
+    } else if cursor_char == 0 {
+        let budget = (max_width - caret_w).max(1.0);
+        let mut used = 0.0;
+        let mut end = 0;
+        while end < total && used + widths[end] <= budget {
+            used += widths[end];
+            end += 1;
+        }
+        if end == 0 {
+            end = 1;
+        }
+        (0, end)
     } else {
-        let left_budget = (max_width * 0.45).max(0.0);
+        let left_budget = ((max_width - caret_w) * 0.45).max(0.0);
         let mut left_used = 0.0;
         let mut start = cursor_char;
         while start > 0 && left_used + widths[start - 1] <= left_budget {
@@ -1015,7 +1037,7 @@ fn text_window_width(
         }
         let mut used = left_used;
         let mut end = cursor_char;
-        while end < total && used + widths[end] + 1.0 <= max_width {
+        while end < total && used + widths[end] + caret_w <= max_width {
             used += widths[end];
             end += 1;
         }
@@ -1037,20 +1059,81 @@ fn text_window_width(
             None
         }
     });
-    (window, adjusted_cursor, adjusted_selection)
+    (
+        window,
+        adjusted_cursor,
+        adjusted_selection,
+        start_byte,
+        end_byte,
+    )
 }
 
-fn rename_box(rename: &RenameState, p: Palette, available_width: f32, full_width: bool) -> Div {
-    let content_width = (available_width - RENAME_CHROME_W).max(24.0);
-    let (visible, cursor, selection) =
-        text_window_width(&rename.text, rename.cursor, rename.selection, content_width);
+pub(crate) fn rename_byte_at_x(text: &str, start_byte: usize, end_byte: usize, x: f32) -> usize {
+    let mut start = start_byte.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = end_byte.min(text.len()).max(start);
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if start >= end {
+        return start;
+    }
+    if x <= 0.0 {
+        return start;
+    }
+    let mut used = 0.0;
+    for (offset, ch) in text[start..end].char_indices() {
+        let width = rename_char_width(ch);
+        if x < used + width * 0.5 {
+            return start + offset;
+        }
+        used += width;
+    }
+    end
+}
+
+fn rename_box(
+    rename: &RenameState,
+    p: Palette,
+    available_width: f32,
+    full_width: bool,
+    cx: &AppCx,
+) -> Stateful<Div> {
+    let measured = f32::from(rename.text_bounds.get().size.width);
+    let content_width = if measured > 0.0 {
+        measured
+    } else {
+        (available_width - RENAME_CHROME_W).max(24.0)
+    };
+    let (visible, cursor, selection, start_byte, end_byte) =
+        rename_text_window(&rename.text, rename.cursor, rename.selection, content_width);
+    rename.view_start.set(start_byte);
+    rename.view_end.set(end_byte);
+    let bounds = rename.text_bounds.clone();
+    let probe = canvas(
+        move |bounds_rect, _, _| bounds.set(bounds_rect),
+        |_, _, _, _| {},
+    );
+    let text_area = div()
+        .relative()
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .child(probe.absolute().top_0().left_0().size_full())
+        .children(text_with_cursor(&visible, cursor, selection, p));
     div()
+        .id("rename-box")
         .flex()
         .items_center()
         .h(px(24.))
         .px(px(5.))
         .min_w_0()
-        .when(full_width, |el| el.w_full().flex_none())
+        .when(full_width, |el| el.w(px(available_width)).flex_none())
         .when(!full_width, |el| el.flex_1())
         .rounded(px(4.))
         .text_sm()
@@ -1059,7 +1142,22 @@ fn rename_box(rename: &RenameState, p: Palette, available_width: f32, full_width
         .border_1()
         .border_color(rgb(p.accent))
         .overflow_hidden()
-        .children(text_with_cursor(&visible, cursor, selection, p))
+        .cursor_text()
+        .child(text_area)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                app.rename_mouse_down(event, cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
+            app.rename_mouse_drag(event, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|app, _, _, cx| app.rename_mouse_up(cx)),
+        )
 }
 
 fn detail_row_w(label: &'static str, value: String, label_w: f32, p: Palette) -> Div {
@@ -3015,7 +3113,13 @@ impl FileManagerApp {
             }))
             .child(icon_element)
             .when(renaming, |el| {
-                el.child(rename_box(self.rename.as_ref().unwrap(), p, inner_w, true))
+                el.child(rename_box(
+                    self.rename.as_ref().unwrap(),
+                    p,
+                    cell_w - 2.0,
+                    true,
+                    cx,
+                ))
             })
             .when(!renaming, |el| {
                 el.child(
@@ -3146,6 +3250,7 @@ impl FileManagerApp {
                             p,
                             rename_width,
                             false,
+                            cx,
                         ))
                     })
                     .when(!renaming, |el| {
@@ -3315,6 +3420,7 @@ impl FileManagerApp {
                                     p,
                                     rename_width,
                                     false,
+                                    cx,
                                 ))
                             })
                             .when(!renaming, |el| {
@@ -7251,32 +7357,69 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn text_window_width_keeps_caret_and_tail_visible() {
+    fn rename_text_window_keeps_caret_and_tail_visible() {
         let text = "nombre_de_archivo_muy_largo.txt";
         let width = 90.0;
-        let (visible, cursor, selection) = text_window_width(text, text.len(), None, width);
-        assert!(text.ends_with(visible.as_str()));
+        let (visible, cursor, selection, start, end) =
+            rename_text_window(text, text.len(), None, width);
+        assert_eq!(end, text.len());
+        assert!(start > 0);
+        assert_eq!(&text[start..end], visible);
         assert!(visible.ends_with("largo.txt"));
         assert_eq!(cursor, visible.len());
         assert_eq!(selection, None);
-        assert!(estimate_text_width(&visible, RENAME_TEXT_SIZE) <= width);
+        let visible_width: f32 = visible.chars().map(rename_char_width).sum();
+        assert!(visible_width + 1.0 <= width);
 
-        let mid = 10;
-        let (visible, cursor, _) = text_window_width(text, mid, None, width);
-        assert!(!visible.is_empty());
-        assert!(cursor <= visible.len());
-        assert!(text[..mid].ends_with(&visible[..cursor]));
-        assert!(text[mid..].starts_with(&visible[cursor..]));
-        assert!(estimate_text_width(&visible, RENAME_TEXT_SIZE) <= width);
+        for (cursor_byte, _) in text.char_indices() {
+            let (visible, cursor, _, start, end) =
+                rename_text_window(text, cursor_byte, None, width);
+            assert_eq!(&text[start..end], visible);
+            assert!(cursor <= visible.len());
+            assert!(text[start..].starts_with(&visible[..cursor]));
+            assert!(text[..end].ends_with(&visible[cursor..]));
+            assert_eq!(start + cursor, cursor_byte);
+            let visible_width: f32 = visible.chars().map(rename_char_width).sum();
+            assert!(visible_width + 1.0 <= width);
+        }
 
-        let (visible, cursor, selection) =
-            text_window_width(text, text.len(), Some((0, text.len())), width);
+        let (visible, cursor, selection, _, _) =
+            rename_text_window(text, text.len(), Some((0, text.len())), width);
         assert_eq!(cursor, visible.len());
         assert_eq!(selection, Some((0, visible.len())));
 
-        let (visible, cursor, selection) = text_window_width("hola", 2, Some((1, 3)), 200.0);
+        let (visible, cursor, selection, start, end) =
+            rename_text_window("hola", 2, Some((1, 3)), 200.0);
         assert_eq!(visible, "hola");
         assert_eq!(cursor, 2);
         assert_eq!(selection, Some((1, 3)));
+        assert_eq!((start, end), (0, 4));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_byte_at_x_maps_clicks_to_char_boundaries() {
+        let text = "hola mundo";
+        assert_eq!(rename_byte_at_x(text, 0, text.len(), -5.0), 0);
+        assert_eq!(rename_byte_at_x(text, 0, text.len(), 0.0), 0);
+        assert_eq!(rename_byte_at_x(text, 0, text.len(), 1000.0), text.len());
+        let h_width = rename_char_width('h');
+        assert_eq!(rename_byte_at_x(text, 0, text.len(), h_width * 0.2), 0);
+        assert_eq!(rename_byte_at_x(text, 0, text.len(), h_width * 0.8), 1);
+        let scrolled_start = 5;
+        let scrolled_end = text.len();
+        assert_eq!(
+            rename_byte_at_x(text, scrolled_start, scrolled_end, -10.0),
+            scrolled_start
+        );
+        let multibyte = "niño";
+        let bytes: Vec<usize> = multibyte.char_indices().map(|(byte, _)| byte).collect();
+        let width: f32 = multibyte.chars().map(rename_char_width).sum();
+        assert_eq!(
+            rename_byte_at_x(multibyte, 0, multibyte.len(), width),
+            multibyte.len()
+        );
+        for &byte in &bytes {
+            assert!(multibyte.is_char_boundary(byte));
+        }
     }
 }
