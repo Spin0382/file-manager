@@ -407,12 +407,25 @@ def main():
         if cleared_diff < 200:
             raise AssertionError("clicking the gap did not clear selection")
 
-        # Marquee can start inside the gap between icon cells.
-        xtest.drag([(gap_x, row0_y), (gap_x + 20, row0_y + 10), (gap_x + 40, row0_y + 20)])
+        # Marquee starts in the gap, is visible while dragging, and deselects when shrinking.
+        xtest.move(gap_x, row0_y)
+        time.sleep(0.08)
+        xtest.button(1, True)
+        time.sleep(0.08)
+        xtest.move(gap_x + cell_w * 1.6, row0_y + 10)
+        time.sleep(0.25)
+        dragging = screenshot("marquee_dragging", geom)
+        drag_diff = image_diff_count(gap_cleared, dragging, list_box)
+        print(f"marquee drag visible diff pixels: {drag_diff}")
+        if drag_diff < 1000:
+            raise AssertionError("marquee is not visible while dragging")
+        xtest.move(gap_x + 20, row0_y + 10)
+        time.sleep(0.25)
+        xtest.button(1, False)
         time.sleep(0.35)
         lines = copy_selection_lines()
         if lines != [str(pruebas / "archivo_002.txt")]:
-            raise AssertionError(f"gap marquee selection mismatch: {lines}")
+            raise AssertionError(f"shrinking marquee selection mismatch: {lines}")
 
         # Long marquee with auto-scroll accumulates selection and reaches the true bottom.
         key("Escape")

@@ -122,6 +122,7 @@ pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
 const FOLDER_CACHE_LIMIT: usize = 8;
+const THUMB_CACHE_LIMIT: usize = 32;
 const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
@@ -429,6 +430,7 @@ impl RectF {
         self.right <= self.left || self.bottom <= self.top
     }
 
+    #[cfg(test)]
     pub(crate) fn clamp_to(&self, width: f32, height: f32) -> Self {
         let width = width.max(0.0);
         let height = height.max(0.0);
@@ -529,13 +531,24 @@ impl ListMetrics {
     }
 }
 
-pub(crate) fn accumulate_marquee_hits(selected: &mut HashSet<PathBuf>, hits: &[PathBuf]) -> bool {
+pub(crate) fn apply_marquee_hits(
+    selected: &mut HashSet<PathBuf>,
+    base: &HashSet<PathBuf>,
+    previous: &mut HashSet<PathBuf>,
+    hits: HashSet<PathBuf>,
+) -> bool {
     let mut changed = false;
-    for path in hits {
+    for path in previous.difference(&hits) {
+        if !base.contains(path) && selected.remove(path) {
+            changed = true;
+        }
+    }
+    for path in hits.difference(previous) {
         if selected.insert(path.clone()) {
             changed = true;
         }
     }
+    *previous = hits;
     changed
 }
 
@@ -610,6 +623,11 @@ pub(crate) struct MarqueeState {
     pub start_y: f32,
     pub cur_x: f32,
     pub cur_y: f32,
+    pub start_cx: f32,
+    pub start_cy: f32,
+    pub base_selected: HashSet<PathBuf>,
+    pub last_hits: HashSet<PathBuf>,
+    pub paint_rect: Option<RectF>,
     pub moved: bool,
     pub focus_hit: Option<usize>,
 }
@@ -1733,6 +1751,30 @@ fn hover_menu(menus: &mut Vec<Menu>, ix: usize, anchor: Option<MenuAnchor>) -> b
     true
 }
 
+fn unhover_menu(menus: &mut [Menu], ix: usize) -> bool {
+    if menus.first().and_then(|menu| menu.highlight) != Some(ix) {
+        return false;
+    }
+    if let Some(root) = menus.first_mut() {
+        root.highlight = None;
+    }
+    true
+}
+
+fn clear_menu_pointer_state(menus: &mut Vec<Menu>) -> bool {
+    if menus.is_empty() {
+        return false;
+    }
+    let mut changed = menus.len() > 1;
+    menus.truncate(1);
+    if let Some(root) = menus.first_mut()
+        && root.highlight.take().is_some()
+    {
+        changed = true;
+    }
+    changed
+}
+
 fn move_menu_highlight(menus: &mut Vec<Menu>, step: isize) -> bool {
     let mut found = false;
     {
@@ -2295,6 +2337,23 @@ fn lru_insert(order: &mut VecDeque<PathBuf>, path: &Path, limit: usize) -> Optio
     } else {
         None
     }
+}
+
+fn thumb_cache_evictions(
+    order: &mut VecDeque<PathBuf>,
+    visible: &HashSet<PathBuf>,
+    limit: usize,
+) -> Vec<PathBuf> {
+    let mut evicted = Vec::new();
+    while order.len() > limit {
+        let Some(position) = order.iter().position(|path| !visible.contains(path)) else {
+            break;
+        };
+        if let Some(path) = order.remove(position) {
+            evicted.push(path);
+        }
+    }
+    evicted
 }
 
 fn parse_settings(content: &str) -> Settings {
@@ -5612,12 +5671,41 @@ impl FileManagerApp {
         }
     }
 
+    fn cancel_pending_thumbs(&mut self) {
+        self.thumb_queue.clear();
+        let loading: HashSet<PathBuf> = self
+            .thumbs
+            .iter()
+            .filter_map(|(path, state)| match state {
+                ThumbState::Loading => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if loading.is_empty() {
+            return;
+        }
+        for path in &loading {
+            self.thumbs.remove(path);
+        }
+        self.thumb_order.retain(|path| !loading.contains(path));
+    }
+
+    fn remove_thumb(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match self.thumbs.remove(path) {
+            Some(ThumbState::Ready(image)) => cx.drop_image(image, None),
+            Some(ThumbState::Loading) => {
+                self.thumb_queue.retain(|queued| queued.as_path() != path);
+            }
+            Some(ThumbState::Failed) | None => {}
+        }
+    }
+
     fn sync_thumbs_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.thumbs_dir.as_deref() == Some(path) {
             return;
         }
         self.thumbs_dir = Some(path.to_path_buf());
-        self.clear_thumbs(cx);
+        self.cancel_pending_thumbs();
         self.clear_preview(cx);
     }
 
@@ -5625,8 +5713,8 @@ impl FileManagerApp {
         if !self.settings.previews {
             return;
         }
+        let visible: HashSet<PathBuf> = paths.iter().cloned().collect();
         let mut queued = false;
-        let mut visible_count = 0usize;
         for path in paths {
             if !thumbs::is_previewable(path) {
                 continue;
@@ -5637,25 +5725,9 @@ impl FileManagerApp {
                 queued = true;
             }
             let _ = lru_insert(&mut self.thumb_order, path, usize::MAX);
-            visible_count += 1;
         }
-        while self.thumb_order.len() > visible_count {
-            let Some(evicted) = self.thumb_order.pop_front() else {
-                break;
-            };
-            let Some(state) = self.thumbs.remove(&evicted) else {
-                continue;
-            };
-            match state {
-                ThumbState::Ready(image) => cx.drop_image(image, None),
-                ThumbState::Loading => {
-                    self.thumb_queue
-                        .retain(|queued_path| queued_path != &evicted);
-                }
-                ThumbState::Failed => {
-                    self.thumbs.insert(evicted, ThumbState::Failed);
-                }
-            }
+        for evicted in thumb_cache_evictions(&mut self.thumb_order, &visible, THUMB_CACHE_LIMIT) {
+            self.remove_thumb(&evicted, cx);
         }
         if queued && !self.thumb_worker_running {
             self.thumb_worker_running = true;
@@ -6188,6 +6260,18 @@ impl FileManagerApp {
         }
     }
 
+    pub(crate) fn menu_unhover(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if unhover_menu(&mut self.menus, ix) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn menu_pointer_left(&mut self, cx: &mut Context<Self>) {
+        if clear_menu_pointer_state(&mut self.menus) {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn open_history_menu(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         let tab = self.tab();
@@ -6631,11 +6715,26 @@ impl FileManagerApp {
     pub(crate) fn begin_marquee(&mut self, event: &MouseDownEvent) {
         let x = f32::from(event.position.x);
         let y = f32::from(event.position.y);
+        let (left, top, offset, base_selected) = {
+            let tab = self.tab();
+            let vp = tab.list.viewport_bounds();
+            (
+                f32::from(vp.origin.x),
+                f32::from(vp.origin.y),
+                Self::list_scroll_offset(&tab.list),
+                tab.selected.clone(),
+            )
+        };
         *self.marquee.borrow_mut() = Some(MarqueeState {
             start_x: x,
             start_y: y,
             cur_x: x,
             cur_y: y,
+            start_cx: x - left,
+            start_cy: y - top + offset,
+            base_selected,
+            last_hits: HashSet::new(),
+            paint_rect: None,
             moved: false,
             focus_hit: None,
         });
@@ -6694,7 +6793,7 @@ impl FileManagerApp {
         y: f32,
         cx: &mut Context<Self>,
     ) -> Option<(i8, f32)> {
-        let (start_x, start_y, moved, focus_hit) = {
+        let (start_cx, start_cy, moved, focus_hit) = {
             let mut guard = self.marquee.borrow_mut();
             let state = guard.as_mut()?;
             state.cur_x = x;
@@ -6702,7 +6801,7 @@ impl FileManagerApp {
             state.moved = state.moved
                 || (x - state.start_x).abs() > MARQUEE_DRAG_THRESHOLD
                 || (y - state.start_y).abs() > MARQUEE_DRAG_THRESHOLD;
-            (state.start_x, state.start_y, state.moved, state.focus_hit)
+            (state.start_cx, state.start_cy, state.moved, state.focus_hit)
         };
         if !moved {
             return None;
@@ -6733,8 +6832,21 @@ impl FileManagerApp {
         let offset = Self::list_scroll_offset(&list);
         let max_offset = Self::list_max_offset(&list, total_rows, row_h, height);
         let scroll = self.marquee_scroll_at(y, top, height, offset, max_offset);
-        let rect = RectF::from_points(start_x - left, start_y - top, x - left, y - top)
-            .clamp_to(width, height);
+        let cur_cx = x - left;
+        let cur_cy = y - top + offset;
+        let content_rect = RectF::from_points(start_cx, start_cy, cur_cx, cur_cy);
+        let view_rect = RectF {
+            left: content_rect.left,
+            top: content_rect.top - offset,
+            right: content_rect.right,
+            bottom: content_rect.bottom - offset,
+        };
+        let paint_rect = RectF {
+            left: left + content_rect.left,
+            top: top + content_rect.top - offset,
+            right: left + content_rect.right,
+            bottom: top + content_rect.bottom - offset,
+        };
         let metrics = ListMetrics {
             view_mode,
             columns,
@@ -6743,18 +6855,26 @@ impl FileManagerApp {
             offset,
             count,
         };
-        let hit_ixs = metrics.hit_indices(&rect);
-        let mut changed;
+        let hit_ixs = metrics.hit_indices(&view_rect);
+        let (base, mut old_hits) = {
+            let mut guard = self.marquee.borrow_mut();
+            let Some(state) = guard.as_mut() else {
+                return scroll;
+            };
+            let old_hits = std::mem::take(&mut state.last_hits);
+            (state.base_selected.clone(), old_hits)
+        };
+        let mut hits = HashSet::with_capacity(hit_ixs.len());
         let mut new_focus = None;
+        let mut changed;
         {
             let tab = self.tab_mut();
-            let mut hits = Vec::with_capacity(hit_ixs.len());
             for &ix in &hit_ixs {
                 if let Some(&entry_ix) = tab.visible.get(ix) {
-                    hits.push(tab.entries[entry_ix].path.clone());
+                    hits.insert(tab.entries[entry_ix].path.clone());
                 }
             }
-            changed = accumulate_marquee_hits(&mut tab.selected, &hits);
+            changed = apply_marquee_hits(&mut tab.selected, &base, &mut old_hits, hits);
             if focus_hit.is_none()
                 && let Some(&first) = hit_ixs.first()
             {
@@ -6766,10 +6886,12 @@ impl FileManagerApp {
                 new_focus = Some(first);
             }
         }
-        if let Some(first) = new_focus
-            && let Some(state) = self.marquee.borrow_mut().as_mut()
-        {
-            state.focus_hit = Some(first);
+        if let Some(state) = self.marquee.borrow_mut().as_mut() {
+            state.last_hits = old_hits;
+            state.paint_rect = Some(paint_rect);
+            if let Some(first) = new_focus {
+                state.focus_hit = Some(first);
+            }
         }
         if changed {
             cx.notify();
@@ -9999,6 +10121,39 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn menu_unhover_clears_matching_highlight_and_pointer_leave_closes_submenu() {
+        let mut menus = vec![test_menu(vec![
+            test_item("Uno", MenuAction::Noop, true),
+            menu_item_submenu(
+                "Sub",
+                None,
+                vec![test_item("A", MenuAction::Noop, true)],
+                true,
+                false,
+            ),
+        ])];
+        let anchor = test_anchor();
+        assert!(hover_menu(&mut menus, 1, Some(anchor)));
+        assert_eq!(menus[0].highlight, Some(1));
+        assert_eq!(menus.len(), 2);
+        assert!(!unhover_menu(&mut menus, 0));
+        assert_eq!(menus[0].highlight, Some(1));
+        assert!(unhover_menu(&mut menus, 1));
+        assert_eq!(menus[0].highlight, None);
+        assert_eq!(menus.len(), 2);
+        assert!(!unhover_menu(&mut menus, 1));
+        assert!(clear_menu_pointer_state(&mut menus));
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].highlight, None);
+        assert!(!clear_menu_pointer_state(&mut menus));
+
+        let mut single = vec![test_menu(vec![test_item("Uno", MenuAction::Noop, true)])];
+        assert!(hover_menu(&mut single, 0, None));
+        assert!(clear_menu_pointer_state(&mut single));
+        assert_eq!(single[0].highlight, None);
+    }
+
+    #[::core::prelude::v1::test]
     fn menu_keyboard_highlight_skips_disabled_and_quick_actions() {
         let mut menus = vec![test_menu(vec![
             test_item("Cortar", MenuAction::Cut, true),
@@ -10320,6 +10475,46 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn thumb_cache_keeps_entries_under_limit_across_folders() {
+        let mut order = VecDeque::from(vec![
+            PathBuf::from("/carpeta-a/foto1.png"),
+            PathBuf::from("/carpeta-a/foto2.png"),
+        ]);
+        let visible = HashSet::from([PathBuf::from("/carpeta-b/foto1.png")]);
+        assert!(thumb_cache_evictions(&mut order, &visible, THUMB_CACHE_LIMIT).is_empty());
+        assert_eq!(order.len(), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_cache_evicts_least_recent_non_visible_entries() {
+        let mut order = VecDeque::from(vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+            PathBuf::from("/d"),
+        ]);
+        let visible = HashSet::from([PathBuf::from("/a"), PathBuf::from("/d")]);
+        let evicted = thumb_cache_evictions(&mut order, &visible, 2);
+        assert_eq!(evicted, vec![PathBuf::from("/b"), PathBuf::from("/c")]);
+        assert_eq!(
+            order,
+            VecDeque::from(vec![PathBuf::from("/a"), PathBuf::from("/d")])
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_cache_never_evicts_visible_entries() {
+        let mut order = VecDeque::from(vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ]);
+        let visible: HashSet<PathBuf> = order.iter().cloned().collect();
+        assert!(thumb_cache_evictions(&mut order, &visible, 2).is_empty());
+        assert_eq!(order.len(), 3);
+    }
+
+    #[::core::prelude::v1::test]
     fn path_edit_supports_selection_words_and_clicks() {
         let mut edit = PathEdit::new("/home/spin/Documentos".into());
         assert_eq!(edit.cursor, edit.text.len());
@@ -10512,21 +10707,52 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn marquee_accumulates_hits_without_dropping_earlier_items() {
-        let mut selected: HashSet<PathBuf> = [PathBuf::from("/a")].into_iter().collect();
-        let hits = [PathBuf::from("/b"), PathBuf::from("/c")];
-        assert!(accumulate_marquee_hits(&mut selected, &hits));
-        let expected: HashSet<PathBuf> = [
-            PathBuf::from("/a"),
+    fn marquee_recomputes_selection_and_keeps_base() {
+        let base: HashSet<PathBuf> = [PathBuf::from("/base")].into_iter().collect();
+        let mut selected: HashSet<PathBuf> = [
+            PathBuf::from("/base"),
             PathBuf::from("/b"),
             PathBuf::from("/c"),
         ]
         .into_iter()
         .collect();
+        let mut previous: HashSet<PathBuf> = [PathBuf::from("/b"), PathBuf::from("/c")]
+            .into_iter()
+            .collect();
+        let hits: HashSet<PathBuf> = [PathBuf::from("/c"), PathBuf::from("/d")]
+            .into_iter()
+            .collect();
+        assert!(apply_marquee_hits(
+            &mut selected,
+            &base,
+            &mut previous,
+            hits
+        ));
+        let expected: HashSet<PathBuf> = [
+            PathBuf::from("/base"),
+            PathBuf::from("/c"),
+            PathBuf::from("/d"),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(selected, expected);
-        assert!(!accumulate_marquee_hits(&mut selected, &hits));
-        assert!(!accumulate_marquee_hits(&mut selected, &[]));
-        assert_eq!(selected, expected);
+        let previous_expected: HashSet<PathBuf> = expected.difference(&base).cloned().collect();
+        assert_eq!(previous, previous_expected);
+        let same = previous.clone();
+        assert!(!apply_marquee_hits(
+            &mut selected,
+            &base,
+            &mut previous,
+            same
+        ));
+        assert!(apply_marquee_hits(
+            &mut selected,
+            &base,
+            &mut previous,
+            HashSet::new()
+        ));
+        assert_eq!(selected, base);
+        assert!(previous.is_empty());
     }
 
     #[::core::prelude::v1::test]
