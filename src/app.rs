@@ -6642,7 +6642,7 @@ impl FileManagerApp {
             count,
         };
         let hit_ixs = metrics.hit_indices(&rect);
-        let mut changed = false;
+        let mut changed;
         let mut new_focus = None;
         {
             let tab = self.tab_mut();

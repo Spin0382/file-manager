@@ -5969,7 +5969,7 @@ impl FileManagerApp {
                                 }
                                 let y = f32::from(event.position.y) - top - thumb_h / 2.0;
                                 let ratio = (y / travel).clamp(0.0, 1.0);
-                                let _ = this.set_tab_panel_scroll(ratio * max_scroll, cx);
+                                this.set_tab_panel_scroll(ratio * max_scroll, cx);
                             }),
                         )
                         .child(bounds_probe(probe_bounds))
