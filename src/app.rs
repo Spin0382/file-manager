@@ -10118,11 +10118,11 @@ mod tests {
 
         assert_eq!(
             cell_size_for_value(100.0, ViewMode::LargeIcons),
-            (124.0, 136.0)
+            (124.0, 152.0)
         );
         assert_eq!(
             cell_size_for_value(100.0, ViewMode::SmallIcons),
-            (74.0, 86.0)
+            (74.0, 102.0)
         );
         assert_eq!(cell_size_for_value(100.0, ViewMode::List), (240.0, 24.0));
         assert_eq!(
