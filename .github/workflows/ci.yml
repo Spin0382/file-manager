@@ -75,3 +75,36 @@ jobs:
         with:
           name: file-manager-linux-x86_64
           path: dist/file-manager-linux-x86_64
+
+  gui-test:
+    runs-on: ubuntu-24.04
+    needs: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GUI test dependencies
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth x11-utils xdotool xclip imagemagick python3-pil \
+            libx11-6 libx11-xcb1 libxcb1 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
+            libxtst6 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri libegl1 libgbm1 \
+            libfontconfig1 libfreetype6
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: file-manager-linux-x86_64
+          path: dist
+
+      - name: Run GUI tests
+        run: |
+          chmod +x dist/file-manager-linux-x86_64
+          ls -la /usr/share/vulkan/icd.d || true
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" python3 scripts/ci_gui_test.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-test-artifacts
+          path: gui-artifacts
+          if-no-files-found: warn

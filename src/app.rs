@@ -2016,7 +2016,7 @@ pub struct FileManagerApp {
     pub search_cursor: usize,
     pub search_selection: Option<(usize, usize)>,
     pub tab_panel: Option<TabPanelState>,
-    tab_panel_max_scroll: Cell<f32>,
+    pub(crate) tab_panel_max_scroll: Cell<f32>,
     pub menus: Vec<Menu>,
     pub settings: Settings,
     pub settings_open: bool,
