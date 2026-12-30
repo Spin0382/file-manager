@@ -471,7 +471,7 @@ def main():
         screenshot("rename_clicked", geom)
         key("Return")
         time.sleep(0.6)
-        renamed = pruebas / "archivo_001_x.txt"
+        renamed = pruebas / "archivo_001.txt_x"
         if not renamed.exists() or (pruebas / "archivo_001.txt").exists():
             raise AssertionError(
                 f"rename click-caret failed: {sorted(p.name for p in pruebas.iterdir())[:3]}"
