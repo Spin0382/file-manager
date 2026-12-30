@@ -366,7 +366,7 @@ fn file_icon_image(name: &'static str, px_size: f32, cx: &App) -> Option<Arc<Ren
     let px = if px_size <= 24.0 {
         32
     } else {
-        px_size.round() as u32
+        ((px_size.round() as u32).max(32).div_ceil(16)) * 16
     };
     FILE_ICON_CACHE.with(|cache| {
         if let Some(image) = cache.borrow().get(&(name, px)) {
@@ -390,7 +390,7 @@ fn folder_icon_image(p: Palette, px_size: f32, cx: &App) -> Option<Arc<RenderIma
     let px = if px_size <= 24.0 {
         32
     } else {
-        px_size.round().max(1.0) as u32
+        ((px_size.round().max(1.0) as u32).max(32).div_ceil(16)) * 16
     };
     let key = (p.folder_back, p.folder_front, px);
     FOLDER_ICON_CACHE.with(|cache| {
@@ -479,14 +479,35 @@ fn format_size_es(bytes: u64) -> String {
     format_size_es_shared(bytes).to_string()
 }
 
+fn format_size_pair(bytes: u64) -> String {
+    if bytes < 1024 {
+        fs::format_size_grouped(bytes)
+    } else {
+        format!(
+            "{} ({})",
+            fs::format_size(bytes),
+            fs::format_size_grouped(bytes)
+        )
+    }
+}
+
+fn format_size_es_pair(bytes: u64) -> String {
+    if bytes < 1024 {
+        fs::format_size_grouped(bytes)
+    } else {
+        format!(
+            "{} ({})",
+            format_size_es(bytes),
+            fs::format_size_grouped(bytes)
+        )
+    }
+}
+
 fn format_size_es_shared(bytes: u64) -> SharedString {
-    if bytes == 0 {
-        return SharedString::new_static("0 KB");
+    if bytes < 1024 {
+        return SharedString::from(format!("{bytes} bytes"));
     }
     let b = bytes as f64;
-    if b < 1024.0 {
-        return SharedString::new_static("1 KB");
-    }
     let units = ["KB", "MB", "GB", "TB", "PB"];
     let mut value = b / 1024.0;
     let mut idx = 0;
@@ -729,7 +750,18 @@ fn user_name() -> String {
 }
 
 fn format_trash_date(raw: &str) -> String {
-    raw.trim().replace('T', " ")
+    let raw = raw.trim();
+    if let Some((date, time)) = raw.split_once('T') {
+        let date_parts: Vec<&str> = date.split('-').collect();
+        let time_parts: Vec<&str> = time.split(':').collect();
+        if date_parts.len() == 3 && time_parts.len() >= 2 {
+            return format!(
+                "{}/{}/{} {}:{}",
+                date_parts[2], date_parts[1], date_parts[0], time_parts[0], time_parts[1]
+            );
+        }
+    }
+    raw.replace('T', " ")
 }
 
 fn display_location(location: &str) -> String {
@@ -876,8 +908,17 @@ fn text_with_cursor(
     selection: Option<(usize, usize)>,
     p: Palette,
 ) -> Vec<AnyElement> {
+    text_with_cursor_opt(text, Some(cursor), selection, p)
+}
+
+fn text_with_cursor_opt(
+    text: &str,
+    cursor: Option<usize>,
+    selection: Option<(usize, usize)>,
+    p: Palette,
+) -> Vec<AnyElement> {
     let len = text.len();
-    let cursor = cursor.min(len);
+    let cursor = cursor.map(|cursor| cursor.min(len));
     let sel = selection.and_then(|(start, end)| {
         let start = start.min(len);
         let end = end.min(len);
@@ -887,7 +928,10 @@ fn text_with_cursor(
             None
         }
     });
-    let mut bounds = vec![0usize, len, cursor];
+    let mut bounds = vec![0usize, len];
+    if let Some(cursor) = cursor {
+        bounds.push(cursor);
+    }
     if let Some((start, end)) = sel {
         bounds.push(start);
         bounds.push(end);
@@ -897,7 +941,7 @@ fn text_with_cursor(
     let mut out: Vec<AnyElement> = Vec::new();
     for pair in bounds.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        if a == cursor {
+        if cursor == Some(a) {
             out.push(cursor_div(p).into_any_element());
         }
         if a == b {
@@ -914,7 +958,7 @@ fn text_with_cursor(
         }
         out.push(span.into_any_element());
     }
-    if cursor == len {
+    if cursor == Some(len) {
         out.push(cursor_div(p).into_any_element());
     }
     out
@@ -967,21 +1011,63 @@ fn text_window(
     (window, adjusted_cursor, adjusted_selection)
 }
 
-const RENAME_TEXT_SIZE: f32 = 14.0;
+pub(crate) const RENAME_TEXT_SIZE: f32 = 14.0;
+pub(crate) const RENAME_ICON_TEXT_SIZE: f32 = 12.0;
+pub(crate) const RENAME_ICON_LINE_HEIGHT: f32 = 15.0;
+const RENAME_ICON_PAD_X: f32 = 4.0;
+const RENAME_ICON_PAD_Y: f32 = 2.0;
+pub(crate) const RENAME_ICON_MAX_LINES: usize = 3;
 const RENAME_CHROME_W: f32 = 16.0;
 const RENAME_WIDTH_SLACK: f32 = 4.0;
+const RENAME_ICON_WIDTH_SLACK: f32 = 1.0;
 
+#[cfg(test)]
 fn rename_char_width(ch: char) -> f32 {
-    let factor = match ch {
-        'i' | 'l' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.38,
-        'm' | 'w' | 'M' | 'W' => 1.0,
-        ' ' => 0.34,
-        c if c.is_ascii_uppercase() => 0.76,
-        c if c.is_ascii_digit() => 0.64,
-        c if c.is_ascii() => 0.64,
-        _ => 0.72,
+    rename_char_width_sized(ch, RENAME_TEXT_SIZE)
+}
+
+pub(crate) fn rename_char_width_sized(ch: char, text_size: f32) -> f32 {
+    const LOWER: [f32; 26] = [
+        0.509, 0.588, 0.462, 0.589, 0.523, 0.313, 0.589, 0.566, 0.242, 0.242, 0.497, 0.242, 0.861,
+        0.566, 0.586, 0.588, 0.589, 0.348, 0.424, 0.339, 0.566, 0.479, 0.723, 0.459, 0.484, 0.452,
+    ];
+    const UPPER: [f32; 26] = [
+        0.645, 0.573, 0.619, 0.701, 0.506, 0.488, 0.686, 0.710, 0.266, 0.357, 0.580, 0.471, 0.898,
+        0.748, 0.754, 0.560, 0.754, 0.598, 0.531, 0.524, 0.687, 0.621, 0.934, 0.590, 0.553, 0.570,
+    ];
+    let factor = if ch.is_ascii() {
+        match ch {
+            'a'..='z' => LOWER[ch as usize - 'a' as usize],
+            'A'..='Z' => UPPER[ch as usize - 'A' as usize],
+            '0'..='9' => 0.539,
+            ' ' => 0.274,
+            '!' => 0.284,
+            '"' => 0.392,
+            '#' => 0.591,
+            '$' => 0.539,
+            '%' => 0.818,
+            '&' => 0.800,
+            '\'' => 0.230,
+            '(' | ')' | '[' | ']' | '{' | '}' => 0.302,
+            '*' => 0.417,
+            '+' | '<' | '=' | '>' | '^' | '~' => 0.684,
+            ',' | '.' | ':' | ';' => 0.217,
+            '-' => 0.400,
+            '/' => 0.390,
+            '?' => 0.448,
+            '@' => 0.955,
+            '\\' => 0.379,
+            '_' => 0.415,
+            '`' => 0.268,
+            '|' => 0.239,
+            _ => 0.6,
+        }
+    } else if (ch as u32) >= 0x2E80 {
+        1.0
+    } else {
+        0.60
     };
-    factor * RENAME_TEXT_SIZE
+    factor * text_size
 }
 
 fn rename_text_window(
@@ -989,6 +1075,16 @@ fn rename_text_window(
     cursor: usize,
     selection: Option<(usize, usize)>,
     max_width: f32,
+) -> (String, usize, Option<(usize, usize)>, usize, usize) {
+    rename_text_window_sized(text, cursor, selection, max_width, RENAME_TEXT_SIZE)
+}
+
+pub(crate) fn rename_text_window_sized(
+    text: &str,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    max_width: f32,
+    text_size: f32,
 ) -> (String, usize, Option<(usize, usize)>, usize, usize) {
     let mut cursor = cursor.min(text.len());
     while cursor > 0 && !text.is_char_boundary(cursor) {
@@ -999,8 +1095,16 @@ fn rename_text_window(
     if total == 0 {
         return (String::new(), 0, None, 0, 0);
     }
-    let max_width = (max_width - RENAME_WIDTH_SLACK).max(24.0);
-    let widths: Vec<f32> = chars.iter().map(|(_, ch)| rename_char_width(*ch)).collect();
+    let slack = if text_size < RENAME_TEXT_SIZE {
+        RENAME_ICON_WIDTH_SLACK
+    } else {
+        RENAME_WIDTH_SLACK
+    };
+    let max_width = (max_width - slack).max(24.0);
+    let widths: Vec<f32> = chars
+        .iter()
+        .map(|(_, ch)| rename_char_width_sized(*ch, text_size))
+        .collect();
     let caret_w = 1.0;
     let total_width: f32 = widths.iter().sum::<f32>() + caret_w;
     let cursor_char = text[..cursor].chars().count();
@@ -1028,7 +1132,8 @@ fn rename_text_window(
         }
         (0, end)
     } else {
-        let left_budget = ((max_width - caret_w) * 0.45).max(0.0);
+        let budget = (max_width - caret_w).max(1.0);
+        let left_budget = budget * 0.45;
         let mut left_used = 0.0;
         let mut start = cursor_char;
         while start > 0 && left_used + widths[start - 1] <= left_budget {
@@ -1037,12 +1142,19 @@ fn rename_text_window(
         }
         let mut used = left_used;
         let mut end = cursor_char;
-        while end < total && used + widths[end] + caret_w <= max_width {
+        while end < total && used + widths[end] <= budget {
             used += widths[end];
             end += 1;
         }
         if end == cursor_char && end < total {
             end += 1;
+            used += widths[end - 1];
+        }
+        if end == total {
+            while start > 0 && used + widths[start - 1] <= budget {
+                start -= 1;
+                used += widths[start];
+            }
         }
         (start, end)
     };
@@ -1069,6 +1181,16 @@ fn rename_text_window(
 }
 
 pub(crate) fn rename_byte_at_x(text: &str, start_byte: usize, end_byte: usize, x: f32) -> usize {
+    rename_byte_at_x_sized(text, start_byte, end_byte, x, RENAME_TEXT_SIZE)
+}
+
+pub(crate) fn rename_byte_at_x_sized(
+    text: &str,
+    start_byte: usize,
+    end_byte: usize,
+    x: f32,
+    text_size: f32,
+) -> usize {
     let mut start = start_byte.min(text.len());
     while start > 0 && !text.is_char_boundary(start) {
         start -= 1;
@@ -1085,13 +1207,82 @@ pub(crate) fn rename_byte_at_x(text: &str, start_byte: usize, end_byte: usize, x
     }
     let mut used = 0.0;
     for (offset, ch) in text[start..end].char_indices() {
-        let width = rename_char_width(ch);
+        let width = rename_char_width_sized(ch, text_size);
         if x < used + width * 0.5 {
             return start + offset;
         }
         used += width;
     }
     end
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RenameLine {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub(crate) fn rename_layout(text: &str, max_width: f32, text_size: f32) -> Vec<RenameLine> {
+    let budget = (max_width - 1.0).max(24.0);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    let mut width = 0.0f32;
+    let mut last_break: Option<usize> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (_, ch) = chars[i];
+        let w = rename_char_width_sized(ch, text_size);
+        if i > line_start && width + w > budget {
+            let break_at = last_break
+                .filter(|&b| b > line_start && b <= i)
+                .unwrap_or(i);
+            let start_byte = chars[line_start].0;
+            let end_byte = chars.get(break_at).map_or(text.len(), |(byte, _)| *byte);
+            lines.push(RenameLine {
+                start: start_byte,
+                end: end_byte,
+            });
+            line_start = break_at;
+            i = break_at;
+            width = 0.0;
+            last_break = None;
+            continue;
+        }
+        width += w;
+        i += 1;
+        if ch == ' ' {
+            last_break = Some(i);
+        }
+        if i == chars.len() {
+            let start_byte = chars.get(line_start).map_or(text.len(), |(byte, _)| *byte);
+            lines.push(RenameLine {
+                start: start_byte,
+                end: text.len(),
+            });
+        }
+    }
+    if lines.is_empty() {
+        lines.push(RenameLine { start: 0, end: 0 });
+    }
+    lines
+}
+
+pub(crate) fn rename_line_for_cursor(lines: &[RenameLine], cursor: usize) -> usize {
+    lines
+        .iter()
+        .position(|line| cursor <= line.end)
+        .unwrap_or(lines.len().saturating_sub(1))
+}
+
+pub(crate) fn rename_first_visible_line(line_count: usize, cursor_line: usize) -> usize {
+    if line_count <= RENAME_ICON_MAX_LINES {
+        0
+    } else {
+        cursor_line
+            .saturating_sub(RENAME_ICON_MAX_LINES - 1)
+            .min(line_count - RENAME_ICON_MAX_LINES)
+    }
 }
 
 fn rename_box(
@@ -1101,14 +1292,22 @@ fn rename_box(
     full_width: bool,
     cx: &AppCx,
 ) -> Stateful<Div> {
+    if rename.multiline {
+        return rename_box_multiline(rename, p, available_width, cx);
+    }
     let measured = f32::from(rename.text_bounds.get().size.width);
     let content_width = if measured > 0.0 {
         measured
     } else {
         (available_width - RENAME_CHROME_W).max(24.0)
     };
-    let (visible, cursor, selection, start_byte, end_byte) =
-        rename_text_window(&rename.text, rename.cursor, rename.selection, content_width);
+    let (visible, cursor, selection, start_byte, end_byte) = rename_text_window_sized(
+        &rename.text,
+        rename.cursor,
+        rename.selection,
+        content_width,
+        rename.text_size,
+    );
     rename.view_start.set(start_byte);
     rename.view_end.set(end_byte);
     let bounds = rename.text_bounds.clone();
@@ -1136,7 +1335,116 @@ fn rename_box(
         .when(full_width, |el| el.w(px(available_width)).flex_none())
         .when(!full_width, |el| el.flex_1())
         .rounded(px(4.))
-        .text_sm()
+        .text_size(px(rename.text_size))
+        .text_color(rgb(p.text))
+        .bg(rgb(p.bg_input))
+        .border_1()
+        .border_color(rgb(p.accent))
+        .overflow_hidden()
+        .cursor_text()
+        .child(text_area)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|app, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                app.rename_mouse_down(event, cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
+            app.rename_mouse_drag(event, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|app, _, _, cx| app.rename_mouse_up(cx)),
+        )
+}
+
+fn icon_glyph_with_rename(glyph: f32, inner_h: f32, field_h: f32) -> f32 {
+    glyph.min((inner_h - field_h - 4.0).max(32.0))
+}
+
+fn rename_box_multiline(
+    rename: &RenameState,
+    p: Palette,
+    available_width: f32,
+    cx: &AppCx,
+) -> Stateful<Div> {
+    let content_width = (available_width - 2.0 * RENAME_ICON_PAD_X - 2.0).max(24.0);
+    let lines = rename_layout(&rename.text, content_width, rename.text_size);
+    let cursor = rename.cursor.min(rename.text.len());
+    let cursor_line = rename_line_for_cursor(&lines, cursor);
+    let first_line = rename_first_visible_line(lines.len(), cursor_line);
+    let last_line = (first_line + RENAME_ICON_MAX_LINES).min(lines.len());
+    rename
+        .view_start
+        .set(lines.get(first_line).map_or(0, |line| line.start));
+    rename.view_end.set(
+        lines
+            .get(last_line.saturating_sub(1))
+            .map_or(0, |line| line.end),
+    );
+    let bounds = rename.text_bounds.clone();
+    let probe = canvas(
+        move |bounds_rect, _, _| bounds.set(bounds_rect),
+        |_, _, _, _| {},
+    );
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(last_line - first_line);
+    for (offset, line) in lines[first_line..last_line].iter().enumerate() {
+        let line_ix = first_line + offset;
+        let slice = &rename.text[line.start..line.end];
+        let local_cursor = if line_ix == cursor_line {
+            Some(cursor.saturating_sub(line.start).min(slice.len()))
+        } else {
+            None
+        };
+        let local_selection = rename.selection.and_then(|(start, end)| {
+            let start = start.max(line.start);
+            let end = end.min(line.end);
+            if start < end {
+                Some((start - line.start, end - line.start))
+            } else {
+                None
+            }
+        });
+        rows.push(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .h(px(RENAME_ICON_LINE_HEIGHT))
+                .flex_none()
+                .overflow_hidden()
+                .children(text_with_cursor_opt(
+                    slice,
+                    local_cursor,
+                    local_selection,
+                    p,
+                ))
+                .into_any_element(),
+        );
+    }
+    let text_area = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .child(probe.absolute().top_0().left_0().size_full())
+        .children(rows);
+    div()
+        .id("rename-box")
+        .flex()
+        .flex_col()
+        .justify_center()
+        .min_h(px(RENAME_ICON_LINE_HEIGHT + 6.0))
+        .px(px(RENAME_ICON_PAD_X))
+        .py(px(RENAME_ICON_PAD_Y))
+        .w(px(available_width))
+        .flex_none()
+        .rounded(px(4.))
+        .text_size(px(rename.text_size))
+        .line_height(px(RENAME_ICON_LINE_HEIGHT))
         .text_color(rgb(p.text))
         .bg(rgb(p.bg_input))
         .border_1()
@@ -1757,13 +2065,10 @@ impl Render for RowView {
                     0.0
                 };
                 if amount.abs() > 0.01 {
-                    let handled = row
+                    let _ = row
                         .app
-                        .update(cx, |app, cx| app.scroll_horizontal(amount, cx))
-                        .unwrap_or(false);
-                    if handled {
-                        cx.stop_propagation();
-                    }
+                        .update(cx, |app, cx| app.scroll_horizontal(amount, cx));
+                    cx.stop_propagation();
                 }
             }))
             .on_hover(cx.listener(|row, hovered: &bool, _, cx| {
@@ -1882,7 +2187,7 @@ fn list_viewport_width(app: &FileManagerApp, window: &Window) -> f32 {
         0.0
     };
     (f32::from(window.viewport_size().width) - sidebar_width(app) - panes - SCROLLBAR_GUTTER)
-        .max(120.0)
+        .max(0.0)
 }
 
 fn row_view(
@@ -1941,7 +2246,7 @@ impl FileList {
             .child(self.header_cell(
                 app,
                 "Nombre",
-                SortKey::Name,
+                Some(SortKey::Name),
                 ColumnId::Name,
                 cols.name,
                 false,
@@ -1951,7 +2256,7 @@ impl FileList {
             inner = inner.child(self.header_cell(
                 app,
                 "Ubicación",
-                SortKey::Name,
+                None,
                 ColumnId::Location,
                 cols.location,
                 false,
@@ -1962,7 +2267,7 @@ impl FileList {
             .child(self.header_cell(
                 app,
                 "Fecha de modificación",
-                SortKey::Modified,
+                Some(SortKey::Modified),
                 ColumnId::Modified,
                 cols.modified,
                 false,
@@ -1971,7 +2276,7 @@ impl FileList {
             .child(self.header_cell(
                 app,
                 "Tipo",
-                SortKey::Type,
+                Some(SortKey::Type),
                 ColumnId::Kind,
                 cols.kind,
                 false,
@@ -1980,7 +2285,7 @@ impl FileList {
             .child(self.header_cell(
                 app,
                 "Tamaño",
-                SortKey::Size,
+                Some(SortKey::Size),
                 ColumnId::Size,
                 cols.size,
                 true,
@@ -2122,7 +2427,7 @@ impl FileList {
         &self,
         app: &FileManagerApp,
         label: &'static str,
-        key: SortKey,
+        key: Option<SortKey>,
         column: ColumnId,
         width: f32,
         right: bool,
@@ -2130,7 +2435,7 @@ impl FileList {
     ) -> Stateful<Div> {
         let p = app.palette;
         let tab = app.tab();
-        let active = tab.sort_key == key;
+        let active = key.is_some_and(|key| !tab.searching && tab.sort_key == key);
         let mut el = div()
             .id(SharedString::from(format!("hdr-{label}")))
             .relative()
@@ -2140,38 +2445,32 @@ impl FileList {
             .h_full()
             .w(px(width))
             .flex_none()
-            .px(px(6.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(p.bg_row_hover)))
-            .active(|s| s.bg(rgb(p.bg_button_pressed)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    let _ = this.app.update(cx, |app, cx| app.sort_by(key, cx));
-                }),
-            );
+            .px(px(6.));
+        if let Some(key) = key {
+            el = el
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.bg_row_hover)))
+                .active(|s| s.bg(rgb(p.bg_button_pressed)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        let _ = this.app.update(cx, |app, cx| app.sort_by(key, cx));
+                    }),
+                );
+        }
         if right {
             el = el.justify_end();
         }
         if active {
-            el = el.child(
-                div()
-                    .absolute()
-                    .top(px(1.))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(icon(
-                        if tab.sort_asc {
-                            "chevron_up"
-                        } else {
-                            "chevron_down"
-                        },
-                        10.,
-                        p.text_secondary,
-                    )),
-            );
+            el = el.child(icon(
+                if tab.sort_asc {
+                    "chevron_up"
+                } else {
+                    "chevron_down"
+                },
+                10.,
+                p.text_secondary,
+            ));
         }
         el = el.child(div().truncate().child(label));
         let separator = div()
@@ -2224,10 +2523,12 @@ impl Render for FileList {
             let loading = tab.loading || tab.search_loading;
             let error = tab.error.clone();
             let empty = len == 0 && !loading && error.is_none();
-            let empty_text = if tab.filter.is_empty() {
-                "Esta carpeta está vacía."
-            } else {
+            let empty_text = if !tab.filter.is_empty() {
                 "No hay resultados."
+            } else if tab.path.starts_with(places::trash_dir()) {
+                "La Papelera de reciclaje está vacía."
+            } else {
+                "Esta carpeta está vacía."
             };
             let width = list_viewport_width(app, window);
             let columns = app.columns_for(view_mode, width).max(1);
@@ -2251,9 +2552,25 @@ impl Render for FileList {
             len
         };
         let key = (total_rows, row_h.to_bits());
-        if app.tab().list_key.get() != Some(key) {
+        let previous_key = app.tab().list_key.get();
+        if previous_key != Some(key) {
+            let previous_offset =
+                (-f32::from(app.tab().list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+            let old_row_h = previous_key
+                .map(|(_, bits)| f32::from_bits(bits))
+                .unwrap_or(row_h);
             list_state.reset_with_uniform_height(total_rows, px(row_h));
             app.tab().list_key.set(Some(key));
+            if previous_offset > 0.0
+                && old_row_h > 0.0
+                && app.tab().restore_scroll.get().is_none()
+                && app.tab().pending_reveal.get().is_none()
+            {
+                let top_row = (previous_offset / old_row_h).floor();
+                app.tab()
+                    .restore_scroll
+                    .set(Some((top_row * row_h).max(0.0)));
+            }
         }
         if let Some(offset) = app.tab().restore_scroll.take() {
             let offset = offset.max(0.0);
@@ -2716,8 +3033,19 @@ impl Render for ScrollbarView {
             } else {
                 0.0
             };
-            let viewport_h =
-                (f32::from(window.viewport_size().height) - CHROME_H - header).max(32.0);
+            let measured_h = f32::from(list_state.viewport_bounds().size.height);
+            let hbar = if view_mode == ViewMode::Details
+                && effective_columns(app, width).total > width + 0.5
+            {
+                HSCROLLBAR_H
+            } else {
+                0.0
+            };
+            let viewport_h = if measured_h > 0.0 {
+                measured_h
+            } else {
+                (f32::from(window.viewport_size().height) - CHROME_H - header - hbar).max(32.0)
+            };
             let list_top = TITLEBAR_H + ADDRESSBAR_H + header;
             let offset = -f32::from(list_state.scroll_px_offset_for_scrollbar().y);
             let max_offset = if f32::from(list_state.viewport_bounds().size.height) > 0.0 {
@@ -3068,7 +3396,25 @@ impl FileManagerApp {
         let name = cache.name.clone();
         let inner_w = (cell_w - ICON_CELL_GAP_X).max(0.0);
         let inner_h = (cell_h - ICON_CELL_GAP_Y).max(0.0);
+        let rename_field_h = if renaming {
+            let content_width = ((inner_w - 2.0) - 2.0 * RENAME_ICON_PAD_X - 2.0).max(24.0);
+            self.rename
+                .as_ref()
+                .map(|rename| {
+                    let lines = rename_layout(&rename.text, content_width, rename.text_size);
+                    let visible = lines.len().clamp(1, RENAME_ICON_MAX_LINES) as f32;
+                    visible * RENAME_ICON_LINE_HEIGHT + 2.0 * RENAME_ICON_PAD_Y + 2.0
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let glyph = self.icon_size_for(tab.view_mode);
+        let glyph = if renaming {
+            icon_glyph_with_rename(glyph, inner_h, rename_field_h)
+        } else {
+            glyph
+        };
         let icon_element = file_thumb(entry, glyph, &self.thumbs, self.settings.previews)
             .unwrap_or_else(|| file_icon_sized(entry, p, glyph, app));
         let sel_bg = if focused {
@@ -3116,7 +3462,7 @@ impl FileManagerApp {
                 el.child(rename_box(
                     self.rename.as_ref().unwrap(),
                     p,
-                    cell_w - 2.0,
+                    (inner_w - 2.0).max(24.0),
                     true,
                     cx,
                 ))
@@ -3510,9 +3856,9 @@ impl FileManagerApp {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
+                cx.listener(|app, _, window, cx| {
                     cx.stop_propagation();
-                    app.toggle_tab_panel(cx);
+                    app.toggle_tab_panel(f32::from(window.viewport_size().height), cx);
                 }),
             )
             .child(icon("chevron_down", 14., p.icon));
@@ -3895,32 +4241,51 @@ impl FileManagerApp {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
+                cx.listener(|app, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    app.begin_path_edit(cx);
+                    app.path_edit_mouse_down(event, cx);
                 }),
             );
         if editing {
-            let text = self
-                .path_edit
-                .as_ref()
-                .map(|edit| edit.text.clone())
-                .unwrap_or_default();
-            address = address.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_sm()
-                    .children(text_with_cursor(
-                        &text,
-                        self.path_edit_cursor(),
-                        self.path_edit_selection(),
-                        p,
-                    )),
-            );
+            let edit = self.path_edit.as_ref();
+            let text = edit.map(|edit| edit.text.clone()).unwrap_or_default();
+            let cursor = edit.map(|edit| edit.cursor).unwrap_or(0);
+            let selection = edit.and_then(|edit| edit.selection);
+            let measured = edit
+                .map(|edit| f32::from(edit.text_bounds.get().size.width))
+                .unwrap_or(0.0);
+            let max_width = if measured > 0.0 {
+                measured
+            } else {
+                (crumbs_avail - 24.0).max(24.0)
+            };
+            let (visible, cursor, selection, start_byte, end_byte) =
+                rename_text_window(&text, cursor, selection, max_width);
+            if let Some(edit) = edit {
+                edit.view_start.set(start_byte);
+                edit.view_end.set(end_byte);
+            }
+            let bounds = edit.map(|edit| edit.text_bounds.clone());
+            let mut text_area = div()
+                .relative()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .text_sm()
+                .children(text_with_cursor(&visible, cursor, selection, p));
+            if let Some(bounds) = bounds {
+                text_area = text_area.child(
+                    canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                );
+            }
+            address = address.child(text_area);
         } else {
             address = address.child(
                 div()
@@ -4175,6 +4540,7 @@ impl FileManagerApp {
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
         let menu_cell = cell.clone();
+        let click_cell = cell.clone();
         div()
             .id("search-box")
             .relative()
@@ -4196,8 +4562,11 @@ impl FileManagerApp {
             .child(bounds_probe(probe_cell))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
+                cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                    let bounds = click_cell.get();
+                    let x = f32::from(event.position.x) - f32::from(bounds.origin.x) - 8.0;
                     app.begin_search(cx);
+                    app.set_search_cursor_from_click(x, search_chars, active, cx);
                 }),
             )
             .when(active, |el| {
@@ -4861,15 +5230,14 @@ impl FileManagerApp {
                 }
             );
             let files = format!(
-                "{} {}: {} ({})",
+                "{} {}: {}",
                 summary.files,
                 if summary.files == 1 {
                     "archivo"
                 } else {
                     "archivos"
                 },
-                fs::format_size(summary.total_bytes),
-                fs::format_size_grouped(summary.total_bytes)
+                format_size_pair(summary.total_bytes)
             );
             match summary.free_bytes {
                 Some(free) => format!(
@@ -4882,11 +5250,7 @@ impl FileManagerApp {
             let name = summary.selected_name.clone().unwrap_or_default();
             let kind = summary.selected_kind.clone().unwrap_or_default();
             let base = match summary.selected_size {
-                Some(size) => format!(
-                    "«{name}»  |  {} ({})  |  {kind}",
-                    fs::format_size(size),
-                    fs::format_size_grouped(size)
-                ),
+                Some(size) => format!("«{name}»  |  {}  |  {kind}", format_size_pair(size)),
                 None => format!("«{name}»  |  —  |  {kind}"),
             };
             let trash_detail = self.tab().visible.iter().find_map(|&ix| {
@@ -4913,10 +5277,9 @@ impl FileManagerApp {
             }
         } else {
             format!(
-                "{} elementos seleccionados: {} ({})",
+                "{} elementos seleccionados: {}",
                 summary.selected_count,
-                fs::format_size(summary.selected_bytes),
-                fs::format_size_grouped(summary.selected_bytes)
+                format_size_pair(summary.selected_bytes)
             )
         };
         let view_mode = self.tab().view_mode;
@@ -5100,13 +5463,7 @@ impl FileManagerApp {
         } else {
             props
                 .size
-                .map(|bytes| {
-                    format!(
-                        "{} ({})",
-                        format_size_es(bytes),
-                        fs::format_size_grouped(bytes)
-                    )
-                })
+                .map(format_size_es_pair)
                 .unwrap_or_else(|| "—".to_string())
         };
         let modified = props
@@ -6090,6 +6447,11 @@ impl FileManagerApp {
                 .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
                 .when(!highlighted, |el| el.hover(|s| s.bg(rgb(p.bg_menu_hover))))
                 .active(|s| s.bg(rgb(p.bg_menu_pressed)))
+                .on_hover(cx.listener(move |app, hovered: &bool, window, cx| {
+                    if *hovered {
+                        app.set_tab_panel_hover(pos, f32::from(window.viewport_size().height), cx);
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |app, _, _, cx| {
@@ -6370,9 +6732,10 @@ impl FileManagerApp {
         let backdrop = div()
             .id("tab-panel-backdrop")
             .absolute()
-            .top_0()
+            .top(px(TITLEBAR_H))
             .left_0()
-            .size_full()
+            .right_0()
+            .bottom_0()
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
@@ -6446,16 +6809,16 @@ impl FileManagerApp {
                     .h(px(56.))
                     .my(px(2.))
                     .px(px(4.));
-                for action in quick_actions_for_menu(menu) {
-                    let Some((icon_name, label)) = quick_action_meta(&action) else {
+                for (ix, item) in menu.items.iter().enumerate() {
+                    if !is_quick_action(&item.action) {
+                        continue;
+                    }
+                    let Some((icon_name, label)) = quick_action_meta(&item.action) else {
                         continue;
                     };
-                    let item = menu
-                        .items
-                        .iter()
-                        .find(|it| same_action(&it.action, &action));
-                    let enabled = item.map(|it| it.enabled).unwrap_or(false);
-                    let act = item.map(|it| it.action.clone());
+                    let enabled = item.enabled;
+                    let act = Some(item.action.clone());
+                    let quick_highlighted = menu.highlight == Some(ix) && enabled;
                     let mut btn = div()
                         .id(SharedString::from(format!("quick-{label}")))
                         .flex()
@@ -6467,6 +6830,7 @@ impl FileManagerApp {
                         .h(px(56.))
                         .flex_none()
                         .rounded(px(4.))
+                        .when(quick_highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
                         .text_color(rgb(if enabled { p.text } else { p.text_disabled }))
                         .child(icon(
                             icon_name,
@@ -6541,6 +6905,15 @@ impl FileManagerApp {
                     .rounded(px(4.))
                     .when(highlighted, |el| el.bg(rgb(p.bg_menu_hover)))
                     .text_color(rgb(if enabled { p.text } else { p.text_disabled }));
+                if mi == 0 {
+                    row = row.on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                        if *hovered {
+                            this.menu_hover(ix, Some(anchor), cx);
+                        } else {
+                            this.menu_unhover(ix, cx);
+                        }
+                    }));
+                }
                 if enabled {
                     row = row
                         .cursor_pointer()
@@ -6549,27 +6922,12 @@ impl FileManagerApp {
                         row = row.hover(|s| s.bg(rgb(p.bg_menu_hover)));
                     }
                     if mi == 0 {
-                        row =
-                            row.on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                                if *hovered {
-                                    this.menu_hover(ix, Some(anchor), cx);
-                                } else {
-                                    this.menu_unhover(ix, cx);
-                                }
-                            }));
                         if has_submenu {
                             row = row.on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    let open = this.menus.len() > 1
-                                        && this.menus.last().and_then(|menu| menu.parent_ix)
-                                            == Some(ix);
-                                    if open {
-                                        this.close_submenu(cx);
-                                    } else {
-                                        this.open_submenu(ix, anchor, cx);
-                                    }
+                                    this.open_submenu(ix, anchor, cx);
                                 }),
                             );
                         } else {
@@ -7357,6 +7715,14 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn rename_char_width_matches_selawik_metrics() {
+        let width: f32 = "archivo_001.txt".chars().map(rename_char_width).sum();
+        assert!(width > 88.0 && width < 96.0, "width={width}");
+        let (visible, _, _, _, _) = rename_text_window("archivo_001.txt", 9, Some((0, 9)), 116.0);
+        assert_eq!(visible, "archivo_001.txt");
+    }
+
+    #[::core::prelude::v1::test]
     fn rename_text_window_keeps_caret_and_tail_visible() {
         let text = "nombre_de_archivo_muy_largo.txt";
         let width = 90.0;
@@ -7394,6 +7760,81 @@ mod tests {
         assert_eq!(cursor, 2);
         assert_eq!(selection, Some((1, 3)));
         assert_eq!((start, end), (0, 4));
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_text_window_fills_width_near_end() {
+        let text = "nombre_de_archivo_muy_largo.txt";
+        let width = 90.0;
+        for back in 1..=4 {
+            let cursor = text
+                .char_indices()
+                .nth(text.chars().count() - back)
+                .unwrap()
+                .0;
+            let (visible, _, _, start, end) = rename_text_window(text, cursor, None, width);
+            assert_eq!(end, text.len());
+            assert_eq!(&text[start..end], visible);
+            let visible_width: f32 = visible.chars().map(rename_char_width).sum();
+            assert!(
+                visible_width >= width - 16.0,
+                "back={back} width={visible_width} visible={visible}"
+            );
+            assert!(visible_width + 1.0 <= width);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_layout_wraps_long_names_by_words_and_chars() {
+        let lines = rename_layout("Nueva carpeta (2)", 81.69, RENAME_ICON_TEXT_SIZE);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start, 0);
+        assert_eq!(lines[0].end, 14);
+        assert_eq!(lines[1].start, 14);
+        assert_eq!(lines[1].end, 17);
+        let width_of = |line: &RenameLine| -> f32 {
+            "Nueva carpeta (2)"[line.start..line.end]
+                .chars()
+                .map(|ch| rename_char_width_sized(ch, RENAME_ICON_TEXT_SIZE))
+                .sum()
+        };
+        for line in &lines {
+            assert!(width_of(line) <= 81.69);
+        }
+        let long = "nombre_de_archivo_muy_largo_sin_espacios_para_probar_el_corte";
+        let wrapped = rename_layout(long, 81.69, RENAME_ICON_TEXT_SIZE);
+        assert!(wrapped.len() >= 4);
+        assert_eq!(wrapped.first().unwrap().start, 0);
+        assert_eq!(wrapped.last().unwrap().end, long.len());
+        for pair in wrapped.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        for line in &wrapped {
+            let line_width: f32 = long[line.start..line.end]
+                .chars()
+                .map(|ch| rename_char_width_sized(ch, RENAME_ICON_TEXT_SIZE))
+                .sum();
+            assert!(line_width <= 81.69, "line width={line_width}");
+        }
+        let empty = rename_layout("", 81.69, RENAME_ICON_TEXT_SIZE);
+        assert_eq!(empty.len(), 1);
+        assert_eq!((empty[0].start, empty[0].end), (0, 0));
+        let short = rename_layout("hola", 200.0, RENAME_ICON_TEXT_SIZE);
+        assert_eq!(short.len(), 1);
+        assert_eq!((short[0].start, short[0].end), (0, 4));
+    }
+
+    #[::core::prelude::v1::test]
+    fn icon_glyph_shrinks_so_rename_box_stays_inside_cell() {
+        let glyph = 85.69;
+        let inner_h = glyph + 36.0;
+        for lines in 1..=RENAME_ICON_MAX_LINES {
+            let field_h = lines as f32 * RENAME_ICON_LINE_HEIGHT + 2.0 * RENAME_ICON_PAD_Y + 2.0;
+            let fitted = icon_glyph_with_rename(glyph, inner_h, field_h);
+            assert!(fitted >= 32.0);
+            assert!(fitted + field_h + 4.0 <= inner_h + 0.01);
+        }
+        assert_eq!(icon_glyph_with_rename(glyph, inner_h, 21.0), glyph);
     }
 
     #[::core::prelude::v1::test]

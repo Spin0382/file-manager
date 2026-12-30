@@ -4,17 +4,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn occupied(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn create_new_file(path: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(content)
+}
+
+fn free_fallback(dir: &Path, formatter: impl Fn(&str) -> String) -> String {
+    let pid = std::process::id();
+    let mut tag = pid.to_string();
+    let mut extra = 1;
+    loop {
+        let candidate = formatter(&tag);
+        if !occupied(&dir.join(&candidate)) {
+            return candidate;
+        }
+        tag = format!("{pid}-{extra}");
+        extra += 1;
+    }
+}
+
 pub fn unique_name(dir: &Path, base: &str) -> String {
-    if !dir.join(base).exists() {
+    if !occupied(&dir.join(base)) {
         return base.to_string();
     }
     for n in 2..10_000 {
         let candidate = format!("{base} ({n})");
-        if !dir.join(&candidate).exists() {
+        if !occupied(&dir.join(&candidate)) {
             return candidate;
         }
     }
-    format!("{base} ({})", std::process::id())
+    free_fallback(dir, |tag| format!("{base} ({tag})"))
 }
 
 fn split_unique_extension(base: &str) -> Option<(&str, &str)> {
@@ -35,7 +62,7 @@ fn split_unique_extension(base: &str) -> Option<(&str, &str)> {
 }
 
 pub fn unique_name_ext(dir: &Path, base: &str) -> String {
-    if !dir.join(base).exists() {
+    if !occupied(&dir.join(base)) {
         return base.to_string();
     }
     for n in 2..10_000 {
@@ -43,33 +70,34 @@ pub fn unique_name_ext(dir: &Path, base: &str) -> String {
             Some((stem, ext)) => format!("{stem} ({n}).{ext}"),
             None => format!("{base} ({n})"),
         };
-        if !dir.join(&candidate).exists() {
+        if !occupied(&dir.join(&candidate)) {
             return candidate;
         }
     }
-    format!("{base} ({})", std::process::id())
+    free_fallback(dir, |tag| match split_unique_extension(base) {
+        Some((stem, ext)) => format!("{stem} ({tag}).{ext}"),
+        None => format!("{base} ({tag})"),
+    })
 }
 
 pub fn unique_file_name(dir: &Path, name: &str, is_dir: bool) -> String {
-    let make = |n: u32| -> String {
+    let make = |tag: &str| -> String {
         if is_dir {
-            format!("{name} ({n})")
+            format!("{name} ({tag})")
         } else {
-            let path = Path::new(name);
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-            match path.extension().and_then(|s| s.to_str()) {
-                Some(ext) => format!("{stem} ({n}).{ext}"),
-                None => format!("{stem} ({n})"),
+            match split_unique_extension(name) {
+                Some((stem, ext)) => format!("{stem} ({tag}).{ext}"),
+                None => format!("{name} ({tag})"),
             }
         }
     };
     for n in 2..10_000 {
-        let candidate = make(n);
-        if !dir.join(&candidate).exists() {
+        let candidate = make(&n.to_string());
+        if !occupied(&dir.join(&candidate)) {
             return candidate;
         }
     }
-    format!("{name} ({})", std::process::id())
+    free_fallback(dir, make)
 }
 
 pub fn copy_name(dir: &Path, name: &str, is_dir: bool) -> String {
@@ -77,25 +105,23 @@ pub fn copy_name(dir: &Path, name: &str, is_dir: bool) -> String {
         if is_dir {
             format!("{name} - Copia{suffix}")
         } else {
-            let path = Path::new(name);
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-            match path.extension().and_then(|s| s.to_str()) {
-                Some(ext) => format!("{stem} - Copia{suffix}.{ext}"),
-                None => format!("{stem} - Copia{suffix}"),
+            match split_unique_extension(name) {
+                Some((stem, ext)) => format!("{stem} - Copia{suffix}.{ext}"),
+                None => format!("{name} - Copia{suffix}"),
             }
         }
     };
     let first = make("");
-    if !dir.join(&first).exists() {
+    if !occupied(&dir.join(&first)) {
         return first;
     }
     for n in 2..10_000 {
         let candidate = make(&format!(" ({n})"));
-        if !dir.join(&candidate).exists() {
+        if !occupied(&dir.join(&candidate)) {
             return candidate;
         }
     }
-    first
+    free_fallback(dir, |tag| make(&format!(" ({tag})")))
 }
 
 pub fn new_folder(dir: &Path) -> Result<PathBuf, String> {
@@ -108,28 +134,28 @@ pub fn new_folder(dir: &Path) -> Result<PathBuf, String> {
 pub fn new_text_file(dir: &Path) -> Result<PathBuf, String> {
     let name = unique_name_ext(dir, "Nuevo documento de texto.txt");
     let path = dir.join(name);
-    fs::write(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
+    create_new_file(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
     Ok(path)
 }
 
 pub fn new_csv_file(dir: &Path) -> Result<PathBuf, String> {
     let name = unique_name_ext(dir, "Nuevo documento CSV.csv");
     let path = dir.join(name);
-    fs::write(&path, b"").map_err(|e| format!("No se pudo crear la hoja de cálculo: {e}"))?;
+    create_new_file(&path, b"").map_err(|e| format!("No se pudo crear la hoja de cálculo: {e}"))?;
     Ok(path)
 }
 
 pub fn new_markdown_file(dir: &Path) -> Result<PathBuf, String> {
     let name = unique_name_ext(dir, "Nuevo documento Markdown.md");
     let path = dir.join(name);
-    fs::write(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
+    create_new_file(&path, b"").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
     Ok(path)
 }
 
 pub fn new_json_file(dir: &Path) -> Result<PathBuf, String> {
     let name = unique_name_ext(dir, "Nuevo documento JSON.json");
     let path = dir.join(name);
-    fs::write(&path, b"{}\n").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
+    create_new_file(&path, b"{}\n").map_err(|e| format!("No se pudo crear el documento: {e}"))?;
     Ok(path)
 }
 
@@ -139,7 +165,8 @@ pub fn new_zip_file(dir: &Path) -> Result<PathBuf, String> {
     let empty_zip: [u8; 22] = [
         0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    fs::write(&path, empty_zip).map_err(|e| format!("No se pudo crear el archivo ZIP: {e}"))?;
+    create_new_file(&path, &empty_zip)
+        .map_err(|e| format!("No se pudo crear el archivo ZIP: {e}"))?;
     Ok(path)
 }
 
@@ -149,9 +176,10 @@ pub fn new_shortcut(dir: &Path) -> Result<PathBuf, String> {
     let home = crate::places::home_dir();
     let content = format!(
         "[Desktop Entry]\nType=Link\nName=Nuevo acceso directo\nURL=file://{}\nIcon=folder\n",
-        home.display()
+        percent_encode(&home.to_string_lossy())
     );
-    fs::write(&path, content).map_err(|e| format!("No se pudo crear el acceso directo: {e}"))?;
+    create_new_file(&path, content.as_bytes())
+        .map_err(|e| format!("No se pudo crear el acceso directo: {e}"))?;
     Ok(path)
 }
 
@@ -209,11 +237,24 @@ pub fn empty_trash_dir(trash_files: &Path) -> Result<(), String> {
         return Err("Ruta de papelera no válida".into());
     };
     let mut errors = Vec::new();
-    for dir in [trash_files.to_path_buf(), trash_root.join("info")] {
-        let Ok(reader) = fs::read_dir(&dir) else {
-            continue;
-        };
+    let mut failed = HashSet::new();
+    if let Ok(reader) = fs::read_dir(trash_files) {
         for item in reader.flatten() {
+            if let Err(error) = remove_path(&item.path()) {
+                failed.insert(item.file_name());
+                errors.push(error);
+            }
+        }
+    }
+    if let Ok(reader) = fs::read_dir(trash_root.join("info")) {
+        for item in reader.flatten() {
+            if item
+                .path()
+                .file_stem()
+                .is_some_and(|stem| failed.contains(stem))
+            {
+                continue;
+            }
             if let Err(error) = remove_path(&item.path()) {
                 errors.push(error);
             }
@@ -227,8 +268,7 @@ pub fn empty_trash_dir(trash_files: &Path) -> Result<(), String> {
 }
 
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let new_name = new_name.trim();
-    if new_name.is_empty() {
+    if new_name.trim().is_empty() {
         return Err("El nombre no puede estar vacío".into());
     }
     if new_name.contains('/')
@@ -245,7 +285,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    if target.exists() {
+    if occupied(&target) {
         return Err(format!("Ya existe un elemento llamado «{new_name}»"));
     }
     fs::rename(path, &target).map_err(|e| format!("No se pudo renombrar: {e}"))?;
@@ -281,6 +321,11 @@ fn set_times(path: &Path, meta: &fs::Metadata) {
 pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
     if meta.is_dir() {
+        if let Ok(existing) = fs::symlink_metadata(dst)
+            && !existing.is_dir()
+        {
+            return Err(format!("Ya existe un elemento en {}", dst.display()));
+        }
         fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         for entry in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -290,9 +335,15 @@ pub fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         set_times(dst, &meta);
         Ok(())
     } else if meta.file_type().is_symlink() {
+        if occupied(dst) {
+            return Err(format!("Ya existe un elemento en {}", dst.display()));
+        }
         let target = fs::read_link(src).map_err(|e| format!("{}: {e}", src.display()))?;
         std::os::unix::fs::symlink(&target, dst).map_err(|e| format!("{}: {e}", dst.display()))
     } else if meta.file_type().is_file() {
+        if occupied(dst) {
+            return Err(format!("Ya existe un elemento en {}", dst.display()));
+        }
         fs::copy(src, dst).map_err(|e| format!("{}: {e}", src.display()))?;
         let _ = fs::set_permissions(dst, meta.permissions());
         set_times(dst, &meta);
@@ -357,6 +408,124 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+}
+
+fn same_entry(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(am), Ok(bm)) => am.dev() == bm.dev() && am.ino() == bm.ino(),
+        _ => false,
+    }
+}
+
+fn dest_inside_source(src: &Path, dest_dir: &Path) -> bool {
+    let src_real = canonical_or_lexical(src);
+    let dest_real = canonical_or_lexical(dest_dir);
+    dest_real.starts_with(&src_real)
+}
+
+fn temporary_sibling(target: &Path, suffix: &str) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archivo".to_string());
+    let pid = std::process::id();
+    let mut extra = 0;
+    loop {
+        let tag = if extra == 0 {
+            format!(".{name}.fm-{suffix}-{pid}")
+        } else {
+            format!(".{name}.fm-{suffix}-{pid}-{extra}")
+        };
+        let candidate = parent.join(tag);
+        if !occupied(&candidate) {
+            return candidate;
+        }
+        extra += 1;
+    }
+}
+
+fn copy_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if src_meta.is_dir()
+        && let Ok(dst_meta) = fs::symlink_metadata(dst)
+        && dst_meta.is_dir()
+    {
+        fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        for entry in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_replace(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        let _ = fs::set_permissions(dst, src_meta.permissions());
+        set_times(dst, &src_meta);
+        return Ok(());
+    }
+    let tmp = temporary_sibling(dst, "tmp");
+    if let Err(error) = copy_recursive(src, &tmp) {
+        let _ = remove_path(&tmp);
+        return Err(error);
+    }
+    if occupied(dst) {
+        let backup = temporary_sibling(dst, "bak");
+        if let Err(error) = fs::rename(dst, &backup) {
+            let _ = remove_path(&tmp);
+            return Err(format!("{}: {error}", dst.display()));
+        }
+        match fs::rename(&tmp, dst) {
+            Ok(()) => {
+                let _ = remove_path(&backup);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::rename(&backup, dst);
+                let _ = remove_path(&tmp);
+                Err(format!("{}: {error}", dst.display()))
+            }
+        }
+    } else {
+        match fs::rename(&tmp, dst) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = remove_path(&tmp);
+                Err(format!("{}: {error}", dst.display()))
+            }
+        }
+    }
+}
+
+fn move_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta = fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if src_meta.is_dir()
+        && let Ok(dst_meta) = fs::symlink_metadata(dst)
+        && dst_meta.is_dir()
+    {
+        fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        for entry in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            move_replace(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        fs::remove_dir(src).map_err(|e| format!("{}: {e}", src.display()))
+    } else if occupied(dst) {
+        let backup = temporary_sibling(dst, "bak");
+        fs::rename(dst, &backup).map_err(|e| format!("{}: {e}", dst.display()))?;
+        match move_path(src, dst) {
+            Ok(()) => {
+                let _ = remove_path(&backup);
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::rename(&backup, dst);
+                Err(error)
+            }
+        }
+    } else {
+        move_path(src, dst)
+    }
+}
+
 pub fn copy_into_with_policy(
     sources: &[PathBuf],
     dest_dir: &Path,
@@ -365,6 +534,7 @@ pub fn copy_into_with_policy(
 ) -> CopyReport {
     let mut report = CopyReport::default();
     let dest_dir = normalize_lexical(dest_dir);
+    let dest_canon = canonical_or_lexical(&dest_dir);
     for src in sources {
         let Ok(meta) = fs::symlink_metadata(src) else {
             report
@@ -373,7 +543,7 @@ pub fn copy_into_with_policy(
             continue;
         };
         let src_norm = normalize_lexical(src);
-        if dest_dir.starts_with(&src_norm) {
+        if meta.is_dir() && dest_inside_source(src, &dest_dir) {
             report
                 .errors
                 .push("No se puede copiar una carpeta dentro de sí misma".into());
@@ -386,25 +556,27 @@ pub fn copy_into_with_policy(
             .to_string();
         let is_dir = meta.is_dir();
         let mut target = dest_dir.join(&name);
-        let same_path = target == src_norm;
-        if cut && (same_path || src_norm.parent() == Some(dest_dir.as_path())) {
+        let same_path = target == src_norm || same_entry(src, &target);
+        let same_parent = src_norm.parent() == Some(dest_dir.as_path())
+            || src
+                .parent()
+                .is_some_and(|parent| canonical_or_lexical(parent) == dest_canon);
+        if cut && (same_path || same_parent) {
             report.skipped += 1;
             continue;
         }
+        let mut replace = false;
         if same_path {
             let new_name = copy_name(&dest_dir, &name, is_dir);
             target = dest_dir.join(new_name);
-        } else if target.exists() {
+        } else if occupied(&target) {
             match policy {
                 ConflictPolicy::Skip => {
                     report.skipped += 1;
                     continue;
                 }
                 ConflictPolicy::Replace => {
-                    if let Err(error) = remove_path(&target) {
-                        report.errors.push(error);
-                        continue;
-                    }
+                    replace = true;
                 }
                 ConflictPolicy::KeepBoth => {
                     let new_name = if cut {
@@ -417,7 +589,13 @@ pub fn copy_into_with_policy(
             }
         }
         let result = if cut {
-            move_path(src, &target)
+            if replace {
+                move_replace(src, &target)
+            } else {
+                move_path(src, &target)
+            }
+        } else if replace {
+            copy_replace(src, &target)
         } else {
             copy_recursive(src, &target)
         };
@@ -491,7 +669,12 @@ fn parse_trashinfo(content: &str) -> Option<(PathBuf, String)> {
             continue;
         }
         if let Some(value) = line.strip_prefix("Path=") {
-            path = Some(PathBuf::from(percent_decode(value)));
+            let decoded = PathBuf::from(percent_decode(value));
+            path = Some(if decoded.is_absolute() {
+                decoded
+            } else {
+                crate::places::home_dir().join(decoded)
+            });
         } else if let Some(value) = line.strip_prefix("DeletionDate=") {
             date = value.to_string();
         }
@@ -593,9 +776,9 @@ pub fn manual_trash_in(trash_files: &Path, path: &Path) -> Result<PathBuf, Strin
     Ok(trashed)
 }
 
-pub fn trash(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+pub fn trash(paths: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return (Vec::new(), Vec::new());
     }
     let trash_files = crate::places::trash_dir();
     match Command::new("gio")
@@ -605,22 +788,24 @@ pub fn trash(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
         .args(paths)
         .output()
     {
-        Ok(output) if output.status.success() => {
+        Ok(output) => {
             let mut pairs = Vec::new();
             for path in paths {
                 if let Some(trashed) = find_trashed_in(&trash_files, path) {
                     pairs.push((path.clone(), trashed));
                 }
             }
-            Ok(pairs)
-        }
-        Ok(output) => {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if detail.is_empty() {
-                Err("No se pudo mover a la papelera".into())
+            let errors = if output.status.success() {
+                Vec::new()
             } else {
-                Err(format!("No se pudo mover a la papelera: {detail}"))
-            }
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if detail.is_empty() {
+                    vec!["No se pudo mover a la papelera".to_string()]
+                } else {
+                    vec![format!("No se pudo mover a la papelera: {detail}")]
+                }
+            };
+            (pairs, errors)
         }
         Err(_) => {
             let mut pairs = Vec::new();
@@ -631,11 +816,7 @@ pub fn trash(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
                     Err(error) => errors.push(error),
                 }
             }
-            if errors.is_empty() {
-                Ok(pairs)
-            } else {
-                Err(errors.join("; "))
-            }
+            (pairs, errors)
         }
     }
 }
@@ -684,16 +865,22 @@ pub fn remove_from_trash(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn restore_trash_pairs(pairs: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Vec<String>) {
+pub fn restore_trash_pairs(
+    pairs: &[(PathBuf, PathBuf)],
+) -> (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>, Vec<String>) {
     let mut restored = Vec::new();
+    let mut failed = Vec::new();
     let mut errors = Vec::new();
-    for (_, trashed) in pairs {
+    for (original, trashed) in pairs {
         match restore_from_trash(trashed) {
-            Ok(original) => restored.push(original),
-            Err(error) => errors.push(error),
+            Ok(path) => restored.push(path),
+            Err(error) => {
+                failed.push((original.clone(), trashed.clone()));
+                errors.push(error);
+            }
         }
     }
-    (restored, errors)
+    (restored, failed, errors)
 }
 
 pub fn undo_rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -706,36 +893,55 @@ pub fn undo_rename(from: &Path, to: &Path) -> Result<(), String> {
     move_path(to, from)
 }
 
-pub fn undo_move(pairs: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Vec<String>) {
+pub fn undo_move(
+    pairs: &[(PathBuf, PathBuf)],
+) -> (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>, Vec<String>) {
     let mut restored = Vec::new();
+    let mut failed = Vec::new();
     let mut errors = Vec::new();
     for (original, current) in pairs.iter().rev() {
         if fs::symlink_metadata(original).is_ok() {
+            failed.push((original.clone(), current.clone()));
             errors.push(format!("Ya existe un elemento en {}", original.display()));
             continue;
         }
         if fs::symlink_metadata(current).is_err() {
+            failed.push((original.clone(), current.clone()));
             errors.push(format!("El elemento ya no existe: {}", current.display()));
             continue;
         }
         match move_path(current, original) {
             Ok(()) => restored.push(original.clone()),
-            Err(error) => errors.push(error),
+            Err(error) => {
+                failed.push((original.clone(), current.clone()));
+                errors.push(error);
+            }
         }
     }
     restored.reverse();
-    (restored, errors)
+    failed.reverse();
+    (restored, failed, errors)
 }
 
-pub fn undo_created(path: &Path) -> Result<(), String> {
+pub fn undo_created(path: &Path, is_dir: bool, content: &[u8]) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("El elemento ya no existe: {e}"))?;
-    if meta.is_dir() {
+    if is_dir {
+        if !meta.is_dir() {
+            return Err("El tipo del elemento cambió".into());
+        }
         let mut reader = fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if reader.next().is_some() {
             return Err("La carpeta no está vacía".into());
         }
         fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
     } else {
+        if !meta.is_file() {
+            return Err("El tipo del elemento cambió".into());
+        }
+        let current = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if current != content {
+            return Err("El archivo fue modificado; no se eliminó".into());
+        }
         fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
@@ -750,24 +956,32 @@ pub fn redo_rename(from: &Path, to: &Path) -> Result<(), String> {
     move_path(from, to)
 }
 
-pub fn redo_move(pairs: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Vec<String>) {
+pub fn redo_move(
+    pairs: &[(PathBuf, PathBuf)],
+) -> (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>, Vec<String>) {
     let mut moved = Vec::new();
+    let mut failed = Vec::new();
     let mut errors = Vec::new();
     for (original, current) in pairs {
         if fs::symlink_metadata(current).is_ok() {
+            failed.push((original.clone(), current.clone()));
             errors.push(format!("Ya existe un elemento en {}", current.display()));
             continue;
         }
         if fs::symlink_metadata(original).is_err() {
+            failed.push((original.clone(), current.clone()));
             errors.push(format!("El elemento ya no existe: {}", original.display()));
             continue;
         }
         match move_path(original, current) {
             Ok(()) => moved.push(current.clone()),
-            Err(error) => errors.push(error),
+            Err(error) => {
+                failed.push((original.clone(), current.clone()));
+                errors.push(error);
+            }
         }
     }
-    (moved, errors)
+    (moved, failed, errors)
 }
 
 pub fn redo_created(path: &Path, is_dir: bool, content: &[u8]) -> Result<(), String> {
@@ -789,22 +1003,32 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
     crate::openwith::launch_default(path)
 }
 
+fn reap_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("reap-child".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 pub fn run_program(path: &Path) -> Result<(), String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    Command::new(path)
-        .current_dir(parent)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| {
+    match Command::new(path).current_dir(parent).spawn() {
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
+        Err(error) => {
             if error.raw_os_error() == Some(libc::ENOEXEC) {
-                format!(
+                Err(format!(
                     "No se pudo ejecutar «{}»: el archivo no tiene un formato ejecutable válido",
                     path.display()
-                )
+                ))
             } else {
-                format!("No se pudo ejecutar «{}»: {error}", path.display())
+                Err(format!("No se pudo ejecutar «{}»: {error}", path.display()))
             }
-        })
+        }
+    }
 }
 
 pub fn open_terminal(dir: &Path) -> Result<(), String> {
@@ -820,15 +1044,18 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
         if let Some(flag) = flag {
             command.arg(flag).arg(dir);
         }
-        if command.spawn().is_ok() {
+        if let Ok(child) = command.spawn() {
+            reap_child(child);
             return Ok(());
         }
     }
-    Command::new("xterm")
-        .current_dir(dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("No se pudo abrir la terminal: {e}"))
+    match Command::new("xterm").current_dir(dir).spawn() {
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
+        Err(error) => Err(format!("No se pudo abrir la terminal: {error}")),
+    }
 }
 
 pub fn resolve_path_input(text: &str, home: &Path) -> PathBuf {
@@ -1112,6 +1339,9 @@ mod tests {
         if Command::new("zip").arg("-v").output().is_err()
             || Command::new("unzip").arg("-v").output().is_err()
         {
+            if std::env::var_os("CI").is_some() {
+                panic!("zip/unzip requeridos no instalados en CI");
+            }
             let _ = fs::remove_dir_all(&dir);
             return;
         }
@@ -1231,18 +1461,19 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         let report = copy_into_report(std::slice::from_ref(&a), &dest, true);
         assert_eq!(report.done, 1);
-        let (restored, errors) = undo_move(&report.moved);
+        let (restored, failed, errors) = undo_move(&report.moved);
         assert!(errors.is_empty());
+        assert!(failed.is_empty());
         assert_eq!(restored, vec![a.clone()]);
         assert!(a.exists());
         assert!(!dest.join("a.txt").exists());
 
         let created = new_folder(&dir).unwrap();
-        undo_created(&created).unwrap();
+        undo_created(&created, true, b"").unwrap();
         assert!(!created.exists());
         let non_empty = new_folder(&dir).unwrap();
         fs::write(non_empty.join("x"), b"x").unwrap();
-        assert!(undo_created(&non_empty).is_err());
+        assert!(undo_created(&non_empty, true, b"").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1305,11 +1536,13 @@ mod tests {
         fs::create_dir_all(&dest2).unwrap();
         let report = copy_into_report(std::slice::from_ref(&mover), &dest2, true);
         assert_eq!(report.done, 1);
-        let (restored, errors) = undo_move(&report.moved);
+        let (restored, failed, errors) = undo_move(&report.moved);
         assert!(errors.is_empty());
+        assert!(failed.is_empty());
         assert_eq!(restored, vec![mover.clone()]);
-        let (moved, errors) = redo_move(&report.moved);
+        let (moved, failed, errors) = redo_move(&report.moved);
         assert!(errors.is_empty());
+        assert!(failed.is_empty());
         assert_eq!(moved, vec![dest2.join("mover.txt")]);
         assert!(!mover.exists());
         let created = dir.join("nueva");
@@ -1531,5 +1764,125 @@ mod tests {
         assert!(!cut);
         assert!(paths.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn undo_created_preserves_modified_file() {
+        let dir = temp_dir("undo-created");
+        let file = new_text_file(&dir).unwrap();
+        fs::write(&file, b"trabajo importante").unwrap();
+        assert!(undo_created(&file, false, b"").is_err());
+        assert!(file.exists());
+        let empty = new_text_file(&dir).unwrap();
+        undo_created(&empty, false, b"").unwrap();
+        assert!(!empty.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlink_alias_replace_and_self_copy_are_safe() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("alias");
+        let real = dir.join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        fs::write(real.join("sub/f.txt"), b"original").unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+
+        let src = real.join("sub");
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&src),
+            &link,
+            false,
+            ConflictPolicy::Replace,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.done, 1);
+        assert_eq!(fs::read(src.join("f.txt")).unwrap(), b"original");
+
+        let self_dir = dir.join("a");
+        fs::create_dir_all(&self_dir).unwrap();
+        fs::write(self_dir.join("f"), b"x").unwrap();
+        let self_link = dir.join("self-link");
+        symlink(&self_dir, &self_link).unwrap();
+        let report = copy_into_with_policy(
+            std::slice::from_ref(&self_dir),
+            &self_link,
+            false,
+            ConflictPolicy::KeepBoth,
+        );
+        assert!(!report.errors.is_empty());
+        assert!(!self_dir.join("a").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dangling_symlinks_are_never_followed_when_copying_or_creating() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("dangling");
+        let src = dir.join("src");
+        let dest = dir.join("dest");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("a.txt"), b"nuevo").unwrap();
+        let outside = dir.join("fuera.txt");
+        symlink(&outside, dest.join("a.txt")).unwrap();
+        let report =
+            copy_into_with_policy(&[src.join("a.txt")], &dest, false, ConflictPolicy::KeepBoth);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!outside.exists());
+        assert_eq!(fs::read(dest.join("a - Copia.txt")).unwrap(), b"nuevo");
+
+        let create_dest = dir.join("create");
+        fs::create_dir_all(&create_dest).unwrap();
+        let victim = dir.join("victima.txt");
+        symlink(&victim, create_dest.join("Nuevo documento de texto.txt")).unwrap();
+        let created = new_text_file(&create_dest).unwrap();
+        assert_eq!(
+            created.file_name().unwrap(),
+            "Nuevo documento de texto (2).txt"
+        );
+        assert!(!victim.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_replace_merges_without_deleting_destination_contents() {
+        let dir = temp_dir("merge");
+        let src_parent = dir.join("src-parent");
+        let dest_parent = dir.join("dest-parent");
+        fs::create_dir_all(src_parent.join("docs")).unwrap();
+        fs::create_dir_all(dest_parent.join("docs")).unwrap();
+        fs::write(src_parent.join("docs/nuevo.txt"), b"nuevo").unwrap();
+        fs::write(dest_parent.join("docs/viejo.txt"), b"viejo").unwrap();
+        fs::write(dest_parent.join("docs/nuevo.txt"), b"antiguo").unwrap();
+        let report = copy_into_with_policy(
+            &[src_parent.join("docs")],
+            &dest_parent,
+            false,
+            ConflictPolicy::Replace,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            fs::read(dest_parent.join("docs/nuevo.txt")).unwrap(),
+            b"nuevo"
+        );
+        assert_eq!(
+            fs::read(dest_parent.join("docs/viejo.txt")).unwrap(),
+            b"viejo"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_trashinfo_path_resolves_against_home() {
+        let (path, date) = parse_trashinfo(
+            "[Trash Info]\nPath=Documentos/prueba.txt\nDeletionDate=2026-12-29T10:00:00\n",
+        )
+        .unwrap();
+        assert_eq!(
+            path,
+            crate::places::home_dir().join("Documentos/prueba.txt")
+        );
+        assert_eq!(date, "2026-12-29T10:00:00");
     }
 }

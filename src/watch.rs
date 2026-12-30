@@ -1,5 +1,8 @@
 use std::ffi::CString;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -13,6 +16,7 @@ const MAX_DELAY: Duration = Duration::from_millis(800);
 pub struct DirWatcher {
     tx: Sender<Option<PathBuf>>,
     pending: Arc<Mutex<Option<PathBuf>>>,
+    wake: Arc<UnixStream>,
 }
 
 impl DirWatcher {
@@ -20,15 +24,24 @@ impl DirWatcher {
         let (tx, rx) = mpsc::channel();
         let pending = Arc::new(Mutex::new(None));
         let pending_thread = pending.clone();
+        let (wake_rx, wake_tx) = UnixStream::pair().ok()?;
+        wake_rx.set_nonblocking(true).ok()?;
+        wake_tx.set_nonblocking(true).ok()?;
         thread::Builder::new()
             .name("dir-watch".into())
-            .spawn(move || watch_thread(rx, pending_thread))
+            .spawn(move || watch_thread(rx, pending_thread, wake_rx))
             .ok()?;
-        Some(Self { tx, pending })
+        Some(Self {
+            tx,
+            pending,
+            wake: Arc::new(wake_tx),
+        })
     }
 
     pub fn watch(&self, path: Option<PathBuf>) {
         let _ = self.tx.send(path);
+        let mut wake = &*self.wake;
+        let _ = wake.write(&[1]);
     }
 
     pub fn take_changed(&self) -> Option<PathBuf> {
@@ -36,11 +49,17 @@ impl DirWatcher {
     }
 }
 
-fn watch_thread(rx: Receiver<Option<PathBuf>>, pending: Arc<Mutex<Option<PathBuf>>>) {
+fn watch_thread(
+    rx: Receiver<Option<PathBuf>>,
+    pending: Arc<Mutex<Option<PathBuf>>>,
+    wake_rx: UnixStream,
+) {
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if fd < 0 {
         return;
     }
+    let wake_fd = wake_rx.as_raw_fd();
+    let mut wake_buf = [0u8; 64];
     let mut wd: libc::c_int = -1;
     let mut current: Option<PathBuf> = None;
     let mut first_event: Option<Instant> = None;
@@ -105,20 +124,34 @@ fn watch_thread(rx: Receiver<Option<PathBuf>>, pending: Arc<Mutex<Option<PathBuf
                     .as_millis()
                     .clamp(1, 50) as libc::c_int
             }
-            _ => 50,
+            _ => -1,
         };
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 && drain_events(fd, &mut buf) {
-            let now = Instant::now();
-            if first_event.is_none() {
-                first_event = Some(now);
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready =
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if ready > 0 {
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                let mut wake = &wake_rx;
+                let _ = wake.read(&mut wake_buf);
             }
-            last_event = Some(now);
+            if (pfds[0].revents & libc::POLLIN) != 0 && drain_events(fd, &mut buf) {
+                let now = Instant::now();
+                if first_event.is_none() {
+                    first_event = Some(now);
+                }
+                last_event = Some(now);
+            }
         }
     }
 }

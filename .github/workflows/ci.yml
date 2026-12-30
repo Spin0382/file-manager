@@ -29,7 +29,9 @@ jobs:
             build-essential pkg-config \
             libfontconfig-dev libfreetype-dev libssl-dev \
             libvulkan1 libx11-xcb-dev libxcb1-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev \
+            zip unzip 7zip poppler-utils ghostscript squashfs-tools librsvg2-bin
+          command -v 7z || sudo ln -sf "$(command -v 7zz)" /usr/local/bin/7z
 
       - uses: Swatinem/rust-cache@v2
         with:

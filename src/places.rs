@@ -479,7 +479,7 @@ fn build_places(include_gio: bool) -> Vec<Place> {
             false,
         ),
         make_place(
-            "Sistema de archivos",
+            "Este equipo",
             PathBuf::from("/"),
             "hard_drive",
             PlaceKind::Root,
@@ -651,6 +651,12 @@ fn unescape_mount_field(input: &str) -> String {
 }
 
 fn parent_block_name(name: &str) -> String {
+    if ["loop", "ram", "zram", "sr", "fd", "nbd", "md", "dm-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return name.to_string();
+    }
     let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
     if let Some(base) = trimmed.strip_suffix('p')
         && base.chars().last().is_some_and(|c| c.is_ascii_digit())
@@ -958,7 +964,8 @@ proc /proc proc rw 0 0
         assert_eq!(parent_block_name("sdb"), "sdb");
         assert_eq!(parent_block_name("nvme0n1p1"), "nvme0n1");
         assert_eq!(parent_block_name("mmcblk0p2"), "mmcblk0");
-        assert_eq!(parent_block_name("sr0"), "sr");
+        assert_eq!(parent_block_name("sr0"), "sr0");
+        assert_eq!(parent_block_name("loop0"), "loop0");
     }
 
     const GIO_SAMPLE: &str = r#"Drive(0): WDC WD5000AAKX-60U6AA0
@@ -1064,7 +1071,7 @@ Volume(0): SAMSUNG Android
         let list = places();
         assert!(list.iter().any(|place| {
             place.kind == PlaceKind::Root
-                && place.label == "Sistema de archivos"
+                && place.label == "Este equipo"
                 && place.path == Path::new("/")
         }));
         let mut paths: Vec<&PathBuf> = list
