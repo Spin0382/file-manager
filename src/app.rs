@@ -3782,6 +3782,7 @@ impl FileManagerApp {
         &mut self,
         x: f32,
         max_chars: usize,
+        was_active: bool,
         cx: &mut Context<Self>,
     ) {
         let tab = self.tab();
@@ -3790,7 +3791,7 @@ impl FileManagerApp {
         let cursor = self.search_cursor.min(text.len());
         let cursor_char = text[..cursor].chars().count().min(total);
         let max_chars = max_chars.max(1);
-        let start_char = if total <= max_chars || cursor_char < max_chars {
+        let start_char = if !was_active || total <= max_chars || cursor_char < max_chars {
             0
         } else if cursor_char >= total.saturating_sub(1) {
             total - max_chars

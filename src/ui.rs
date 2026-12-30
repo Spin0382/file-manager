@@ -483,6 +483,30 @@ fn format_size_es(bytes: u64) -> String {
     format_size_es_shared(bytes).to_string()
 }
 
+fn format_size_pair(bytes: u64) -> String {
+    if bytes < 1024 {
+        fs::format_size_grouped(bytes)
+    } else {
+        format!(
+            "{} ({})",
+            fs::format_size(bytes),
+            fs::format_size_grouped(bytes)
+        )
+    }
+}
+
+fn format_size_es_pair(bytes: u64) -> String {
+    if bytes < 1024 {
+        fs::format_size_grouped(bytes)
+    } else {
+        format!(
+            "{} ({})",
+            format_size_es(bytes),
+            fs::format_size_grouped(bytes)
+        )
+    }
+}
+
 fn format_size_es_shared(bytes: u64) -> SharedString {
     if bytes < 1024 {
         return SharedString::from(format!("{bytes} bytes"));
@@ -4283,7 +4307,7 @@ impl FileManagerApp {
                     let bounds = click_cell.get();
                     let x = f32::from(event.position.x) - f32::from(bounds.origin.x) - 8.0;
                     app.begin_search(cx);
-                    app.set_search_cursor_from_click(x, search_chars, cx);
+                    app.set_search_cursor_from_click(x, search_chars, active, cx);
                 }),
             )
             .when(active, |el| {
@@ -4947,15 +4971,14 @@ impl FileManagerApp {
                 }
             );
             let files = format!(
-                "{} {}: {} ({})",
+                "{} {}: {}",
                 summary.files,
                 if summary.files == 1 {
                     "archivo"
                 } else {
                     "archivos"
                 },
-                fs::format_size(summary.total_bytes),
-                fs::format_size_grouped(summary.total_bytes)
+                format_size_pair(summary.total_bytes)
             );
             match summary.free_bytes {
                 Some(free) => format!(
@@ -4968,11 +4991,7 @@ impl FileManagerApp {
             let name = summary.selected_name.clone().unwrap_or_default();
             let kind = summary.selected_kind.clone().unwrap_or_default();
             let base = match summary.selected_size {
-                Some(size) => format!(
-                    "«{name}»  |  {} ({})  |  {kind}",
-                    fs::format_size(size),
-                    fs::format_size_grouped(size)
-                ),
+                Some(size) => format!("«{name}»  |  {}  |  {kind}", format_size_pair(size)),
                 None => format!("«{name}»  |  —  |  {kind}"),
             };
             let trash_detail = self.tab().visible.iter().find_map(|&ix| {
@@ -4999,10 +5018,9 @@ impl FileManagerApp {
             }
         } else {
             format!(
-                "{} elementos seleccionados: {} ({})",
+                "{} elementos seleccionados: {}",
                 summary.selected_count,
-                fs::format_size(summary.selected_bytes),
-                fs::format_size_grouped(summary.selected_bytes)
+                format_size_pair(summary.selected_bytes)
             )
         };
         let view_mode = self.tab().view_mode;
@@ -5186,13 +5204,7 @@ impl FileManagerApp {
         } else {
             props
                 .size
-                .map(|bytes| {
-                    format!(
-                        "{} ({})",
-                        format_size_es(bytes),
-                        fs::format_size_grouped(bytes)
-                    )
-                })
+                .map(format_size_es_pair)
                 .unwrap_or_else(|| "—".to_string())
         };
         let modified = props
