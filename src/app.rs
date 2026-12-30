@@ -122,7 +122,7 @@ pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
 const FOLDER_CACHE_LIMIT: usize = 8;
-const THUMB_CACHE_LIMIT: usize = 64;
+const THUMB_CACHE_LIMIT: usize = 32;
 const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
@@ -10481,7 +10481,7 @@ mod tests {
             PathBuf::from("/carpeta-a/foto2.png"),
         ]);
         let visible = HashSet::from([PathBuf::from("/carpeta-b/foto1.png")]);
-        assert!(thumb_cache_evictions(&mut order, &visible, 64).is_empty());
+        assert!(thumb_cache_evictions(&mut order, &visible, THUMB_CACHE_LIMIT).is_empty());
         assert_eq!(order.len(), 2);
     }
 
