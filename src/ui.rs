@@ -984,14 +984,45 @@ const RENAME_CHROME_W: f32 = 16.0;
 const RENAME_WIDTH_SLACK: f32 = 4.0;
 
 fn rename_char_width(ch: char) -> f32 {
-    let factor = match ch {
-        'i' | 'l' | 'I' | '1' | '|' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.38,
-        'm' | 'w' | 'M' | 'W' => 1.0,
-        ' ' => 0.34,
-        c if c.is_ascii_uppercase() => 0.76,
-        c if c.is_ascii_digit() => 0.64,
-        c if c.is_ascii() => 0.64,
-        _ => 0.72,
+    const LOWER: [f32; 26] = [
+        0.509, 0.588, 0.462, 0.589, 0.523, 0.313, 0.589, 0.566, 0.242, 0.242, 0.497, 0.242, 0.861,
+        0.566, 0.586, 0.588, 0.589, 0.348, 0.424, 0.339, 0.566, 0.479, 0.723, 0.459, 0.484, 0.452,
+    ];
+    const UPPER: [f32; 26] = [
+        0.645, 0.573, 0.619, 0.701, 0.506, 0.488, 0.686, 0.710, 0.266, 0.357, 0.580, 0.471, 0.898,
+        0.748, 0.754, 0.560, 0.754, 0.598, 0.531, 0.524, 0.687, 0.621, 0.934, 0.590, 0.553, 0.570,
+    ];
+    let factor = if ch.is_ascii() {
+        match ch {
+            'a'..='z' => LOWER[ch as usize - 'a' as usize],
+            'A'..='Z' => UPPER[ch as usize - 'A' as usize],
+            '0'..='9' => 0.539,
+            ' ' => 0.274,
+            '!' => 0.284,
+            '"' => 0.392,
+            '#' => 0.591,
+            '$' => 0.539,
+            '%' => 0.818,
+            '&' => 0.800,
+            '\'' => 0.230,
+            '(' | ')' | '[' | ']' | '{' | '}' => 0.302,
+            '*' => 0.417,
+            '+' | '<' | '=' | '>' | '^' | '~' => 0.684,
+            ',' | '.' | ':' | ';' => 0.217,
+            '-' => 0.400,
+            '/' => 0.390,
+            '?' => 0.448,
+            '@' => 0.955,
+            '\\' => 0.379,
+            '_' => 0.415,
+            '`' => 0.268,
+            '|' => 0.239,
+            _ => 0.6,
+        }
+    } else if (ch as u32) >= 0x2E80 {
+        1.0
+    } else {
+        0.60
     };
     factor * RENAME_TEXT_SIZE
 }
@@ -7410,6 +7441,14 @@ mod tests {
 
         let (x, _) = submenu_position(30.0, 300.0, 300.0, 40.0, 180.0, 500.0, 600.0);
         assert_eq!(x, 196.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_char_width_matches_selawik_metrics() {
+        let width: f32 = "archivo_001.txt".chars().map(rename_char_width).sum();
+        assert!(width > 88.0 && width < 96.0, "width={width}");
+        let (visible, _, _, _, _) = rename_text_window("archivo_001.txt", 9, Some((0, 9)), 116.0);
+        assert_eq!(visible, "archivo_001.txt");
     }
 
     #[::core::prelude::v1::test]
