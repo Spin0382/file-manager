@@ -212,6 +212,7 @@ pub struct Tab {
     pub list: ListState,
     pub list_key: Cell<Option<(usize, u32)>>,
     pub pending_reveal: Cell<Option<usize>>,
+    pub restore_scroll: Cell<Option<f32>>,
     pub search_scope: SearchScope,
     pub searching: bool,
     pub search_loading: bool,
@@ -252,6 +253,7 @@ impl Tab {
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             list_key: Cell::new(None),
             pending_reveal: Cell::new(None),
+            restore_scroll: Cell::new(None),
             search_scope: SearchScope::AllSubfolders,
             searching: false,
             search_loading: false,
@@ -629,6 +631,7 @@ fn scroll_to_index(tab: &mut Tab, index: usize) {
 
 fn reset_scroll(tab: &mut Tab) {
     tab.pending_reveal.set(None);
+    tab.restore_scroll.set(None);
     tab.h_scroll = 0.0;
     tab.list.scroll_to(ListOffset::default());
 }
@@ -2041,6 +2044,7 @@ pub struct FileManagerApp {
     pub(crate) tab_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub(crate) tab_drag_target: Option<usize>,
     pub(crate) marquee: Rc<RefCell<Option<MarqueeState>>>,
+    watcher: Option<crate::watch::DirWatcher>,
     pub column_widths: ColumnWidths,
     column_drag: Option<ColumnDragStart>,
     pub(crate) h_scroll_max: Cell<f32>,
@@ -2852,6 +2856,7 @@ impl FileManagerApp {
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             tab_drag_target: None,
             marquee: Rc::new(RefCell::new(None)),
+            watcher: crate::watch::DirWatcher::new(),
             column_widths: ColumnWidths::default(),
             column_drag: None,
             h_scroll_max: Cell::new(0.0),
@@ -2877,6 +2882,25 @@ impl FileManagerApp {
         };
         app.rebuild_places_fast();
         app.load_tab(0, cx);
+        if let Some(watcher) = app.watcher.clone() {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    let Some(changed) = watcher.take_changed() else {
+                        continue;
+                    };
+                    if this
+                        .update(cx, |app, cx| app.on_directory_changed(&changed, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             let list = cx.background_spawn(async { places::places() }).await;
             this.update(cx, |app, cx| {
@@ -2984,7 +3008,6 @@ impl FileManagerApp {
         if tab_ix == self.active {
             self.marquee.borrow_mut().take();
         }
-        let icon_row_h = self.cell_size_for(self.tabs[tab_ix].view_mode).1;
         let Some(tab) = self.tabs.get_mut(tab_ix) else {
             return;
         };
@@ -3041,13 +3064,7 @@ impl FileManagerApp {
                     tab.anchor = Some(ix);
                 }
                 if let Some(offset) = pending_scroll {
-                    let offset = offset.max(0.0);
-                    let item_ix = (offset / icon_row_h).floor() as usize;
-                    let offset_in_item = px(offset - item_ix as f32 * icon_row_h);
-                    tab.list.scroll_to(ListOffset {
-                        item_ix,
-                        offset_in_item,
-                    });
+                    tab.restore_scroll.set(Some(offset.max(0.0)));
                 } else {
                     scroll_to_index(tab, ix);
                 }
@@ -3058,16 +3075,52 @@ impl FileManagerApp {
                     tab.focus = None;
                 }
                 if let Some(offset) = pending_scroll {
-                    let offset = offset.max(0.0);
-                    let item_ix = (offset / icon_row_h).floor() as usize;
-                    let offset_in_item = px(offset - item_ix as f32 * icon_row_h);
-                    tab.list.scroll_to(ListOffset {
-                        item_ix,
-                        offset_in_item,
-                    });
+                    tab.restore_scroll.set(Some(offset.max(0.0)));
                 }
             }
         }
+    }
+
+    fn sync_watcher(&mut self) {
+        if let Some(watcher) = self.watcher.as_ref() {
+            let path = self.tabs.get(self.active).map(|tab| tab.path.clone());
+            watcher.watch(path);
+        }
+    }
+
+    pub(crate) fn on_directory_changed(&mut self, changed: &Path, cx: &mut Context<Self>) {
+        let marquee_active = self.marquee.borrow().is_some();
+        if self.rename.is_some() || self.path_edit.is_some() || marquee_active {
+            return;
+        }
+        let active = self.active;
+        let (tab_path, focus_path, searching) = {
+            let tab = self.tab();
+            let focus = tab.focus.and_then(|ix| {
+                tab.visible
+                    .get(ix)
+                    .and_then(|&entry_ix| tab.entries.get(entry_ix))
+                    .map(|entry| entry.path.clone())
+            });
+            (tab.path.clone(), focus, !tab.filter.trim().is_empty())
+        };
+        if tab_path.as_path() != changed {
+            return;
+        }
+        if searching {
+            self.refresh_folder_cache(active, cx);
+            cx.notify();
+            return;
+        }
+        let offset = (-f32::from(self.tab().list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+        {
+            let tab = self.tab_mut();
+            tab.pending_scroll = Some(offset);
+            tab.pending_focus = focus_path;
+            tab.anchor = None;
+        }
+        self.load_tab_force(active, cx);
+        cx.notify();
     }
 
     pub(crate) fn load_tab(&mut self, tab_ix: usize, cx: &mut Context<Self>) {
@@ -3083,6 +3136,7 @@ impl FileManagerApp {
             self.reset_pointer_state();
             if let Some(path) = self.tabs.get(tab_ix).map(|tab| tab.path.clone()) {
                 self.sync_thumbs_dir(&path, cx);
+                self.sync_watcher();
             }
         }
         let searching = self
@@ -5710,6 +5764,7 @@ impl FileManagerApp {
         self.open_with = None;
         let path = self.tab().path.clone();
         self.sync_thumbs_dir(&path, cx);
+        self.sync_watcher();
         cx.notify();
     }
 
@@ -5873,6 +5928,7 @@ impl FileManagerApp {
         self.search_cursor = self.tab().filter.len();
         self.path_edit = None;
         self.path_edit_fresh = false;
+        self.sync_watcher();
         cx.notify();
     }
 
@@ -5895,6 +5951,7 @@ impl FileManagerApp {
         self.search_cursor = self.tab().filter.len();
         self.path_edit = None;
         self.path_edit_fresh = false;
+        self.sync_watcher();
         cx.notify();
     }
 
@@ -5935,6 +5992,7 @@ impl FileManagerApp {
         self.path_edit = None;
         self.path_edit_fresh = false;
         self.open_with = None;
+        self.sync_watcher();
         cx.notify();
     }
 
@@ -5952,6 +6010,7 @@ impl FileManagerApp {
             self.path_edit_fresh = false;
             let path = self.tab().path.clone();
             self.sync_thumbs_dir(&path, cx);
+            self.sync_watcher();
             cx.notify();
         }
     }
@@ -5970,6 +6029,7 @@ impl FileManagerApp {
             self.path_edit_fresh = false;
             let path = self.tab().path.clone();
             self.sync_thumbs_dir(&path, cx);
+            self.sync_watcher();
             cx.notify();
         }
     }

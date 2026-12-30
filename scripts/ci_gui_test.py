@@ -206,13 +206,14 @@ def copy_path_and_check(expected, label):
         raise AssertionError(f"{label}: expected clipboard {expected!r}, got {actual!r}")
 
 
-def copy_selection_lines():
+def copy_selection_lines(timeout=3.0):
+    before = clipboard_text()
     key("ctrl+c")
-    deadline = time.time() + 2.0
-    last = ""
+    deadline = time.time() + timeout
+    last = before
     while time.time() < deadline:
         last = clipboard_text()
-        if last.strip():
+        if last.strip() and last != before:
             return [line for line in last.splitlines() if line]
         time.sleep(0.1)
     return [line for line in last.splitlines() if line]
@@ -283,6 +284,32 @@ def main():
         geom = window_geometry(wid)
         print(f"window {wid} geometry {geom}")
         wx, wy, ww, wh = geom
+
+        # External folder creation/deletion refreshes the current folder automatically.
+        nueva = pruebas / "Zeta Nueva"
+        nueva.mkdir()
+        time.sleep(1.8)
+        key("ctrl+a")
+        time.sleep(0.3)
+        lines = copy_selection_lines()
+        if str(nueva) not in lines or len(lines) != 61:
+            raise AssertionError(
+                f"auto-refresh did not add new folder: got {len(lines)} lines"
+            )
+        key("Escape")
+        time.sleep(0.2)
+        shutil.rmtree(nueva)
+        time.sleep(1.8)
+        key("ctrl+a")
+        time.sleep(0.3)
+        lines = copy_selection_lines()
+        if str(nueva) in lines or len(lines) != 60:
+            raise AssertionError(
+                f"auto-refresh did not remove deleted folder: got {len(lines)} lines"
+            )
+        key("Escape")
+        time.sleep(0.2)
+        print("auto-refresh add/remove OK")
 
         for directory in tab_dirs:
             run([str(BIN), str(directory)], env=env, timeout=10)

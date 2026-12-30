@@ -2043,6 +2043,10 @@ impl Render for FileList {
             list_state.reset_with_uniform_height(total_rows, px(row_h));
             app.tab().list_key.set(Some(key));
         }
+        if let Some(offset) = app.tab().restore_scroll.take() {
+            let offset = offset.max(0.0);
+            list_state.set_offset_from_scrollbar(point(px(0.), px(-offset)));
+        }
         if let Some(ix) = app.tab().pending_reveal.take() {
             let row = if view_mode.is_icons() {
                 ix / columns

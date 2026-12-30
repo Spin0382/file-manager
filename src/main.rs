@@ -11,6 +11,7 @@ mod search;
 mod theme;
 mod thumbs;
 mod ui;
+mod watch;
 
 use gpui::App;
 use gpui_platform::application;
