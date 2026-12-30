@@ -479,7 +479,7 @@ fn build_places(include_gio: bool) -> Vec<Place> {
             false,
         ),
         make_place(
-            "Sistema de archivos",
+            "Este equipo",
             PathBuf::from("/"),
             "hard_drive",
             PlaceKind::Root,

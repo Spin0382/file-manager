@@ -3,7 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::RgbaImage;
 
@@ -19,6 +19,9 @@ const APPIMAGE_ICON_SIZE: u32 = 512;
 const MAX_APPIMAGE_SVG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_APPIMAGE_PNG_CANDIDATES: usize = 8;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CACHE_WRITES: AtomicU64 = AtomicU64::new(0);
+const MAX_CACHE_FILES: usize = 512;
+const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn is_image(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
@@ -114,6 +117,9 @@ fn file_stamp(meta: &fs::Metadata) -> (i64, u32, u64) {
 }
 
 fn read_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<RgbaImage> {
+    if fs::metadata(path).ok()?.len() > 4 * 1024 * 1024 {
+        return None;
+    }
     let mut bytes = fs::read(path).ok()?;
     let header = decode_header(&bytes)?;
     if header.mtime_secs != stamp.0 || header.mtime_nanos != stamp.1 || header.size != stamp.2 {
@@ -127,6 +133,44 @@ fn read_cache(path: &Path, stamp: (i64, u32, u64)) -> Option<RgbaImage> {
     }
     bytes.drain(..HEADER_LEN);
     RgbaImage::from_raw(header.width, header.height, bytes)
+}
+
+fn prune_cache(dir: &Path) {
+    let Ok(reader) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for item in reader.flatten() {
+        let path = item.path();
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        entries.push((modified, meta.len(), path));
+    }
+    if entries.len() <= MAX_CACHE_FILES && total <= MAX_CACHE_BYTES {
+        return;
+    }
+    entries.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in entries {
+        if entries_len_ok(dir) && total <= MAX_CACHE_BYTES {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn entries_len_ok(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|reader| reader.count() <= MAX_CACHE_FILES)
+        .unwrap_or(true)
 }
 
 fn write_cache(path: &Path, header: &Header, rgba: &RgbaImage) {
@@ -150,6 +194,11 @@ fn write_cache(path: &Path, header: &Header, rgba: &RgbaImage) {
     if fs::write(&tmp, &data).is_ok() {
         if fs::rename(&tmp, path).is_err() {
             let _ = fs::remove_file(&tmp);
+        } else {
+            let writes = CACHE_WRITES.fetch_add(1, Ordering::Relaxed);
+            if writes == 0 || writes.is_multiple_of(32) {
+                prune_cache(parent);
+            }
         }
     } else {
         let _ = fs::remove_file(&tmp);
@@ -239,6 +288,19 @@ pub fn load_thumb(path: &Path, max_side: u32) -> Option<RgbaImage> {
     load_thumb_with_cache(path, max_side, &cache_dir())
 }
 
+fn decode_image_limited(path: &Path) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 fn load_thumb_with_cache(path: &Path, max_side: u32, cache_root: &Path) -> Option<RgbaImage> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -250,7 +312,7 @@ fn load_thumb_with_cache(path: &Path, max_side: u32, cache_root: &Path) -> Optio
         return Some(image);
     }
     let decoded = if is_image(path) {
-        image::open(path).ok()?
+        decode_image_limited(path)?
     } else if is_pdf(path) {
         image::DynamicImage::ImageRgba8(load_pdf_image(path, stamp, cache_root)?)
     } else if is_appimage(path) {

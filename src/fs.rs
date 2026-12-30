@@ -266,13 +266,10 @@ fn format_spanish_number(value: f64, decimals: usize) -> String {
 }
 
 pub fn format_size(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0 KB".into();
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
     }
     let b = bytes as f64;
-    if b < 1024.0 {
-        return "1 KB".into();
-    }
     let units = ["KB", "MB", "GB", "TB", "PB"];
     let mut value = b / 1024.0;
     let mut idx = 0;
@@ -513,8 +510,8 @@ mod tests {
 
     #[test]
     fn size_format_matches_windows_style() {
-        assert_eq!(format_size(0), "0 KB");
-        assert_eq!(format_size(500), "1 KB");
+        assert_eq!(format_size(0), "0 bytes");
+        assert_eq!(format_size(500), "500 bytes");
         assert_eq!(format_size(1024), "1,00 KB");
         assert_eq!(format_size(1536), "1,50 KB");
         assert_eq!(format_size(12 * 1024), "12,0 KB");

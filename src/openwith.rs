@@ -408,31 +408,26 @@ fn expand_exec(tokens: &[String], path: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut used_path = false;
     for token in tokens {
-        if matches!(token.as_str(), "%f" | "%F" | "%u" | "%U") {
-            out.push(path_str.clone());
-            used_path = true;
-            continue;
-        }
-        if matches!(
-            token.as_str(),
-            "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m"
-        ) {
-            continue;
-        }
-        let mut expanded = token.clone();
-        for code in ["%f", "%F", "%u", "%U"] {
-            if expanded.contains(code) {
-                expanded = expanded.replace(code, &path_str);
-                used_path = true;
+        let mut expanded = String::new();
+        let mut chars = token.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                expanded.push(c);
+                continue;
             }
-        }
-        for code in ["%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"] {
-            if expanded.contains(code) {
-                expanded = expanded.replace(code, "");
+            match chars.next() {
+                Some('%') => expanded.push('%'),
+                Some('f' | 'F' | 'u' | 'U') => {
+                    expanded.push_str(&path_str);
+                    used_path = true;
+                }
+                Some('i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+                Some(other) => {
+                    expanded.push('%');
+                    expanded.push(other);
+                }
+                None => expanded.push('%'),
             }
-        }
-        if expanded.contains("%%") {
-            expanded = expanded.replace("%%", "%");
         }
         if !expanded.is_empty() {
             out.push(expanded);
@@ -473,10 +468,17 @@ pub fn launch(app: &AppEntry, path: &Path) -> Result<(), String> {
         cmd.args(rest);
         cmd
     };
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("No se pudo abrir con {}: {error}", app.name))
+    match command.spawn() {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("reap-child".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            Ok(())
+        }
+        Err(error) => Err(format!("No se pudo abrir con {}: {error}", app.name)),
+    }
 }
 
 pub fn spawn_default(path: &Path) -> Result<std::process::Child, String> {
@@ -649,6 +651,14 @@ MimeType=text/plain;application/x-zerosize;
         assert_eq!(
             expand_exec(&["app".into(), "--file=%f".into(), "%i".into()], path),
             vec!["app", "--file=/tmp/foto.png"]
+        );
+        let percent = Path::new("/tmp/100%informe.txt");
+        assert_eq!(
+            expand_exec(
+                &["app".into(), "%f".into(), "%n".into(), "%%".into()],
+                percent
+            ),
+            vec!["app", "/tmp/100%informe.txt", "%"]
         );
     }
 

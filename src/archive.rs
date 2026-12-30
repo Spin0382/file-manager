@@ -185,6 +185,7 @@ pub fn compress(
     if sources.is_empty() {
         return Err("No hay nada que comprimir".into());
     }
+    let original_dir = dir;
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let base = if sources.len() == 1 {
         archive_stem(&sources[0])
@@ -205,7 +206,18 @@ pub fn compress(
     set_progress(progress, 0, total, "");
     let rel_sources: Vec<PathBuf> = sources
         .iter()
-        .map(|source| source.strip_prefix(&dir).unwrap_or(source).to_path_buf())
+        .map(|source| {
+            source
+                .strip_prefix(original_dir)
+                .or_else(|_| source.strip_prefix(&dir))
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| {
+                    source
+                        .file_name()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| source.to_path_buf())
+                })
+        })
         .collect();
     let result = match format {
         ArchiveFormat::Zip => compress_zip_cli(&dir, &target, &rel_sources, progress, total),
@@ -230,7 +242,12 @@ fn compress_zip_cli(
     total: u64,
 ) -> Result<(), String> {
     let mut command = Command::new("zip");
-    command.current_dir(dir).arg("-r").arg(target).arg("--");
+    command
+        .current_dir(dir)
+        .arg("-r")
+        .arg("-y")
+        .arg(target)
+        .arg("--");
     for source in sources {
         command.arg(source);
     }
@@ -261,6 +278,7 @@ fn compress_zip_7z(
         .arg("a")
         .arg("-tzip")
         .arg("-y")
+        .arg("-snl")
         .arg(target)
         .arg("--");
     for source in sources {
@@ -293,6 +311,7 @@ fn compress_7z_cli(
         .arg("a")
         .arg("-t7z")
         .arg("-y")
+        .arg("-snl")
         .arg(target)
         .arg("--");
     for source in sources {
@@ -610,7 +629,8 @@ pub fn extract_all(archive: &Path, progress: &ProgressHandle) -> Result<PathBuf,
     };
     if let Some(root) = single_root_dir(&entries) {
         let nested = dest.join(&root);
-        if nested.is_dir() && !nested.join(&root).exists() {
+        let nested_is_dir = fs::symlink_metadata(&nested).is_ok_and(|meta| meta.is_dir());
+        if nested_is_dir && fs::symlink_metadata(nested.join(&root)).is_err() {
             let children: Vec<PathBuf> = match fs::read_dir(&nested) {
                 Ok(reader) => reader.flatten().map(|item| item.path()).collect(),
                 Err(error) => {
@@ -832,6 +852,87 @@ mod tests {
         fs::write(&txt, b"x").unwrap();
         assert!(extract_all(&txt, &progress).is_err());
         assert!(compress(&dir, &[], ArchiveFormat::Zip, &progress).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn extract_all_does_not_flatten_a_symlink_root() {
+        if !has_tool("tar") {
+            return;
+        }
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("symlink-root");
+        let outside = dir.join("fuera");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x.txt"), b"importante").unwrap();
+        let staging = dir.join("in");
+        fs::create_dir_all(&staging).unwrap();
+        symlink(&outside, staging.join("src")).unwrap();
+        let archive = dir.join("caso.tar.gz");
+        let status = Command::new("tar")
+            .arg("-C")
+            .arg(&staging)
+            .arg("-czf")
+            .arg(&archive)
+            .arg("src")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let progress = progress_handle();
+        let extracted = extract_all(&archive, &progress).unwrap();
+        assert_eq!(fs::read(outside.join("x.txt")).unwrap(), b"importante");
+        assert!(!extracted.join("x.txt").exists());
+        assert!(fs::symlink_metadata(extracted.join("src")).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compress_uses_relative_paths_and_keeps_symlinks() {
+        if !has_tool("zip") || !has_tool("unzip") {
+            return;
+        }
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("zip-links");
+        let data = dir.join("data");
+        let secret = dir.join("secret");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(data.join("a.txt"), b"hola").unwrap();
+        fs::write(secret.join("s.txt"), b"privado").unwrap();
+        symlink(&secret, data.join("link")).unwrap();
+        let alias = dir.join("alias");
+        symlink(&data, &alias).unwrap();
+        let progress = progress_handle();
+        let archive = compress(
+            &alias,
+            &[alias.join("a.txt")],
+            ArchiveFormat::Zip,
+            &progress,
+        )
+        .unwrap();
+        let output = Command::new("unzip")
+            .arg("-Z1")
+            .arg(&archive)
+            .output()
+            .unwrap();
+        let names = String::from_utf8_lossy(&output.stdout);
+        assert!(names.lines().any(|line| line == "a.txt"), "{names}");
+        assert!(!names.contains("tmp/"), "{names}");
+
+        let archive2 = compress(
+            &dir,
+            std::slice::from_ref(&data),
+            ArchiveFormat::Zip,
+            &progress,
+        )
+        .unwrap();
+        let output = Command::new("unzip")
+            .arg("-Z1")
+            .arg(&archive2)
+            .output()
+            .unwrap();
+        let names = String::from_utf8_lossy(&output.stdout);
+        assert!(names.lines().any(|line| line == "data/link"), "{names}");
+        assert!(!names.contains("s.txt"), "{names}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
