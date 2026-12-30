@@ -216,6 +216,7 @@ pub struct Tab {
     pub searching: bool,
     pub search_loading: bool,
     pub search_truncated: bool,
+    pub h_scroll: f32,
     search_request: u64,
     search_cancel: Option<Arc<AtomicBool>>,
     folder_entries: Option<Vec<Entry>>,
@@ -255,6 +256,7 @@ impl Tab {
             searching: false,
             search_loading: false,
             search_truncated: false,
+            h_scroll: 0.0,
             search_request: 0,
             search_cancel: None,
             folder_entries: None,
@@ -316,6 +318,83 @@ fn to_bgra(mut rgba: image::RgbaImage) -> image::RgbaImage {
 }
 
 pub const ROW_HEIGHT: f32 = 28.0;
+
+pub(crate) const COL_NAME_MIN: f32 = 120.0;
+pub(crate) const COL_NAME_MAX: f32 = 640.0;
+pub(crate) const COL_LOCATION_DEFAULT: f32 = 200.0;
+pub(crate) const COL_LOCATION_MIN: f32 = 100.0;
+pub(crate) const COL_LOCATION_MAX: f32 = 640.0;
+pub(crate) const COL_MODIFIED_DEFAULT: f32 = 150.0;
+pub(crate) const COL_MODIFIED_MIN: f32 = 120.0;
+pub(crate) const COL_MODIFIED_MAX: f32 = 360.0;
+pub(crate) const COL_KIND_DEFAULT: f32 = 124.0;
+pub(crate) const COL_KIND_MIN: f32 = 80.0;
+pub(crate) const COL_KIND_MAX: f32 = 360.0;
+pub(crate) const COL_SIZE_DEFAULT: f32 = 80.0;
+pub(crate) const COL_SIZE_MIN: f32 = 70.0;
+pub(crate) const COL_SIZE_MAX: f32 = 220.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnId {
+    Name,
+    Location,
+    Modified,
+    Kind,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnWidths {
+    pub name: Option<f32>,
+    pub location: f32,
+    pub modified: f32,
+    pub kind: f32,
+    pub size: f32,
+}
+
+impl Default for ColumnWidths {
+    fn default() -> Self {
+        Self {
+            name: None,
+            location: COL_LOCATION_DEFAULT,
+            modified: COL_MODIFIED_DEFAULT,
+            kind: COL_KIND_DEFAULT,
+            size: COL_SIZE_DEFAULT,
+        }
+    }
+}
+
+pub(crate) fn column_bounds(column: ColumnId) -> (f32, f32) {
+    match column {
+        ColumnId::Name => (COL_NAME_MIN, COL_NAME_MAX),
+        ColumnId::Location => (COL_LOCATION_MIN, COL_LOCATION_MAX),
+        ColumnId::Modified => (COL_MODIFIED_MIN, COL_MODIFIED_MAX),
+        ColumnId::Kind => (COL_KIND_MIN, COL_KIND_MAX),
+        ColumnId::Size => (COL_SIZE_MIN, COL_SIZE_MAX),
+    }
+}
+
+pub(crate) fn clamp_column_width(column: ColumnId, width: f32) -> f32 {
+    let (min, max) = column_bounds(column);
+    if width.is_finite() {
+        width.clamp(min, max)
+    } else {
+        min
+    }
+}
+
+impl ColumnWidths {
+    pub fn set(&mut self, column: ColumnId, width: f32) {
+        let width = clamp_column_width(column, width);
+        match column {
+            ColumnId::Name => self.name = Some(width),
+            ColumnId::Location => self.location = width,
+            ColumnId::Modified => self.modified = width,
+            ColumnId::Kind => self.kind = width,
+            ColumnId::Size => self.size = width,
+        }
+    }
+}
 
 const MARQUEE_EDGE: f32 = 24.0;
 const MARQUEE_MIN_SPEED: f32 = 2.0;
@@ -546,12 +625,20 @@ struct PendingClick {
     visible_ix: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ColumnDragStart {
+    column: ColumnId,
+    start_x: f32,
+    start_width: f32,
+}
+
 fn scroll_to_index(tab: &mut Tab, index: usize) {
     tab.pending_reveal.set(Some(index));
 }
 
 fn reset_scroll(tab: &mut Tab) {
     tab.pending_reveal.set(None);
+    tab.h_scroll = 0.0;
     tab.list.scroll_to(ListOffset::default());
 }
 
@@ -1321,6 +1408,9 @@ pub struct PropertiesState {
     pub group: String,
     pub group_id: u32,
     pub is_dir: bool,
+    pub is_symlink: bool,
+    pub link_target: Option<String>,
+    pub link_status: Option<String>,
     pub items: Option<u64>,
     pub files: Option<u64>,
     pub folders: Option<u64>,
@@ -1585,6 +1675,7 @@ pub(crate) fn is_quick_action(action: &MenuAction) -> bool {
             | MenuAction::Copy
             | MenuAction::Rename
             | MenuAction::Share
+            | MenuAction::RestoreFromTrash
             | MenuAction::Delete
     )
 }
@@ -1958,6 +2049,9 @@ pub struct FileManagerApp {
     pub(crate) tab_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub(crate) tab_drag_target: Option<usize>,
     pub(crate) marquee: Rc<RefCell<Option<MarqueeState>>>,
+    pub column_widths: ColumnWidths,
+    column_drag: Option<ColumnDragStart>,
+    pub(crate) h_scroll_max: Cell<f32>,
     pending_click: Option<PendingClick>,
     undo_stack: Vec<UndoAction>,
     redo_stack: Vec<UndoAction>,
@@ -2428,6 +2522,15 @@ fn menu_item_submenu(
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
@@ -2444,6 +2547,9 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn tab_title(path: &Path) -> String {
+    if path.starts_with(places::trash_dir()) {
+        return "Papelera de reciclaje".into();
+    }
     if path == places::home_dir() {
         return "Inicio".into();
     }
@@ -2627,6 +2733,9 @@ impl FileManagerApp {
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             tab_drag_target: None,
             marquee: Rc::new(RefCell::new(None)),
+            column_widths: ColumnWidths::default(),
+            column_drag: None,
+            h_scroll_max: Cell::new(0.0),
             pending_click: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -3361,7 +3470,65 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    pub(crate) fn begin_column_resize(&mut self, column: ColumnId, start_width: f32, start_x: f32) {
+        self.column_drag = Some(ColumnDragStart {
+            column,
+            start_x,
+            start_width,
+        });
+    }
+
+    pub(crate) fn update_column_resize(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.column_drag else {
+            return;
+        };
+        let width = drag.start_width + (x - drag.start_x);
+        let previous = self.column_widths;
+        self.column_widths.set(drag.column, width);
+        if self.column_widths != previous {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_h_scroll(&mut self, value: f32, cx: &mut Context<Self>) {
+        let max = self.h_scroll_max.get();
+        let value = if value.is_finite() {
+            value.clamp(0.0, max)
+        } else {
+            0.0
+        };
+        let tab = self.tab_mut();
+        if (tab.h_scroll - value).abs() > 0.01 {
+            tab.h_scroll = value;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn scroll_horizontal(&mut self, delta: f32, cx: &mut Context<Self>) -> bool {
+        if self.tab().view_mode != ViewMode::Details {
+            return false;
+        }
+        let max = self.h_scroll_max.get();
+        if max <= 0.5 || !delta.is_finite() {
+            return false;
+        }
+        let tab = self.tab_mut();
+        let current = tab.h_scroll.clamp(0.0, max);
+        let next = (current - delta).clamp(0.0, max);
+        if (next - tab.h_scroll).abs() > 0.01 {
+            tab.h_scroll = next;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn begin_rename(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         if self.rename.is_some() {
             self.finish_rename(cx);
             return;
@@ -3448,8 +3615,7 @@ impl FileManagerApp {
         };
         let path = normalize_path(&joined);
         if path.is_file() {
-            self.status = None;
-            self.open_with_default_app(&path, cx);
+            self.open_file_path(&path, cx);
             return;
         }
         if !path.is_dir() {
@@ -3581,25 +3747,81 @@ impl FileManagerApp {
         self.navigate_to_inner(parent, Some(current), cx);
     }
 
+    pub(crate) fn in_trash(&self) -> bool {
+        self.tab().path.starts_with(places::trash_dir())
+    }
+
+    fn trash_blocked(&mut self, cx: &mut Context<Self>) {
+        self.status = Some("Esta operación no está disponible en la Papelera de reciclaje".into());
+        cx.notify();
+    }
+
     pub(crate) fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.in_trash() || path.starts_with(places::trash_dir()) {
+            return;
+        }
         if path.is_dir() {
             self.navigate_to(path.to_path_buf(), cx);
+        } else {
+            self.open_file_path(path, cx);
+        }
+    }
+
+    fn open_file_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if is_executable_file(path) {
+            self.execute_path(path, cx);
         } else {
             self.open_with_default_app(path, cx);
         }
     }
 
-    pub(crate) fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match openwith::launch_default(path) {
-            Ok(()) => {}
-            Err(error) => {
-                self.status = Some(error);
-                cx.notify();
-            }
+    fn execute_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match ops::run_program(path) {
+            Ok(()) => self.status = None,
+            Err(error) => self.status = Some(error),
         }
+        cx.notify();
+    }
+
+    pub(crate) fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut child = match openwith::spawn_default(path) {
+            Ok(child) => child,
+            Err(error) => {
+                self.report_open_failure(path, error, cx);
+                return;
+            }
+        };
+        let path = path.to_path_buf();
+        self.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let check_path = path.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let status = child.wait();
+                    openwith::check_default_status(status, &check_path)
+                })
+                .await;
+            this.update(cx, |app, cx| {
+                if let Err(error) = result {
+                    app.report_open_failure(&path, error, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn report_open_failure(&mut self, path: &Path, error: String, cx: &mut Context<Self>) {
+        self.status = Some(error);
+        self.open_with_dialog(path.to_path_buf(), cx);
+        cx.notify();
     }
 
     pub(crate) fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            return;
+        }
         let paths = self.selected_paths();
         match paths.len() {
             0 => {}
@@ -3609,7 +3831,7 @@ impl FileManagerApp {
                     if path.is_dir() {
                         self.open_in_new_window(path, cx);
                     } else {
-                        self.open_with_default_app(&path, cx);
+                        self.open_file_path(&path, cx);
                     }
                 }
             }
@@ -3678,6 +3900,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_folder(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3691,6 +3917,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_file(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3704,6 +3934,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_csv_file(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3717,6 +3951,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_markdown_file(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3730,6 +3968,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_json_file(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3743,6 +3985,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_zip_file(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3756,6 +4002,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn new_shortcut(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.ensure_not_searching(cx);
         let dir = self.tab().path.clone();
@@ -3872,6 +4122,10 @@ impl FileManagerApp {
     }
 
     fn compress_selection_as(&mut self, format: ArchiveFormat, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         let paths = self.selected_paths();
         if paths.is_empty() {
@@ -3912,6 +4166,24 @@ impl FileManagerApp {
         match props::collect(&path) {
             Ok(info) => {
                 let is_dir = info.is_dir;
+                let is_symlink = info.is_symlink;
+                let link_target = info
+                    .link_target
+                    .as_ref()
+                    .map(|target| target.display().to_string());
+                let link_status = if is_symlink {
+                    Some(if info.link_valid {
+                        if info.link_target_is_dir {
+                            "Válido (carpeta)".to_string()
+                        } else {
+                            "Válido (archivo)".to_string()
+                        }
+                    } else {
+                        "Roto (el destino no existe)".to_string()
+                    })
+                } else {
+                    None
+                };
                 let cancel = Arc::new(AtomicBool::new(false));
                 let is_drive = path == Path::new("/") || places::is_mount_point(&path);
                 let (free_space, total_space) = if is_drive {
@@ -3939,6 +4211,9 @@ impl FileManagerApp {
                     group: info.group,
                     group_id: info.group_id,
                     is_dir,
+                    is_symlink,
+                    link_target,
+                    link_status,
                     items: None,
                     files: None,
                     folders: None,
@@ -4041,6 +4316,9 @@ impl FileManagerApp {
                     group: String::new(),
                     group_id: 0,
                     is_dir: false,
+                    is_symlink: false,
+                    link_target: None,
+                    link_status: None,
                     items: Some(paths.len() as u64),
                     files: None,
                     folders: None,
@@ -4059,7 +4337,7 @@ impl FileManagerApp {
 
     pub(crate) fn toggle_properties_bit(&mut self, bit: u32, cx: &mut Context<Self>) {
         if let Some(state) = self.properties.as_mut() {
-            if state.multiple {
+            if state.multiple || state.is_symlink {
                 return;
             }
             state.edit_mode ^= bit & 0o0777;
@@ -4070,7 +4348,7 @@ impl FileManagerApp {
 
     pub(crate) fn set_properties_executable(&mut self, executable: bool, cx: &mut Context<Self>) {
         if let Some(state) = self.properties.as_mut() {
-            if state.multiple {
+            if state.multiple || state.is_symlink {
                 return;
             }
             if executable {
@@ -4099,7 +4377,7 @@ impl FileManagerApp {
         let Some(state) = self.properties.as_ref() else {
             return;
         };
-        if state.multiple {
+        if state.multiple || state.is_symlink {
             if close {
                 self.properties = None;
             }
@@ -4367,6 +4645,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         let paths = self.selected_paths();
         if paths.is_empty() {
@@ -4391,7 +4673,15 @@ impl FileManagerApp {
         }
         let text = paths
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|path| {
+                if path.starts_with(places::trash_dir()) {
+                    ops::trash_original_path(path)
+                        .map(|original| original.display().to_string())
+                        .unwrap_or_else(|| path.display().to_string())
+                } else {
+                    path.display().to_string()
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -4477,6 +4767,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         let own_text = self.clipboard.as_ref().map(|clip| {
             clip.paths
@@ -4792,6 +5086,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn share_selection(&mut self, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         let paths: Vec<String> = self
             .selected_paths()
@@ -5551,6 +5849,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn pin_to_home(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.in_trash() || path.starts_with(places::trash_dir()) {
+            self.trash_blocked(cx);
+            return;
+        }
         if !self.pinned.contains(&path) {
             self.pinned.push(path);
             save_saved_lists(&self.pinned, &self.favorites);
@@ -5571,6 +5873,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn add_favorite(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.in_trash() || path.starts_with(places::trash_dir()) {
+            self.trash_blocked(cx);
+            return;
+        }
         if !self.favorites.contains(&path) {
             self.favorites.push(path);
             save_saved_lists(&self.pinned, &self.favorites);
@@ -6575,74 +6881,7 @@ impl FileManagerApp {
                 .is_some_and(|path| path.starts_with(places::trash_dir()));
         let mut items = Vec::new();
         if let Some(path) = target {
-            let is_dir = path.is_dir();
-            let is_archive = !is_dir && ArchiveFormat::from_path(&path).is_some();
-            let executable = !is_dir
-                && !in_trash
-                && std::fs::metadata(&path)
-                    .map(|meta| meta.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false);
             let multi = selected.len() > 1 && selected.contains(&path);
-            let pinned = self.pinned.contains(&path);
-            let favorite = self.favorites.contains(&path);
-            items.push(menu_item(
-                "Abrir",
-                Some(if is_dir { "folder_open" } else { "document" }),
-                Some("Enter"),
-                MenuAction::Open(path.clone()),
-                true,
-                false,
-                false,
-            ));
-            if executable {
-                items.push(menu_item(
-                    "Ejecutar",
-                    Some("play"),
-                    None,
-                    MenuAction::Execute(path.clone()),
-                    true,
-                    false,
-                    false,
-                ));
-            }
-            if !is_dir {
-                items.push(menu_item(
-                    "Abrir con...",
-                    Some("app_generic"),
-                    None,
-                    MenuAction::OpenWith(path.clone()),
-                    true,
-                    false,
-                    false,
-                ));
-            }
-            items.push(menu_item(
-                "Abrir en una pestaña nueva",
-                Some("add"),
-                None,
-                MenuAction::OpenInNewTab(path.clone()),
-                true,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Abrir en una ventana nueva",
-                Some("square_multiple"),
-                None,
-                MenuAction::OpenInNewWindow(path.clone()),
-                true,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Abrir en Terminal",
-                Some("code"),
-                None,
-                MenuAction::OpenTerminal(path.clone()),
-                !in_trash,
-                false,
-                false,
-            ));
             if in_trash {
                 items.push(menu_item(
                     "Restaurar",
@@ -6651,159 +6890,259 @@ impl FileManagerApp {
                     MenuAction::RestoreFromTrash,
                     true,
                     false,
-                    true,
-                ));
-            }
-            items.push(menu_item(
-                "Cortar",
-                Some("cut"),
-                Some("Ctrl+X"),
-                MenuAction::Cut,
-                true,
-                false,
-                true,
-            ));
-            items.push(menu_item(
-                "Copiar",
-                Some("copy"),
-                Some("Ctrl+C"),
-                MenuAction::Copy,
-                true,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Cambiar nombre",
-                Some("rename"),
-                Some("F2"),
-                MenuAction::Rename,
-                true,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Compartir",
-                Some("share"),
-                None,
-                MenuAction::Share,
-                true,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Eliminar",
-                Some("delete"),
-                Some("Supr"),
-                MenuAction::Delete,
-                true,
-                false,
-                false,
-            ));
-            if pinned {
-                items.push(menu_item(
-                    "Desanclar de Inicio",
-                    Some("home"),
-                    None,
-                    MenuAction::UnpinFromHome(path.clone()),
-                    true,
-                    false,
-                    true,
-                ));
-            } else {
-                items.push(menu_item(
-                    "Anclar a Inicio",
-                    Some("home"),
-                    None,
-                    MenuAction::PinToHome(path.clone()),
-                    true,
-                    false,
-                    true,
-                ));
-            }
-            if favorite {
-                items.push(menu_item(
-                    "Quitar de Favoritos",
-                    Some("checkmark_circle"),
-                    None,
-                    MenuAction::RemoveFavorite(path.clone()),
-                    true,
-                    false,
                     false,
                 ));
-            } else {
                 items.push(menu_item(
-                    "Agregar a Favoritos",
-                    Some("checkmark_circle"),
-                    None,
-                    MenuAction::AddFavorite(path.clone()),
-                    true,
-                    false,
-                    false,
-                ));
-            }
-            items.push(menu_item_submenu(
-                "Comprimir en",
-                Some("archive"),
-                self.compress_menu_items(!selected.is_empty()),
-                !selected.is_empty(),
-                true,
-            ));
-            if is_archive {
-                items.push(menu_item(
-                    "Extraer todo",
-                    Some("folder_open"),
-                    None,
-                    MenuAction::Extract(path.clone()),
+                    "Eliminar permanentemente",
+                    Some("delete"),
+                    Some("Mayús+Supr"),
+                    MenuAction::Delete,
                     true,
                     false,
                     false,
                 ));
                 items.push(menu_item(
-                    "Extraer aquí",
-                    Some("folder_open"),
-                    None,
-                    MenuAction::ExtractHere(path.clone()),
+                    "Copiar como ruta de acceso",
+                    Some("copy"),
+                    Some("Ctrl+Shift+C"),
+                    if multi {
+                        MenuAction::CopyPathSelection
+                    } else {
+                        MenuAction::CopyPath(path.clone())
+                    },
                     true,
                     false,
-                    false,
+                    true,
                 ));
-            }
-            items.push(menu_item(
-                "Copiar como ruta de acceso",
-                Some("copy"),
-                Some("Ctrl+Shift+C"),
-                if multi {
-                    MenuAction::CopyPathSelection
+                let properties_action = if multi {
+                    MenuAction::PropertiesSelection
                 } else {
-                    MenuAction::CopyPath(path.clone())
-                },
-                true,
-                false,
-                true,
-            ));
-            items.push(menu_item(
-                "Eliminar permanentemente",
-                Some("delete"),
-                Some("Mayús+Supr"),
-                MenuAction::DeletePermanent,
-                true,
-                false,
-                false,
-            ));
-            let properties_action = if multi {
-                MenuAction::PropertiesSelection
+                    MenuAction::Properties(path.clone())
+                };
+                items.push(menu_item(
+                    "Propiedades",
+                    Some("info"),
+                    Some("Alt+Enter"),
+                    properties_action,
+                    true,
+                    false,
+                    true,
+                ));
             } else {
-                MenuAction::Properties(path)
-            };
-            items.push(menu_item(
-                "Propiedades",
-                Some("info"),
-                Some("Alt+Enter"),
-                properties_action,
-                true,
-                false,
-                true,
-            ));
+                let is_dir = path.is_dir();
+                let is_archive = !is_dir && ArchiveFormat::from_path(&path).is_some();
+                let executable = !is_dir && is_executable_file(&path);
+                let pinned = self.pinned.contains(&path);
+                let favorite = self.favorites.contains(&path);
+                items.push(menu_item(
+                    "Abrir",
+                    Some(if is_dir { "folder_open" } else { "document" }),
+                    Some("Enter"),
+                    MenuAction::Open(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+                if executable {
+                    items.push(menu_item(
+                        "Ejecutar",
+                        Some("play"),
+                        None,
+                        MenuAction::Execute(path.clone()),
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                if !is_dir {
+                    items.push(menu_item(
+                        "Abrir con...",
+                        Some("app_generic"),
+                        None,
+                        MenuAction::OpenWith(path.clone()),
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                items.push(menu_item(
+                    "Abrir en una pestaña nueva",
+                    Some("add"),
+                    None,
+                    MenuAction::OpenInNewTab(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Abrir en una ventana nueva",
+                    Some("square_multiple"),
+                    None,
+                    MenuAction::OpenInNewWindow(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Abrir en Terminal",
+                    Some("code"),
+                    None,
+                    MenuAction::OpenTerminal(path.clone()),
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Cortar",
+                    Some("cut"),
+                    Some("Ctrl+X"),
+                    MenuAction::Cut,
+                    true,
+                    false,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Copiar",
+                    Some("copy"),
+                    Some("Ctrl+C"),
+                    MenuAction::Copy,
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Cambiar nombre",
+                    Some("rename"),
+                    Some("F2"),
+                    MenuAction::Rename,
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Compartir",
+                    Some("share"),
+                    None,
+                    MenuAction::Share,
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Eliminar",
+                    Some("delete"),
+                    Some("Supr"),
+                    MenuAction::Delete,
+                    true,
+                    false,
+                    false,
+                ));
+                if pinned {
+                    items.push(menu_item(
+                        "Desanclar de Inicio",
+                        Some("home"),
+                        None,
+                        MenuAction::UnpinFromHome(path.clone()),
+                        true,
+                        false,
+                        true,
+                    ));
+                } else {
+                    items.push(menu_item(
+                        "Anclar a Inicio",
+                        Some("home"),
+                        None,
+                        MenuAction::PinToHome(path.clone()),
+                        true,
+                        false,
+                        true,
+                    ));
+                }
+                if favorite {
+                    items.push(menu_item(
+                        "Quitar de Favoritos",
+                        Some("checkmark_circle"),
+                        None,
+                        MenuAction::RemoveFavorite(path.clone()),
+                        true,
+                        false,
+                        false,
+                    ));
+                } else {
+                    items.push(menu_item(
+                        "Agregar a Favoritos",
+                        Some("checkmark_circle"),
+                        None,
+                        MenuAction::AddFavorite(path.clone()),
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                items.push(menu_item_submenu(
+                    "Comprimir en",
+                    Some("archive"),
+                    self.compress_menu_items(!selected.is_empty()),
+                    !selected.is_empty(),
+                    true,
+                ));
+                if is_archive {
+                    items.push(menu_item(
+                        "Extraer todo",
+                        Some("folder_open"),
+                        None,
+                        MenuAction::Extract(path.clone()),
+                        true,
+                        false,
+                        false,
+                    ));
+                    items.push(menu_item(
+                        "Extraer aquí",
+                        Some("folder_open"),
+                        None,
+                        MenuAction::ExtractHere(path.clone()),
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                items.push(menu_item(
+                    "Copiar como ruta de acceso",
+                    Some("copy"),
+                    Some("Ctrl+Shift+C"),
+                    if multi {
+                        MenuAction::CopyPathSelection
+                    } else {
+                        MenuAction::CopyPath(path.clone())
+                    },
+                    true,
+                    false,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Eliminar permanentemente",
+                    Some("delete"),
+                    Some("Mayús+Supr"),
+                    MenuAction::DeletePermanent,
+                    true,
+                    false,
+                    false,
+                ));
+                let properties_action = if multi {
+                    MenuAction::PropertiesSelection
+                } else {
+                    MenuAction::Properties(path.clone())
+                };
+                items.push(menu_item(
+                    "Propiedades",
+                    Some("info"),
+                    Some("Alt+Enter"),
+                    properties_action,
+                    true,
+                    false,
+                    true,
+                ));
+            }
         } else {
             let current = self.tab().path.clone();
             let has_undo = !self.undo_stack.is_empty();
@@ -6831,91 +7170,92 @@ impl FileManagerApp {
                 false,
                 false,
             ));
-            items.push(menu_item_submenu(
-                "Nuevo",
-                Some("add"),
-                self.new_menu_items(),
-                true,
-                true,
-            ));
-            items.push(menu_item(
-                "Pegar",
-                Some("clipboard_paste"),
-                Some("Ctrl+V"),
-                MenuAction::Paste,
-                has_clip,
-                false,
-                true,
-            ));
-            items.push(menu_item(
-                "Deshacer",
-                Some("arrow_left"),
-                Some("Ctrl+Z"),
-                MenuAction::Undo,
-                has_undo,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Rehacer",
-                Some("arrow_right"),
-                Some("Ctrl+Y"),
-                MenuAction::Redo,
-                has_redo,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Abrir en Terminal",
-                Some("code"),
-                None,
-                MenuAction::OpenTerminal(current.clone()),
-                true,
-                false,
-                true,
-            ));
-            items.push(menu_item(
-                "Seleccionar todo",
-                Some("checkmark"),
-                Some("Ctrl+A"),
-                MenuAction::SelectAll,
-                true,
-                false,
-                true,
-            ));
-            items.push(menu_item(
-                "Invertir selección",
-                Some("checkmark_circle"),
-                None,
-                MenuAction::InvertSelection,
-                true,
-                false,
-                false,
-            ));
-            items.push(menu_item(
-                "Copiar como ruta de acceso",
-                Some("copy"),
-                Some("Ctrl+Shift+C"),
-                MenuAction::CopyPath(current.clone()),
-                true,
-                false,
-                true,
-            ));
-            items.push(menu_item(
-                "Propiedades",
-                Some("info"),
-                None,
-                MenuAction::Properties(current),
-                true,
-                false,
-                true,
-            ));
             if in_trash {
                 items.push(menu_item(
                     "Vaciar Papelera de reciclaje",
                     Some("delete"),
                     None,
                     MenuAction::EmptyTrash,
+                    true,
+                    false,
+                    true,
+                ));
+            } else {
+                items.push(menu_item_submenu(
+                    "Nuevo",
+                    Some("add"),
+                    self.new_menu_items(),
+                    true,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Pegar",
+                    Some("clipboard_paste"),
+                    Some("Ctrl+V"),
+                    MenuAction::Paste,
+                    has_clip,
+                    false,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Deshacer",
+                    Some("arrow_left"),
+                    Some("Ctrl+Z"),
+                    MenuAction::Undo,
+                    has_undo,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Rehacer",
+                    Some("arrow_right"),
+                    Some("Ctrl+Y"),
+                    MenuAction::Redo,
+                    has_redo,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Abrir en Terminal",
+                    Some("code"),
+                    None,
+                    MenuAction::OpenTerminal(current.clone()),
+                    true,
+                    false,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Seleccionar todo",
+                    Some("checkmark"),
+                    Some("Ctrl+A"),
+                    MenuAction::SelectAll,
+                    true,
+                    false,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Invertir selección",
+                    Some("checkmark_circle"),
+                    None,
+                    MenuAction::InvertSelection,
+                    true,
+                    false,
+                    false,
+                ));
+                items.push(menu_item(
+                    "Copiar como ruta de acceso",
+                    Some("copy"),
+                    Some("Ctrl+Shift+C"),
+                    MenuAction::CopyPath(current.clone()),
+                    true,
+                    false,
+                    true,
+                ));
+                items.push(menu_item(
+                    "Propiedades",
+                    Some("info"),
+                    None,
+                    MenuAction::Properties(current),
                     true,
                     false,
                     true,
@@ -6939,6 +7279,9 @@ impl FileManagerApp {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.in_trash() {
+            return;
+        }
         self.finish_rename(cx);
         let items = self.new_menu_items();
         self.push_root_menu(pos, items, anchor);
@@ -7060,7 +7403,6 @@ impl FileManagerApp {
                 false,
                 true,
             ),
-            menu_item_submenu("Nuevo", Some("add"), self.new_menu_items(), true, true),
             menu_item(
                 "Nueva pestaña",
                 Some("add"),
@@ -7116,15 +7458,6 @@ impl FileManagerApp {
                 false,
             ),
             menu_item(
-                "Abrir en Terminal",
-                Some("code"),
-                None,
-                MenuAction::OpenTerminal(current.clone()),
-                true,
-                false,
-                true,
-            ),
-            menu_item(
                 "Panel de detalles",
                 Some("text_description"),
                 Some("Alt+Mayús+P"),
@@ -7152,6 +7485,24 @@ impl FileManagerApp {
                 true,
             ),
         ];
+        if !in_trash {
+            items.push(menu_item_submenu(
+                "Nuevo",
+                Some("add"),
+                self.new_menu_items(),
+                true,
+                true,
+            ));
+            items.push(menu_item(
+                "Abrir en Terminal",
+                Some("code"),
+                None,
+                MenuAction::OpenTerminal(current.clone()),
+                true,
+                false,
+                true,
+            ));
+        }
         if in_trash {
             items.push(menu_item(
                 "Vaciar Papelera de reciclaje",
@@ -7488,6 +7839,10 @@ impl FileManagerApp {
     }
 
     pub(crate) fn open_terminal_at(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.in_trash() || path.starts_with(places::trash_dir()) {
+            self.trash_blocked(cx);
+            return;
+        }
         self.finish_rename(cx);
         self.menus.clear();
         let dir = if path.is_dir() {
@@ -7845,11 +8200,7 @@ impl FileManagerApp {
             MenuAction::ExtractHere(path) => self.extract_selection(path, true, cx),
             MenuAction::Execute(path) => {
                 self.finish_rename(cx);
-                match ops::run_program(&path) {
-                    Ok(()) => self.status = None,
-                    Err(error) => self.status = Some(error),
-                }
-                cx.notify();
+                self.execute_path(&path, cx);
             }
             MenuAction::Properties(path) => self.open_properties(path, cx),
             MenuAction::PropertiesSelection => self.open_properties_for_selection(cx),
@@ -7880,7 +8231,14 @@ impl FileManagerApp {
             MenuAction::Eject(path) => self.unmount_place(path, true, cx),
             MenuAction::Mount(target) => self.mount_target(target, cx),
             MenuAction::CopyPath(path) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                let text = if path.starts_with(places::trash_dir()) {
+                    ops::trash_original_path(&path)
+                        .map(|original| original.display().to_string())
+                        .unwrap_or_else(|| path.display().to_string())
+                } else {
+                    path.display().to_string()
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.status = None;
                 self.menus.clear();
                 cx.notify();

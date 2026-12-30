@@ -479,17 +479,54 @@ pub fn launch(app: &AppEntry, path: &Path) -> Result<(), String> {
         .map_err(|error| format!("No se pudo abrir con {}: {error}", app.name))
 }
 
-pub fn launch_default(path: &Path) -> Result<(), String> {
-    match Command::new("xdg-open").arg(path).spawn() {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Command::new("gio")
-            .arg("open")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|gio_error| format!("No se pudo abrir: {gio_error}")),
+pub fn spawn_default(path: &Path) -> Result<std::process::Child, String> {
+    let mut xdg = Command::new("xdg-open");
+    xdg.arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match xdg.spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut gio = Command::new("gio");
+            gio.arg("open")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            gio.spawn()
+                .map_err(|gio_error| format!("No se pudo abrir: {gio_error}"))
+        }
         Err(error) => Err(format!("No se pudo abrir: {error}")),
     }
+}
+
+pub fn check_default_status(
+    status: std::io::Result<std::process::ExitStatus>,
+    path: &Path,
+) -> Result<(), String> {
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.display().to_string());
+            let code = status
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            Err(format!("No se pudo abrir «{name}» (código {code})"))
+        }
+        Err(error) => Err(format!("No se pudo abrir «{}»: {error}", path.display())),
+    }
+}
+
+pub fn launch_default(path: &Path) -> Result<(), String> {
+    let mut child = spawn_default(path)?;
+    let status = child.wait();
+    check_default_status(status, path)
 }
 
 #[cfg(test)]
@@ -613,6 +650,20 @@ MimeType=text/plain;application/x-zerosize;
             expand_exec(&["app".into(), "--file=%f".into(), "%i".into()], path),
             vec!["app", "--file=/tmp/foto.png"]
         );
+    }
+
+    #[test]
+    fn default_launch_reports_failures() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let path = Path::new("/tmp/raro.zzz");
+        let ok = check_default_status(Ok(ExitStatus::from_raw(0)), path);
+        assert!(ok.is_ok());
+        let failed = check_default_status(Ok(ExitStatus::from_raw(4 << 8)), path).unwrap_err();
+        assert!(failed.contains("raro.zzz"));
+        assert!(failed.contains("código 4"));
+        let signaled = check_default_status(Ok(ExitStatus::from_raw(9)), path).unwrap_err();
+        assert!(signaled.contains("código ?"));
     }
 
     #[test]

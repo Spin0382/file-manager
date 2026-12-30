@@ -609,9 +609,13 @@ pub fn trash(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
 
 #[allow(dead_code)]
 pub fn trash_original_path(trashed_path: &Path) -> Option<PathBuf> {
+    trash_info(trashed_path).map(|(path, _)| path)
+}
+
+pub fn trash_info(trashed_path: &Path) -> Option<(PathBuf, String)> {
     let info = trash_info_path(trashed_path)?;
     let content = fs::read_to_string(info).ok()?;
-    parse_trashinfo(&content).map(|(path, _)| path)
+    parse_trashinfo(&content)
 }
 
 pub fn restore_from_trash(trashed_path: &Path) -> Result<PathBuf, String> {

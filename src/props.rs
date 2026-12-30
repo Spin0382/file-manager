@@ -21,6 +21,10 @@ pub struct PropertyInfo {
     pub kind: &'static str,
     pub location: String,
     pub is_dir: bool,
+    pub is_symlink: bool,
+    pub link_target: Option<PathBuf>,
+    pub link_valid: bool,
+    pub link_target_is_dir: bool,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
@@ -39,6 +43,16 @@ pub struct PropertyInfo {
 }
 
 pub fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    let meta = stdfs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            "No se pudieron cambiar los permisos: permiso denegado".to_string()
+        } else {
+            format!("No se pudieron cambiar los permisos: {error}")
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err("No se pueden cambiar los permisos de un acceso directo".to_string());
+    }
     let permissions = stdfs::Permissions::from_mode(mode & 0o7777);
     stdfs::set_permissions(path, permissions).map_err(|error| {
         if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -118,13 +132,22 @@ fn group_name(gid: u32) -> Option<String> {
 }
 
 pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
-    let meta = stdfs::metadata(path)
-        .or_else(|_| stdfs::symlink_metadata(path))
+    let link_meta = stdfs::symlink_metadata(path)
         .map_err(|error| format!("No se pudo leer la información: {error}"))?;
-    let is_dir = meta.is_dir();
-    let is_symlink = stdfs::symlink_metadata(path)
-        .map(|link| link.file_type().is_symlink())
-        .unwrap_or(false);
+    let is_symlink = link_meta.file_type().is_symlink();
+    let target_meta = if is_symlink {
+        stdfs::metadata(path).ok()
+    } else {
+        None
+    };
+    let is_dir = !is_symlink && link_meta.is_dir();
+    let link_valid = is_symlink && target_meta.is_some();
+    let link_target_is_dir = target_meta.as_ref().is_some_and(|target| target.is_dir());
+    let link_target = if is_symlink {
+        stdfs::read_link(path).ok()
+    } else {
+        None
+    };
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -139,19 +162,23 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
         .parent()
         .map(|parent| parent.display().to_string())
         .unwrap_or_default();
-    let mode = meta.permissions().mode();
-    let uid = meta.uid();
-    let gid = meta.gid();
+    let mode = link_meta.permissions().mode();
+    let uid = link_meta.uid();
+    let gid = link_meta.gid();
     Ok(PropertyInfo {
         path: path.to_path_buf(),
         name,
-        kind: fs::type_label_for(is_dir, &ext),
+        kind: fs::type_label_parts(is_dir, is_symlink, &ext),
         location,
         is_dir,
-        size: if is_dir { None } else { Some(meta.len()) },
-        modified: meta.modified().ok(),
-        created: meta.created().ok(),
-        accessed: meta.accessed().ok(),
+        is_symlink,
+        link_target,
+        link_valid,
+        link_target_is_dir,
+        size: if is_dir { None } else { Some(link_meta.len()) },
+        modified: link_meta.modified().ok(),
+        created: link_meta.created().ok(),
+        accessed: link_meta.accessed().ok(),
         permissions: format_permissions(mode),
         permissions_octal: format!("{:04o}", mode & 0o7777),
         mode: mode & 0o7777,
@@ -281,6 +308,51 @@ mod tests {
         assert!(folder.is_dir);
         assert_eq!(folder.size, None);
         assert_eq!(folder.kind, "carpeta");
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlink_properties_report_link_and_refuse_chmod() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("destino.txt");
+        stdfs::write(&target, b"hola").unwrap();
+        stdfs::set_permissions(&target, stdfs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("enlace");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let info = collect(&link).unwrap();
+        assert!(info.is_symlink);
+        assert!(!info.is_dir);
+        assert_eq!(info.kind, "acceso directo");
+        assert_eq!(info.link_target.as_deref(), Some(target.as_path()));
+        assert!(info.link_valid);
+        assert!(!info.link_target_is_dir);
+        assert!(set_mode(&link, 0o777).is_err());
+        let target_mode = stdfs::symlink_metadata(&target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(target_mode, 0o644);
+
+        let broken = dir.join("enlace_roto");
+        std::os::unix::fs::symlink(dir.join("no-existe"), &broken).unwrap();
+        let broken_info = collect(&broken).unwrap();
+        assert!(broken_info.is_symlink);
+        assert_eq!(broken_info.kind, "acceso directo");
+        assert!(!broken_info.link_valid);
+        assert!(broken_info.link_target.is_some());
+        assert!(set_mode(&broken, 0o777).is_err());
+
+        let folder = dir.join("carpeta");
+        stdfs::create_dir_all(&folder).unwrap();
+        let folder_link = dir.join("enlace_carpeta");
+        std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
+        let folder_info = collect(&folder_link).unwrap();
+        assert!(folder_info.is_symlink);
+        assert!(!folder_info.is_dir);
+        assert_eq!(folder_info.kind, "acceso directo");
+        assert!(folder_info.link_target_is_dir);
+        assert!(folder_info.link_valid);
         let _ = stdfs::remove_dir_all(&dir);
     }
 
