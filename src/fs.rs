@@ -350,7 +350,7 @@ pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
     }
     match ext {
         "pdf" => "documento PDF",
-        "txt" | "log" | "rst" => "documento de texto sin formato",
+        "txt" | "log" | "rst" | "conf" | "cfg" | "ini" => "documento de texto sin formato",
         "doc" | "docx" | "odt" => "documento de Word",
         "csv" => "hoja de cálculo CSV",
         "json" => "archivo JSON",
@@ -363,21 +363,23 @@ pub fn type_label_for(is_dir: bool, ext: &str) -> &'static str {
         "gif" => "imagen GIF",
         "webp" => "imagen WebP",
         "svg" => "imagen SVG",
-        "bmp" | "ico" | "tiff" | "heic" => "imagen",
+        "bmp" | "ico" | "tiff" | "tif" | "heic" => "imagen",
         "mp3" => "archivo de audio MP3",
-        "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => "archivo de audio",
+        "flac" | "ogg" | "oga" | "wav" | "m4a" | "aac" | "opus" => "archivo de audio",
         "mp4" | "m4v" => "vídeo MP4",
         "mkv" => "vídeo MKV",
         "avi" => "vídeo AVI",
         "mov" => "vídeo MOV",
         "webm" => "vídeo WebM",
+        "wmv" => "vídeo WMV",
+        "flv" => "vídeo FLV",
         "zip" => "carpeta comprimida (en zip)",
         "7z" => "archivo 7z",
         "rar" => "archivo RAR",
-        "tar" | "gz" | "xz" | "bz2" | "zst" => "archivo comprimido",
-        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
-        | "go" | "sh" | "bash" | "zsh" | "html" | "css" | "toml" | "yaml" | "yml" | "xml"
-        | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "archivo de código",
+        "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "tbz2" | "zst" => "archivo comprimido",
+        "rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java"
+        | "kt" | "go" | "sh" | "bash" | "zsh" | "html" | "htm" | "css" | "toml" | "yaml"
+        | "yml" | "xml" | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "archivo de código",
         "ttf" | "otf" | "woff" | "woff2" => "archivo de fuente",
         "appimage" => "paquete de aplicación AppImage",
         "deb" => "paquete Debian",
@@ -403,13 +405,14 @@ pub fn file_icon_name(is_dir: bool, is_symlink: bool, ext: &str) -> &'static str
         return "folder";
     }
     match ext {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "heic" => {
-            "file_image"
-        }
-        "mp3" | "flac" | "ogg" | "wav" | "m4a" | "aac" | "opus" => "file_audio",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tiff" | "tif"
+        | "heic" => "file_image",
+        "mp3" | "flac" | "ogg" | "oga" | "wav" | "m4a" | "aac" | "opus" => "file_audio",
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => "file_video",
         "zip" => "file_zip",
-        "tar" | "gz" | "xz" | "bz2" | "7z" | "rar" | "zst" => "file_archive",
+        "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "tbz2" | "7z" | "rar" | "zst" => {
+            "file_archive"
+        }
         "pdf" => "file_pdf",
         "ttf" | "otf" | "woff" | "woff2" => "file_font",
         "csv" => "file_csv",
@@ -418,9 +421,9 @@ pub fn file_icon_name(is_dir: bool, is_symlink: bool, ext: &str) -> &'static str
         "doc" | "docx" | "odt" => "file_doc",
         "md" => "file_md",
         "txt" | "log" | "conf" | "cfg" | "ini" | "rst" | "rtf" => "file_txt",
-        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java" | "kt"
-        | "go" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua"
-        | "rb" | "php" | "swift" | "dart" => "file_code",
+        "rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "h" | "cpp" | "hpp" | "java"
+        | "kt" | "go" | "html" | "htm" | "css" | "json" | "toml" | "yaml" | "yml" | "xml"
+        | "sql" | "lua" | "rb" | "php" | "swift" | "dart" => "file_code",
         "sh" | "bash" | "zsh" | "run" => "file_terminal",
         "appimage" => "file_appimage",
         "deb" | "rpm" => "file_deb",
@@ -645,5 +648,37 @@ mod tests {
         assert_eq!(type_label_for(false, "iso"), "imagen de disco");
         assert_eq!(type_label_for(false, "img"), "imagen de disco");
         assert_eq!(type_label_for(false, "desconocido"), "archivo");
+    }
+
+    #[test]
+    fn type_labels_and_icons_cover_common_extensions() {
+        assert_eq!(
+            type_label_for(false, "conf"),
+            "documento de texto sin formato"
+        );
+        assert_eq!(file_icon_name(false, false, "conf"), "file_txt");
+        assert_eq!(type_label_for(false, "wmv"), "vídeo WMV");
+        assert_eq!(file_icon_name(false, false, "wmv"), "file_video");
+        assert_eq!(type_label_for(false, "flv"), "vídeo FLV");
+        assert_eq!(file_icon_name(false, false, "flv"), "file_video");
+        assert_eq!(type_label_for(false, "htm"), "archivo de código");
+        assert_eq!(file_icon_name(false, false, "htm"), "file_code");
+        assert_eq!(type_label_for(false, "mjs"), "archivo de código");
+        assert_eq!(file_icon_name(false, false, "mjs"), "file_code");
+        assert_eq!(type_label_for(false, "oga"), "archivo de audio");
+        assert_eq!(file_icon_name(false, false, "oga"), "file_audio");
+        assert_eq!(type_label_for(false, "tif"), "imagen");
+        assert_eq!(file_icon_name(false, false, "tif"), "file_image");
+        assert_eq!(type_label_for(false, "tgz"), "archivo comprimido");
+        assert_eq!(file_icon_name(false, false, "tgz"), "file_archive");
+        assert_eq!(type_label_for(false, "txz"), "archivo comprimido");
+        assert_eq!(file_icon_name(false, false, "txz"), "file_archive");
+        assert_eq!(type_label_for(false, "tbz2"), "archivo comprimido");
+        assert_eq!(file_icon_name(false, false, "tbz2"), "file_archive");
+        assert_eq!(
+            type_label_for(false, "appimage"),
+            "paquete de aplicación AppImage"
+        );
+        assert_eq!(file_icon_name(false, false, "appimage"), "file_appimage");
     }
 }

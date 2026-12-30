@@ -122,6 +122,7 @@ pub const ICON_SIZE_MIN: f32 = 48.0;
 pub const ICON_SIZE_MAX: f32 = 160.0;
 pub const ICON_SIZE_DEFAULT: f32 = 96.0;
 const FOLDER_CACHE_LIMIT: usize = 8;
+const THUMB_CACHE_LIMIT: usize = 64;
 const THUMB_NOTIFY_INTERVAL: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Debug)]
@@ -2295,6 +2296,23 @@ fn lru_insert(order: &mut VecDeque<PathBuf>, path: &Path, limit: usize) -> Optio
     } else {
         None
     }
+}
+
+fn thumb_cache_evictions(
+    order: &mut VecDeque<PathBuf>,
+    visible: &HashSet<PathBuf>,
+    limit: usize,
+) -> Vec<PathBuf> {
+    let mut evicted = Vec::new();
+    while order.len() > limit {
+        let Some(position) = order.iter().position(|path| !visible.contains(path)) else {
+            break;
+        };
+        if let Some(path) = order.remove(position) {
+            evicted.push(path);
+        }
+    }
+    evicted
 }
 
 fn parse_settings(content: &str) -> Settings {
@@ -5612,12 +5630,41 @@ impl FileManagerApp {
         }
     }
 
+    fn cancel_pending_thumbs(&mut self) {
+        self.thumb_queue.clear();
+        let loading: HashSet<PathBuf> = self
+            .thumbs
+            .iter()
+            .filter_map(|(path, state)| match state {
+                ThumbState::Loading => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if loading.is_empty() {
+            return;
+        }
+        for path in &loading {
+            self.thumbs.remove(path);
+        }
+        self.thumb_order.retain(|path| !loading.contains(path));
+    }
+
+    fn remove_thumb(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match self.thumbs.remove(path) {
+            Some(ThumbState::Ready(image)) => cx.drop_image(image, None),
+            Some(ThumbState::Loading) => {
+                self.thumb_queue.retain(|queued| queued.as_path() != path);
+            }
+            Some(ThumbState::Failed) | None => {}
+        }
+    }
+
     fn sync_thumbs_dir(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.thumbs_dir.as_deref() == Some(path) {
             return;
         }
         self.thumbs_dir = Some(path.to_path_buf());
-        self.clear_thumbs(cx);
+        self.cancel_pending_thumbs();
         self.clear_preview(cx);
     }
 
@@ -5625,8 +5672,8 @@ impl FileManagerApp {
         if !self.settings.previews {
             return;
         }
+        let visible: HashSet<PathBuf> = paths.iter().cloned().collect();
         let mut queued = false;
-        let mut visible_count = 0usize;
         for path in paths {
             if !thumbs::is_previewable(path) {
                 continue;
@@ -5637,25 +5684,9 @@ impl FileManagerApp {
                 queued = true;
             }
             let _ = lru_insert(&mut self.thumb_order, path, usize::MAX);
-            visible_count += 1;
         }
-        while self.thumb_order.len() > visible_count {
-            let Some(evicted) = self.thumb_order.pop_front() else {
-                break;
-            };
-            let Some(state) = self.thumbs.remove(&evicted) else {
-                continue;
-            };
-            match state {
-                ThumbState::Ready(image) => cx.drop_image(image, None),
-                ThumbState::Loading => {
-                    self.thumb_queue
-                        .retain(|queued_path| queued_path != &evicted);
-                }
-                ThumbState::Failed => {
-                    self.thumbs.insert(evicted, ThumbState::Failed);
-                }
-            }
+        for evicted in thumb_cache_evictions(&mut self.thumb_order, &visible, THUMB_CACHE_LIMIT) {
+            self.remove_thumb(&evicted, cx);
         }
         if queued && !self.thumb_worker_running {
             self.thumb_worker_running = true;
@@ -10317,6 +10348,46 @@ mod tests {
         assert_eq!(lru_insert(&mut order, &a, 3), None);
         assert_eq!(order.len(), 3);
         assert_eq!(order.back(), Some(&a));
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_cache_keeps_entries_under_limit_across_folders() {
+        let mut order = VecDeque::from(vec![
+            PathBuf::from("/carpeta-a/foto1.png"),
+            PathBuf::from("/carpeta-a/foto2.png"),
+        ]);
+        let visible = HashSet::from([PathBuf::from("/carpeta-b/foto1.png")]);
+        assert!(thumb_cache_evictions(&mut order, &visible, 64).is_empty());
+        assert_eq!(order.len(), 2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_cache_evicts_least_recent_non_visible_entries() {
+        let mut order = VecDeque::from(vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+            PathBuf::from("/d"),
+        ]);
+        let visible = HashSet::from([PathBuf::from("/a"), PathBuf::from("/d")]);
+        let evicted = thumb_cache_evictions(&mut order, &visible, 2);
+        assert_eq!(evicted, vec![PathBuf::from("/b"), PathBuf::from("/c")]);
+        assert_eq!(
+            order,
+            VecDeque::from(vec![PathBuf::from("/a"), PathBuf::from("/d")])
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn thumb_cache_never_evicts_visible_entries() {
+        let mut order = VecDeque::from(vec![
+            PathBuf::from("/a"),
+            PathBuf::from("/b"),
+            PathBuf::from("/c"),
+        ]);
+        let visible: HashSet<PathBuf> = order.iter().cloned().collect();
+        assert!(thumb_cache_evictions(&mut order, &visible, 2).is_empty());
+        assert_eq!(order.len(), 3);
     }
 
     #[::core::prelude::v1::test]

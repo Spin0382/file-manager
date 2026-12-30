@@ -15,6 +15,9 @@ const SOURCE_MAGIC: &[u8; 4] = b"FMSR";
 const HEADER_LEN: usize = 4 + 8 + 4 + 8 + 4 + 4;
 const SOURCE_HEADER_LEN: usize = 4 + 8 + 4 + 8;
 const SQUASHFS_HEADER_LEN: usize = 96;
+const APPIMAGE_ICON_SIZE: u32 = 512;
+const MAX_APPIMAGE_SVG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_APPIMAGE_PNG_CANDIDATES: usize = 8;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_image(path: &Path) -> bool {
@@ -363,10 +366,10 @@ fn render_pdf_png(path: &Path, cache_root: &Path) -> Option<Vec<u8>> {
 
 fn load_pdf_image(path: &Path, stamp: (i64, u32, u64), cache_root: &Path) -> Option<RgbaImage> {
     let source_path = cache_root.join(source_cache_file_name(path));
-    if let Some(bytes) = read_source_cache(&source_path, stamp) {
-        return image::load_from_memory(&bytes)
-            .ok()
-            .map(|image| image.to_rgba8());
+    if let Some(bytes) = read_source_cache(&source_path, stamp)
+        && let Ok(image) = image::load_from_memory(&bytes)
+    {
+        return Some(image.to_rgba8());
     }
     let bytes = render_pdf_png(path, cache_root)?;
     let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
@@ -448,13 +451,13 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
         || text.contains("<svg")
 }
 
-fn extract_appimage_icon(path: &Path, offset: u64) -> Option<Vec<u8>> {
+fn unsquashfs_cat(path: &Path, offset: u64, entry: &str) -> Option<Vec<u8>> {
     let output = Command::new("unsquashfs")
         .arg("-o")
         .arg(offset.to_string())
         .arg("-cat")
         .arg(path)
-        .arg(".DirIcon")
+        .arg(entry)
         .output()
         .ok()?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -463,23 +466,204 @@ fn extract_appimage_icon(path: &Path, offset: u64) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
+fn extract_appimage_icon(path: &Path, offset: u64) -> Option<Vec<u8>> {
+    unsquashfs_cat(path, offset, ".DirIcon")
+}
+
+fn appimage_png_rank(path: &str) -> u32 {
+    let resolution = path
+        .split('/')
+        .filter_map(|segment| {
+            let (width, height) = segment.split_once('x')?;
+            if width != height {
+                return None;
+            }
+            let size = width.parse::<u32>().ok()?;
+            Some(size.min(APPIMAGE_ICON_SIZE))
+        })
+        .max()
+        .unwrap_or(0);
+    let source: u32 = if path.starts_with("usr/share/icons/") {
+        2
+    } else {
+        1
+    };
+    let apps = u32::from(path.contains("/apps/"));
+    resolution * 4 + source * 16 + apps * 8
+}
+
+fn appimage_png_candidates(listing: &str) -> Vec<String> {
+    let mut candidates: Vec<(u32, String)> = Vec::new();
+    for line in listing.lines() {
+        let line = line.trim();
+        let path = line.strip_prefix("squashfs-root/").unwrap_or(line);
+        if !path.starts_with("usr/share/icons/") && !path.starts_with("usr/share/pixmaps/") {
+            continue;
+        }
+        let Some((_, extension)) = path.rsplit_once('.') else {
+            continue;
+        };
+        if !extension.eq_ignore_ascii_case("png") {
+            continue;
+        }
+        if path.contains(" -> ")
+            || path.chars().any(|ch| ch.is_control())
+            || path
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        candidates.push((appimage_png_rank(path), path.to_string()));
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    candidates.dedup_by(|left, right| left.1 == right.1);
+    candidates.into_iter().map(|(_, path)| path).collect()
+}
+
+fn extract_appimage_png(path: &Path, offset: u64) -> Option<Vec<u8>> {
+    let output = Command::new("unsquashfs")
+        .arg("-o")
+        .arg(offset.to_string())
+        .arg("-l")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    for candidate in appimage_png_candidates(&listing)
+        .into_iter()
+        .take(MAX_APPIMAGE_PNG_CANDIDATES)
+    {
+        if let Some(bytes) = unsquashfs_cat(path, offset, &candidate)
+            && image::load_from_memory(&bytes).is_ok()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn rasterize_svg(svg: &[u8], cache_root: &Path) -> Option<Vec<u8>> {
+    if svg.is_empty() || svg.len() > MAX_APPIMAGE_SVG_BYTES {
+        return None;
+    }
+    fs::create_dir_all(cache_root).ok()?;
+    let counter = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = format!("fm-svg-{}-{counter}", std::process::id());
+    let svg_path = cache_root.join(format!("{base}.svg"));
+    let png_path = cache_root.join(format!("{base}.png"));
+    if fs::write(&svg_path, svg).is_err() {
+        let _ = fs::remove_file(&svg_path);
+        return None;
+    }
+    let svg_text = svg_path.to_string_lossy().into_owned();
+    let png_text = png_path.to_string_lossy().into_owned();
+    let size = APPIMAGE_ICON_SIZE.to_string();
+    let box_size = format!("{APPIMAGE_ICON_SIZE}x{APPIMAGE_ICON_SIZE}");
+    let try_tool = |command: &str, args: &[&str]| -> Option<Vec<u8>> {
+        let _ = fs::remove_file(&png_path);
+        let output = Command::new(command).args(args).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        read_rendered_png(&png_path)
+    };
+    let mut rendered = try_tool(
+        "rsvg-convert",
+        &[
+            "-w",
+            size.as_str(),
+            "-f",
+            "png",
+            "-o",
+            png_text.as_str(),
+            svg_text.as_str(),
+        ],
+    );
+    if rendered.is_none() {
+        let args = [
+            "-background",
+            "none",
+            svg_text.as_str(),
+            "-thumbnail",
+            box_size.as_str(),
+            png_text.as_str(),
+        ];
+        rendered = try_tool("magick", &args);
+        if rendered.is_none() {
+            rendered = try_tool("convert", &args);
+        }
+    }
+    if rendered.is_none() {
+        let export_arg = format!("--export-filename={png_text}");
+        let width_arg = format!("--export-width={APPIMAGE_ICON_SIZE}");
+        rendered = try_tool(
+            "inkscape",
+            &[
+                svg_text.as_str(),
+                "--export-type=png",
+                width_arg.as_str(),
+                export_arg.as_str(),
+            ],
+        );
+        if rendered.is_none() {
+            rendered = try_tool(
+                "inkscape",
+                &[
+                    "-z",
+                    "-e",
+                    png_text.as_str(),
+                    "-w",
+                    size.as_str(),
+                    svg_text.as_str(),
+                ],
+            );
+        }
+    }
+    let _ = fs::remove_file(&svg_path);
+    let _ = fs::remove_file(&png_path);
+    rendered
+}
+
 fn load_appimage_image(
     path: &Path,
     stamp: (i64, u32, u64),
     cache_root: &Path,
 ) -> Option<RgbaImage> {
     let source_path = cache_root.join(source_cache_file_name(path));
-    if let Some(bytes) = read_source_cache(&source_path, stamp) {
-        return image::load_from_memory(&bytes)
-            .ok()
-            .map(|image| image.to_rgba8());
+    if let Some(bytes) = read_source_cache(&source_path, stamp)
+        && let Ok(image) = image::load_from_memory(&bytes)
+    {
+        return Some(image.to_rgba8());
     }
     let offset = find_squashfs_offset(path)?;
-    let bytes = extract_appimage_icon(path, offset)?;
-    if looks_like_svg(&bytes) {
-        return None;
+    let dir_icon = extract_appimage_icon(path, offset);
+    let dir_icon_is_svg = dir_icon.as_deref().is_some_and(looks_like_svg);
+    let mut chosen: Option<(Vec<u8>, RgbaImage)> = None;
+    if let Some(icon) = dir_icon.as_deref()
+        && !dir_icon_is_svg
+        && let Ok(image) = image::load_from_memory(icon)
+    {
+        chosen = Some((icon.to_vec(), image.to_rgba8()));
     }
-    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    if chosen.is_none()
+        && let Some(png) = extract_appimage_png(path, offset)
+        && let Ok(image) = image::load_from_memory(&png)
+    {
+        chosen = Some((png, image.to_rgba8()));
+    }
+    if chosen.is_none()
+        && dir_icon_is_svg
+        && let Some(svg) = dir_icon.as_deref()
+        && let Some(png) = rasterize_svg(svg, cache_root)
+        && let Ok(image) = image::load_from_memory(&png)
+    {
+        chosen = Some((png, image.to_rgba8()));
+    }
+    let (bytes, image) = chosen?;
     write_source_cache(&source_path, stamp, &bytes);
     Some(image)
 }
@@ -562,6 +746,53 @@ startxref
         assert!(is_appimage(Path::new("/tmp/app.appimage")));
         assert!(!is_previewable(Path::new("/tmp/nota.txt")));
         assert!(!is_previewable(Path::new("/tmp/carpeta")));
+        assert!(!is_image(Path::new("/tmp/icono.svg")));
+    }
+
+    #[test]
+    fn appimage_png_candidates_rank_valid_icons() {
+        let listing = "\
+squashfs-root
+squashfs-root/.DirIcon
+squashfs-root/usr/share/icons/hicolor/16x16/apps/demo.png
+squashfs-root/usr/share/icons/hicolor/256x256/apps/demo.png
+squashfs-root/usr/share/icons/hicolor/512x512/apps/other.PNG
+squashfs-root/usr/share/icons/hicolor/scalable/apps/demo.svg
+squashfs-root/usr/share/pixmaps/demo.png
+squashfs-root/usr/share/icons/hicolor/128x128/apps/../evil.png
+";
+        let candidates = appimage_png_candidates(listing);
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some("usr/share/icons/hicolor/512x512/apps/other.PNG")
+        );
+        assert!(candidates.contains(&"usr/share/icons/hicolor/256x256/apps/demo.png".to_string()));
+        assert!(candidates.contains(&"usr/share/pixmaps/demo.png".to_string()));
+        assert!(!candidates.iter().any(|path| path.ends_with(".svg")));
+        assert!(!candidates.iter().any(|path| path.contains("..")));
+    }
+
+    #[test]
+    fn looks_like_svg_detects_svg_text_only() {
+        assert!(looks_like_svg(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        ));
+        assert!(looks_like_svg(
+            b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(looks_like_svg(b"  <svg></svg>"));
+        assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\nrest"));
+        assert!(!looks_like_svg(b"hola"));
+    }
+
+    #[test]
+    fn rasterize_svg_rejects_empty_or_oversized_input() {
+        let dir = temp_dir("svg-bounds");
+        let cache = dir.join("cache");
+        assert!(rasterize_svg(&[], &cache).is_none());
+        let oversized = vec![b' '; MAX_APPIMAGE_SVG_BYTES + 1];
+        assert!(rasterize_svg(&oversized, &cache).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -727,7 +958,7 @@ startxref
     }
 
     #[test]
-    fn appimage_svg_icon_is_rejected() {
+    fn appimage_svg_icon_uses_rasterizer_when_available() {
         if !(tool_exists("mksquashfs") && tool_exists("unsquashfs")) {
             return;
         }
@@ -735,11 +966,8 @@ startxref
         let cache = dir.join("cache");
         let root = dir.join("root");
         fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join(".DirIcon"),
-            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
-        )
-        .unwrap();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#0080ff"/></svg>"##;
+        fs::write(root.join(".DirIcon"), svg).unwrap();
         let squashfs = dir.join("fs.sqsh");
         let output = Command::new("mksquashfs")
             .arg(&root)
@@ -753,7 +981,63 @@ startxref
         let mut data = vec![0u8; 4096];
         data.extend_from_slice(&squashfs_bytes);
         fs::write(&appimage, &data).unwrap();
-        assert!(load_thumb_with_cache(&appimage, 32, &cache).is_none());
+        let rasterizable = rasterize_svg(svg, &dir.join("probe-cache")).is_some();
+        let result = load_thumb_with_cache(&appimage, 32, &cache);
+        if rasterizable {
+            let thumb = result.unwrap();
+            assert_eq!(thumb.dimensions(), (32, 32));
+            assert!(cache.join(cache_file_name(&appimage, 32)).exists());
+            assert!(cache.join(source_cache_file_name(&appimage)).exists());
+        } else {
+            assert!(result.is_none());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appimage_svg_diricon_uses_png_fallback() {
+        if !(tool_exists("mksquashfs") && tool_exists("unsquashfs")) {
+            return;
+        }
+        let dir = temp_dir("appimage-svg-png");
+        let cache = dir.join("cache");
+        let root = dir.join("root");
+        let app_icons = root.join("usr/share/icons/hicolor/256x256/apps");
+        fs::create_dir_all(&app_icons).unwrap();
+        fs::write(
+            root.join(".DirIcon"),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+        )
+        .unwrap();
+        RgbaImage::from_pixel(64, 64, Rgba([10, 200, 30, 255]))
+            .save(app_icons.join("app.png"))
+            .unwrap();
+        let pixmaps = root.join("usr/share/pixmaps");
+        fs::create_dir_all(&pixmaps).unwrap();
+        RgbaImage::from_pixel(16, 16, Rgba([220, 10, 10, 255]))
+            .save(pixmaps.join("app.png"))
+            .unwrap();
+        let squashfs = dir.join("fs.sqsh");
+        let output = Command::new("mksquashfs")
+            .arg(&root)
+            .arg(&squashfs)
+            .args(["-noappend", "-quiet"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let squashfs_bytes = fs::read(&squashfs).unwrap();
+        let appimage = dir.join("svg-png.AppImage");
+        let mut data = vec![0u8; 4096];
+        data.extend_from_slice(&squashfs_bytes);
+        fs::write(&appimage, &data).unwrap();
+        let thumb = load_thumb_with_cache(&appimage, 32, &cache).unwrap();
+        assert_eq!(thumb.dimensions(), (32, 32));
+        let pixel = thumb.get_pixel(16, 16).0;
+        assert!(pixel[1] > pixel[0], "expected green icon, got {pixel:?}");
+        assert!(cache.join(cache_file_name(&appimage, 32)).exists());
+        assert!(cache.join(source_cache_file_name(&appimage)).exists());
+        let cached = load_thumb_with_cache(&appimage, 32, &cache).unwrap();
+        assert_eq!(cached.dimensions(), (32, 32));
         let _ = fs::remove_dir_all(&dir);
     }
 }
