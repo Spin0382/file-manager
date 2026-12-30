@@ -706,6 +706,8 @@ pub struct RenameState {
     pub view_end: Cell<usize>,
     pub text_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub drag_anchor: Option<usize>,
+    pub text_size: f32,
+    pub multiline: bool,
 }
 
 fn prev_boundary(text: &str, index: usize) -> usize {
@@ -1135,14 +1137,47 @@ impl RenameState {
             view_end: Cell::new(0),
             text_bounds: Rc::new(Cell::new(Bounds::default())),
             drag_anchor: None,
+            text_size: crate::ui::RENAME_TEXT_SIZE,
+            multiline: false,
         }
     }
 
-    fn byte_at_x(&self, x: f32) -> usize {
+    fn apply_view_mode(&mut self, view_mode: ViewMode) {
+        self.multiline = view_mode.is_icons();
+        self.text_size = if self.multiline {
+            crate::ui::RENAME_ICON_TEXT_SIZE
+        } else {
+            crate::ui::RENAME_TEXT_SIZE
+        };
+    }
+
+    fn byte_at(&self, x: f32, y: f32) -> usize {
         let bounds = self.text_bounds.get();
         let width = f32::from(bounds.size.width);
         if width <= 0.0 {
             return self.cursor.min(self.text.len());
+        }
+        if self.multiline {
+            let lines = crate::ui::rename_layout(&self.text, width, self.text_size);
+            let cursor = self.cursor.min(self.text.len());
+            let cursor_line = crate::ui::rename_line_for_cursor(&lines, cursor);
+            let first_line = crate::ui::rename_first_visible_line(lines.len(), cursor_line);
+            let visible_count = (lines.len() - first_line).min(crate::ui::RENAME_ICON_MAX_LINES);
+            let rel_y = y - f32::from(bounds.top());
+            let rel_line = (rel_y / crate::ui::RENAME_ICON_LINE_HEIGHT)
+                .floor()
+                .clamp(0.0, visible_count.saturating_sub(1) as f32)
+                as usize;
+            let line = &lines[first_line + rel_line];
+            let line_text = &self.text[line.start..line.end];
+            return line.start
+                + crate::ui::rename_byte_at_x_sized(
+                    line_text,
+                    0,
+                    line_text.len(),
+                    x - f32::from(bounds.left()),
+                    self.text_size,
+                );
         }
         let mut start = self.view_start.get().min(self.text.len());
         let mut end = self.view_end.get().min(self.text.len());
@@ -1150,12 +1185,22 @@ impl RenameState {
             start = 0;
             end = self.text.len();
         }
-        crate::ui::rename_byte_at_x(&self.text, start, end, x - f32::from(bounds.left()))
+        crate::ui::rename_byte_at_x_sized(
+            &self.text,
+            start,
+            end,
+            x - f32::from(bounds.left()),
+            self.text_size,
+        )
     }
 
     fn mouse_down(&mut self, x: f32, shift: bool, click_count: usize) -> bool {
+        self.mouse_down_at(x, 0.0, shift, click_count)
+    }
+
+    fn mouse_down_at(&mut self, x: f32, y: f32, shift: bool, click_count: usize) -> bool {
         let before = (self.cursor, self.selection, self.drag_anchor);
-        let ix = self.byte_at_x(x);
+        let ix = self.byte_at(x, y);
         if click_count >= 3 {
             self.select_all();
             self.drag_anchor = None;
@@ -1192,10 +1237,14 @@ impl RenameState {
     }
 
     fn mouse_drag(&mut self, x: f32) -> bool {
+        self.mouse_drag_at(x, 0.0)
+    }
+
+    fn mouse_drag_at(&mut self, x: f32, y: f32) -> bool {
         let Some(anchor) = self.drag_anchor else {
             return false;
         };
-        let ix = self.byte_at_x(x);
+        let ix = self.byte_at(x, y);
         let selection = if anchor < ix {
             Some((anchor, ix))
         } else if ix < anchor {
@@ -4041,10 +4090,11 @@ impl FileManagerApp {
 
     pub(crate) fn rename_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
         let Some(rename) = self.rename.as_mut() else {
             return;
         };
-        if rename.mouse_down(x, event.modifiers.shift, event.click_count) {
+        if rename.mouse_down_at(x, y, event.modifiers.shift, event.click_count) {
             cx.notify();
         }
     }
@@ -4054,10 +4104,11 @@ impl FileManagerApp {
             return;
         }
         let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
         let Some(rename) = self.rename.as_mut() else {
             return;
         };
-        if rename.mouse_drag(x) {
+        if rename.mouse_drag_at(x, y) {
             cx.notify();
         }
     }
@@ -4095,12 +4146,15 @@ impl FileManagerApp {
             .to_string();
         let is_dir = path.is_dir();
         let show_extensions = self.tab().show_extensions;
+        let view_mode = self.tab().view_mode;
         let tab = self.tab_mut();
         tab.selected.clear();
         tab.selected.insert(path.clone());
         tab.anchor = Some(ix);
         tab.focus = Some(ix);
-        self.rename = Some(RenameState::new(path, name, is_dir, show_extensions));
+        let mut rename = RenameState::new(path, name, is_dir, show_extensions);
+        rename.apply_view_mode(view_mode);
+        self.rename = Some(rename);
         self.menus.clear();
         self.search_active = false;
         self.search_selection = None;
@@ -4463,12 +4517,10 @@ impl FileManagerApp {
             .unwrap_or("")
             .to_string();
         let show_extensions = self.tab().show_extensions;
-        self.rename = Some(RenameState::new(
-            path.clone(),
-            name,
-            is_dir,
-            show_extensions,
-        ));
+        let view_mode = self.tab().view_mode;
+        let mut rename = RenameState::new(path.clone(), name, is_dir, show_extensions);
+        rename.apply_view_mode(view_mode);
+        self.rename = Some(rename);
         self.status = None;
         let mut pending = HashSet::new();
         pending.insert(path);
@@ -10432,6 +10484,33 @@ mod tests {
         assert_eq!(state.selection, None);
         assert_eq!(state.cursor, 1);
         assert!(state.mouse_up());
+    }
+
+    #[::core::prelude::v1::test]
+    fn rename_multiline_maps_clicks_to_wrapped_lines() {
+        let mut state = RenameState::new(
+            PathBuf::from("/tmp/Nueva carpeta (2)"),
+            "Nueva carpeta (2)".into(),
+            true,
+            true,
+        );
+        state.apply_view_mode(ViewMode::LargeIcons);
+        assert!(state.multiline);
+        assert_eq!(state.text_size, crate::ui::RENAME_ICON_TEXT_SIZE);
+        state.text_bounds.set(Bounds::new(
+            point(px(10.), px(20.)),
+            size(px(81.69), px(30.)),
+        ));
+        state.cursor = state.text.len();
+        state.selection = None;
+        assert_eq!(state.byte_at(10.0, 20.0), 0);
+        assert_eq!(state.byte_at(10.0, 36.0), 14);
+        assert_eq!(state.byte_at(1000.0, 36.0), state.text.len());
+        state
+            .text_bounds
+            .set(Bounds::new(point(px(0.), px(0.)), size(px(81.69), px(30.))));
+        assert_eq!(state.byte_at(0.0, 16.0), 14);
+        assert_eq!(state.byte_at(0.0, 0.0), 0);
     }
 
     #[::core::prelude::v1::test]

@@ -463,8 +463,8 @@ def main():
         key("F2")
         time.sleep(0.45)
         screenshot("rename_open", geom)
-        rename_click_x = wx + SIDEBAR_W + cell_w - 18
-        rename_click_y = list_top + 122
+        rename_click_x = wx + SIDEBAR_W + cell_w - 12
+        rename_click_y = list_top + 112
         xtest.click(rename_click_x, rename_click_y)
         time.sleep(0.25)
         type_text("_x")
