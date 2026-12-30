@@ -39,12 +39,12 @@ Medido en Linux Mint 22.3 (X11, Xfwm4 con compositor, AMD Radeon HD 8570, 2 núc
 
 | Métrica | En reposo |
 | --- | --- |
-| RssAnon | 19,1 MB |
-| PSS | 48,1 MB |
-| VmRSS | 88,2 MB |
-| CPU | 0,49 % |
+| RssAnon | 19,2 MB |
+| PSS | 48,4 MB |
+| VmRSS | 88,4 MB |
+| CPU | 0,69 % |
 | Hilos | 15 |
-| Binario | 26,3 MB |
+| Binario | 26,4 MB |
 
 `RssAnon` es la memoria privada anónima del proceso; `VmRSS` incluye bibliotecas compartidas como el compilador de shaders de RADV (`libLLVM`, ~45 MB) y el propio binario. El proceso carga solo el driver Vulkan de la GPU de arranque, descarta la capa `VK_LAYER_MESA_device_select` y recorta el heap cada 30 s. El perfil usa opt-level 3 porque baja el CPU de la interfaz; con opt-level `s` el binario queda en ~19,6 MB y el VmRSS en ~83 MB a cambio de ~15 % más de CPU. En pruebas con entrada sintética en un Xephyr propio (render por software con lavapipe), el CPU de la app durante scroll rápido bajó ~25–28 % y durante barridos rápidos del cursor sobre la lista ~67–85 % respecto a la versión anterior. En la última ronda, con captura del ratón durante el arrastre de la barra y render bajo demanda por fotograma, el CPU del hilo principal por fotograma bajó ~17–19 % en arrastres rápidos y el CPU del hilo principal durante un arrastre moderado de la barra bajó ~17 %. Para medir el uso activo están `scripts/bench.sh` y `scripts/hover.py`.
 
