@@ -5,6 +5,7 @@ mod defaults;
 mod fs;
 mod openwith;
 mod ops;
+mod path_completion;
 mod places;
 mod props;
 mod search;

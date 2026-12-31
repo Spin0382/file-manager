@@ -17,6 +17,21 @@ impl SearchScope {
             SearchScope::CurrentFolder => "Carpeta actual",
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SearchScope::AllSubfolders => "all",
+            SearchScope::CurrentFolder => "current",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "all" | "all_subfolders" | "subfolders" | "todas" => Some(SearchScope::AllSubfolders),
+            "current" | "current_folder" | "folder" | "carpeta" => Some(SearchScope::CurrentFolder),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -29,7 +44,7 @@ pub struct SearchOptions {
 impl Default for SearchOptions {
     fn default() -> Self {
         Self {
-            scope: SearchScope::AllSubfolders,
+            scope: SearchScope::CurrentFolder,
             show_hidden: false,
             max_results: MAX_RESULTS,
         }
@@ -306,7 +321,10 @@ mod tests {
     fn recursive_search_reports_locations_and_skips_hidden() {
         let root = build_tree("recursive");
         let cancel = AtomicBool::new(false);
-        let options = SearchOptions::default();
+        let options = SearchOptions {
+            scope: SearchScope::AllSubfolders,
+            ..SearchOptions::default()
+        };
         let outcome = search_dir(&root, "txt", &options, &cancel).unwrap();
         assert!(!outcome.cancelled);
         assert!(!outcome.truncated);
@@ -325,7 +343,11 @@ mod tests {
     fn wildcard_and_current_folder_scope() {
         let root = build_tree("scope");
         let cancel = AtomicBool::new(false);
-        let options = SearchOptions::default();
+        assert_eq!(SearchOptions::default().scope, SearchScope::CurrentFolder);
+        let options = SearchOptions {
+            scope: SearchScope::AllSubfolders,
+            ..SearchOptions::default()
+        };
         let outcome = search_dir(&root, "*.txt", &options, &cancel).unwrap();
         assert_eq!(outcome.entries.len(), 4);
 
@@ -344,6 +366,7 @@ mod tests {
         let root = build_tree("hidden");
         let cancel = AtomicBool::new(false);
         let options = SearchOptions {
+            scope: SearchScope::AllSubfolders,
             show_hidden: true,
             ..SearchOptions::default()
         };
@@ -362,6 +385,7 @@ mod tests {
         let root = build_tree("truncate");
         let cancel = AtomicBool::new(false);
         let options = SearchOptions {
+            scope: SearchScope::AllSubfolders,
             max_results: 2,
             ..SearchOptions::default()
         };
@@ -370,7 +394,11 @@ mod tests {
         assert!(outcome.truncated);
 
         let cancelled = AtomicBool::new(true);
-        let outcome = search_dir(&root, "txt", &SearchOptions::default(), &cancelled).unwrap();
+        let options = SearchOptions {
+            scope: SearchScope::AllSubfolders,
+            ..SearchOptions::default()
+        };
+        let outcome = search_dir(&root, "txt", &options, &cancelled).unwrap();
         assert!(outcome.cancelled);
         assert!(outcome.entries.is_empty());
         let _ = fs::remove_dir_all(&root);

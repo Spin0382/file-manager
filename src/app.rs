@@ -3,6 +3,7 @@ use crate::defaults;
 use crate::fs::{self, Entry, SortKey};
 use crate::openwith::{self, AppEntry};
 use crate::ops;
+use crate::path_completion::{self, PathCompletion};
 use crate::places::{self, Place, PlaceKind};
 use crate::props;
 use crate::search::{self, SearchOptions, SearchScope};
@@ -140,6 +141,7 @@ pub struct Settings {
     pub previous_explorer: String,
     pub details_pane: bool,
     pub preview_pane: bool,
+    pub search_scope: SearchScope,
 }
 
 impl Default for Settings {
@@ -158,6 +160,7 @@ impl Default for Settings {
             previous_explorer: String::new(),
             details_pane: false,
             preview_pane: false,
+            search_scope: SearchScope::CurrentFolder,
         }
     }
 }
@@ -257,7 +260,7 @@ impl Tab {
             pending_reveal: Cell::new(None),
             restore_scroll: Cell::new(None),
             dir_mtime: Cell::new(None),
-            search_scope: SearchScope::AllSubfolders,
+            search_scope: SearchScope::CurrentFolder,
             searching: false,
             search_loading: false,
             search_truncated: false,
@@ -1480,6 +1483,8 @@ pub struct PathEdit {
     pub view_start: Cell<usize>,
     pub view_end: Cell<usize>,
     pub text_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub completion: Option<PathCompletion>,
+    drag_anchor: Option<usize>,
 }
 
 impl PathEdit {
@@ -1496,6 +1501,8 @@ impl PathEdit {
             view_start: Cell::new(0),
             view_end: Cell::new(len),
             text_bounds: Rc::new(Cell::new(Bounds::default())),
+            completion: None,
+            drag_anchor: None,
         }
     }
 
@@ -1584,6 +1591,80 @@ impl PathEdit {
         }
         self.cursor = index;
         self.selection = None;
+        self.completion = None;
+    }
+
+    fn byte_at_x(&self, x: f32) -> usize {
+        let mut start = self.view_start.get().min(self.text.len());
+        let mut end = self.view_end.get().min(self.text.len());
+        if end <= start {
+            start = 0;
+            end = self.text.len();
+        }
+        crate::ui::rename_byte_at_x(&self.text, start, end, x)
+    }
+
+    fn mouse_down_at(&mut self, x: f32, shift: bool, click_count: usize) -> bool {
+        let before = (self.cursor, self.selection, self.drag_anchor);
+        let ix = self.byte_at_x(x);
+        self.completion = None;
+        if click_count >= 3 {
+            self.select_all();
+            self.drag_anchor = None;
+        } else if click_count == 2 {
+            let (start, end) = rename_word_range(&self.text, ix);
+            self.selection = if start < end {
+                Some((start, end))
+            } else {
+                None
+            };
+            self.cursor = end;
+            self.drag_anchor = Some(start);
+        } else if shift {
+            let anchor = match self.selection {
+                Some((start, end)) if self.cursor == start => end,
+                Some((start, _)) => start,
+                None => self.cursor,
+            };
+            self.selection = if anchor < ix {
+                Some((anchor, ix))
+            } else if ix < anchor {
+                Some((ix, anchor))
+            } else {
+                None
+            };
+            self.cursor = ix;
+            self.drag_anchor = Some(anchor);
+        } else {
+            self.cursor = ix;
+            self.selection = None;
+            self.drag_anchor = Some(ix);
+        }
+        before != (self.cursor, self.selection, self.drag_anchor)
+    }
+
+    fn mouse_drag_at(&mut self, x: f32) -> bool {
+        let Some(anchor) = self.drag_anchor else {
+            return false;
+        };
+        let ix = self.byte_at_x(x);
+        let selection = if anchor < ix {
+            Some((anchor, ix))
+        } else if ix < anchor {
+            Some((ix, anchor))
+        } else {
+            None
+        };
+        if self.cursor == ix && self.selection == selection {
+            return false;
+        }
+        self.cursor = ix;
+        self.selection = selection;
+        true
+    }
+
+    fn mouse_up(&mut self) -> bool {
+        self.drag_anchor.take().is_some()
     }
 }
 
@@ -2404,6 +2485,7 @@ pub fn init_with_path_and_pending(
         None => (places::home_dir(), None),
     };
     cx.open_window(window_options(bounds, composited), move |window, cx| {
+        window.zoom_window();
         let app = cx.new(|cx| FileManagerApp::new_at(dir.clone(), select.clone(), cx));
         let handle = app.read(cx).focus_handle.clone();
         window.focus(&handle, cx);
@@ -2652,6 +2734,11 @@ fn parse_settings(content: &str) -> Settings {
                     settings.preview_pane = value;
                 }
             }
+            "search_scope" => {
+                if let Some(scope) = SearchScope::parse(value) {
+                    settings.search_scope = scope;
+                }
+            }
             _ => {}
         }
     }
@@ -2660,7 +2747,7 @@ fn parse_settings(content: &str) -> Settings {
 
 fn serialize_settings(settings: &Settings) -> String {
     format!(
-        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\ndetails_pane={}\npreview_pane={}\n",
+        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\ndetails_pane={}\npreview_pane={}\nsearch_scope={}\n",
         settings.theme.as_str(),
         settings.show_hidden,
         settings.show_extensions,
@@ -2674,6 +2761,7 @@ fn serialize_settings(settings: &Settings) -> String {
         settings.previous_explorer,
         settings.details_pane,
         settings.preview_pane,
+        settings.search_scope.as_str(),
     )
 }
 
@@ -3098,6 +3186,7 @@ impl FileManagerApp {
         tab.show_extensions = settings.show_extensions;
         tab.folders_first = settings.folders_first;
         tab.view_mode = settings.default_view;
+        tab.search_scope = settings.search_scope;
         let details_pane = settings.details_pane;
         let preview_pane = settings.preview_pane;
         if let Some(select) = select {
@@ -3901,6 +3990,8 @@ impl FileManagerApp {
     pub(crate) fn set_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
         let active = self.active;
         self.tab_mut().search_scope = scope;
+        self.settings.search_scope = scope;
+        save_settings(&self.settings);
         self.menus.clear();
         if !self.tab().filter.trim().is_empty() {
             self.start_search(active, cx);
@@ -3942,20 +4033,269 @@ impl FileManagerApp {
             self.begin_path_edit(cx);
             return;
         }
+        let x = self.path_edit_x(event.position.x);
+        let changed = self
+            .path_edit
+            .as_mut()
+            .map(|edit| edit.mouse_down_at(x, event.modifiers.shift, event.click_count))
+            .unwrap_or(false);
+        self.path_edit_fresh = false;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn path_edit_x(&self, position_x: Pixels) -> f32 {
+        let Some(edit) = self.path_edit.as_ref() else {
+            return 0.0;
+        };
+        let bounds = edit.text_bounds.get();
+        if f32::from(bounds.size.width) > 0.0 {
+            f32::from(position_x) - f32::from(bounds.origin.x)
+        } else {
+            f32::from(position_x) - f32::from(self.address_bounds.get().origin.x) - 8.0
+        }
+    }
+
+    pub(crate) fn path_edit_mouse_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if self
+            .path_edit
+            .as_ref()
+            .is_none_or(|edit| edit.drag_anchor.is_none())
+        {
+            return;
+        }
+        let x = self.path_edit_x(event.position.x);
+        if let Some(edit) = self.path_edit.as_mut()
+            && edit.mouse_drag_at(x)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn path_edit_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.path_edit.as_mut()
+            && edit.mouse_up()
+        {
+            cx.notify();
+        }
+    }
+
+    fn refresh_path_completion(&mut self, auto_inline: bool, cx: &mut Context<Self>) {
+        let home = places::home_dir();
+        let base_dir = self.tab().path.clone();
+        let show_hidden = self.tab().show_hidden;
         let Some(edit) = self.path_edit.as_mut() else {
             return;
         };
-        let bounds = edit.text_bounds.get();
-        let x = if f32::from(bounds.size.width) > 0.0 {
-            f32::from(event.position.x) - f32::from(bounds.origin.x)
-        } else {
-            f32::from(event.position.x) - f32::from(self.address_bounds.get().origin.x) - 8.0
+        if edit.text.is_empty() || edit.cursor != edit.text.len() || edit.selection.is_some() {
+            edit.completion = None;
+            return;
+        }
+        let Some(mut completion) =
+            path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
+        else {
+            edit.completion = None;
+            return;
         };
-        let byte =
-            crate::ui::rename_byte_at_x(&edit.text, edit.view_start.get(), edit.view_end.get(), x);
-        edit.set_cursor(byte);
+        if auto_inline
+            && !completion.typed.is_empty()
+            && let Some(suffix) = path_completion::inline_suffix(&completion)
+        {
+            let old_len = edit.text.len();
+            edit.text.push_str(&suffix);
+            edit.cursor = edit.text.len();
+            edit.selection = Some((old_len, edit.text.len()));
+        }
+        edit.completion = Some(completion);
+        cx.notify();
+    }
+
+    fn path_completion_move(&mut self, step: isize, cx: &mut Context<Self>) {
+        let home = places::home_dir();
+        let base_dir = self.tab().path.clone();
+        let show_hidden = self.tab().show_hidden;
+        let Some(edit) = self.path_edit.as_mut() else {
+            return;
+        };
+        if edit.text.is_empty() || edit.cursor != edit.text.len() {
+            edit.completion = None;
+            return;
+        }
+        if edit.completion.is_none() {
+            let Some(completion) =
+                path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
+            else {
+                return;
+            };
+            edit.completion = Some(completion);
+        }
+        let Some(completion) = edit.completion.as_mut() else {
+            return;
+        };
+        let len = completion.suggestions.len();
+        if len == 0 {
+            return;
+        }
+        let next = match (completion.selected, step > 0) {
+            (None, true) => 0,
+            (None, false) => len - 1,
+            (Some(ix), true) => (ix + 1) % len,
+            (Some(ix), false) => (ix + len - 1) % len,
+        };
+        completion.selected = Some(next);
+        cx.notify();
+    }
+
+    pub(crate) fn path_completion_hover(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(edit) = self.path_edit.as_mut() else {
+            return;
+        };
+        let Some(completion) = edit.completion.as_mut() else {
+            return;
+        };
+        if ix < completion.suggestions.len() && completion.selected != Some(ix) {
+            completion.selected = Some(ix);
+            cx.notify();
+        }
+    }
+
+    fn path_completion_tab(&mut self, cx: &mut Context<Self>) {
+        let home = places::home_dir();
+        let base_dir = self.tab().path.clone();
+        let show_hidden = self.tab().show_hidden;
+        let Some(edit) = self.path_edit.as_mut() else {
+            return;
+        };
+        if edit.text.is_empty() || edit.cursor != edit.text.len() {
+            edit.completion = None;
+            return;
+        }
+        self.path_edit_fresh = false;
+        if edit.completion.is_none()
+            && let Some(completion) =
+                path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
+        {
+            edit.completion = Some(completion);
+        }
+        let Some(completion) = edit.completion.clone() else {
+            return;
+        };
+        if completion.suggestions.is_empty() || completion.typed.is_empty() {
+            edit.completion = None;
+            return;
+        }
+        if let Some(ix) = completion.selected {
+            edit.text = path_completion::apply_suggestion(&completion, ix);
+            edit.cursor = edit.text.len();
+            edit.selection = None;
+            edit.completion = None;
+            cx.notify();
+            return;
+        }
+        if edit.selection.is_some() {
+            edit.selection = None;
+            edit.cursor = edit.text.len();
+            if completion.suggestions.len() <= 1 {
+                edit.completion = None;
+            }
+            cx.notify();
+            return;
+        }
+        edit.text = path_completion::apply_suggestion(&completion, 0);
+        edit.cursor = edit.text.len();
+        edit.selection = None;
+        edit.completion = None;
+        cx.notify();
+    }
+
+    pub(crate) fn path_completion_click(
+        &mut self,
+        ix: usize,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(completion) = self
+            .path_edit
+            .as_ref()
+            .and_then(|edit| edit.completion.clone())
+        else {
+            return;
+        };
+        if ix >= completion.suggestions.len() {
+            return;
+        }
+        let text = path_completion::apply_suggestion(&completion, ix);
+        if let Some(edit) = self.path_edit.as_mut() {
+            edit.text = text;
+            edit.cursor = edit.text.len();
+            edit.selection = None;
+            edit.completion = None;
+        }
         self.path_edit_fresh = false;
         cx.notify();
+        if click_count >= 2 {
+            self.commit_path_edit(cx);
+        }
+    }
+
+    fn path_completion_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(completion) = self
+            .path_edit
+            .as_ref()
+            .and_then(|edit| edit.completion.clone())
+        {
+            if let Some(ix) = completion.selected {
+                let text = path_completion::apply_suggestion(&completion, ix);
+                if let Some(edit) = self.path_edit.as_mut() {
+                    edit.text = text;
+                    edit.cursor = edit.text.len();
+                    edit.selection = None;
+                    edit.completion = None;
+                }
+            } else if let Some(edit) = self.path_edit.as_mut() {
+                edit.selection = None;
+                edit.cursor = edit.text.len();
+                edit.completion = None;
+            }
+        }
+        self.commit_path_edit(cx);
+    }
+
+    fn path_completion_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(completion) = self
+            .path_edit
+            .as_mut()
+            .and_then(|edit| edit.completion.take())
+        else {
+            return false;
+        };
+        if let Some(edit) = self.path_edit.as_mut() {
+            edit.text = completion.base_text();
+            edit.cursor = edit.text.len();
+            edit.selection = None;
+        }
+        self.path_edit_fresh = false;
+        cx.notify();
+        true
+    }
+
+    fn commit_path_edit(&mut self, cx: &mut Context<Self>) {
+        self.path_edit_fresh = false;
+        let Some(edit) = self.path_edit.take() else {
+            return;
+        };
+        let text = edit.text;
+        let trimmed = text.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            cx.notify();
+            return;
+        }
+        let path = ops::resolve_path_input(trimmed, &places::home_dir());
+        self.navigate_to(path, cx);
     }
 
     pub(crate) fn cancel_path_edit(&mut self, cx: &mut Context<Self>) {
@@ -4413,7 +4753,11 @@ impl FileManagerApp {
     }
 
     fn open_file_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.open_with_default_app(path, cx);
+        if is_executable_file(path) {
+            self.execute_path(path, cx);
+        } else {
+            self.open_with_default_app(path, cx);
+        }
     }
 
     fn execute_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -6023,6 +6367,7 @@ impl FileManagerApp {
         tab.show_extensions = self.settings.show_extensions;
         tab.folders_first = self.settings.folders_first;
         tab.view_mode = self.settings.default_view;
+        tab.search_scope = self.settings.search_scope;
     }
 
     fn clear_thumbs(&mut self, cx: &mut Context<Self>) {
@@ -6392,6 +6737,7 @@ impl FileManagerApp {
         let composited = compositor_running();
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(window_options(bounds, composited), move |window, cx| {
+            window.zoom_window();
             let app = cx.new(|cx| FileManagerApp::new_at(dir.clone(), select.clone(), cx));
             let handle = app.read(cx).focus_handle.clone();
             window.focus(&handle, cx);
@@ -8321,21 +8667,21 @@ impl FileManagerApp {
         let has_query = !tab.filter.trim().is_empty();
         let items = vec![
             menu_item(
-                SearchScope::AllSubfolders.label(),
-                Some("search"),
-                None,
-                MenuAction::SetSearchScope(SearchScope::AllSubfolders),
-                true,
-                scope == SearchScope::AllSubfolders,
-                false,
-            ),
-            menu_item(
                 SearchScope::CurrentFolder.label(),
                 Some("folder"),
                 None,
                 MenuAction::SetSearchScope(SearchScope::CurrentFolder),
                 true,
                 scope == SearchScope::CurrentFolder,
+                false,
+            ),
+            menu_item(
+                SearchScope::AllSubfolders.label(),
+                Some("search"),
+                None,
+                MenuAction::SetSearchScope(SearchScope::AllSubfolders),
+                true,
+                scope == SearchScope::AllSubfolders,
                 false,
             ),
             menu_item(
@@ -9279,6 +9625,10 @@ impl FileManagerApp {
         } else {
             format!("{selected} elementos seleccionados")
         };
+        if tab.searching || !tab.filter.trim().is_empty() {
+            text.push_str("  ·  ");
+            text.push_str(tab.search_scope.label());
+        }
         if selected > 0 && selected_bytes > 0 {
             text.push_str(&format!("  {} ", fs::format_size(selected_bytes)));
         }
@@ -9546,8 +9896,9 @@ impl FileManagerApp {
                 "a" => {
                     if let Some(edit) = self.path_edit.as_mut() {
                         edit.select_all();
-                        self.path_edit_fresh = false;
+                        edit.completion = None;
                     }
+                    self.path_edit_fresh = false;
                 }
                 "c" | "x" => {
                     let selected = self.path_edit.as_ref().and_then(|edit| {
@@ -9561,6 +9912,7 @@ impl FileManagerApp {
                             && let Some(edit) = self.path_edit.as_mut()
                         {
                             edit.delete_selection();
+                            edit.completion = None;
                             self.path_edit_fresh = false;
                         }
                     }
@@ -9574,11 +9926,13 @@ impl FileManagerApp {
                             edit.text.clear();
                             edit.cursor = 0;
                             edit.selection = None;
+                            edit.completion = None;
                             self.path_edit_fresh = false;
                         }
                         if let Some(edit) = self.path_edit.as_mut() {
                             edit.insert(&text);
                         }
+                        self.refresh_path_completion(true, cx);
                     }
                 }
                 "left" | "right" => {
@@ -9588,6 +9942,7 @@ impl FileManagerApp {
                         } else {
                             edit.move_word_right(mods.shift);
                         }
+                        edit.completion = None;
                     }
                     self.path_edit_fresh = false;
                 }
@@ -9598,6 +9953,7 @@ impl FileManagerApp {
                         } else {
                             edit.move_end(mods.shift);
                         }
+                        edit.completion = None;
                     }
                     self.path_edit_fresh = false;
                 }
@@ -9607,10 +9963,12 @@ impl FileManagerApp {
                             edit.text.clear();
                             edit.cursor = 0;
                             edit.selection = None;
+                            edit.completion = None;
                         }
                         self.path_edit_fresh = false;
                     } else if let Some(edit) = self.path_edit.as_mut() {
                         edit.delete_word_back();
+                        edit.completion = None;
                     }
                 }
                 "delete" => {
@@ -9619,10 +9977,12 @@ impl FileManagerApp {
                             edit.text.clear();
                             edit.cursor = 0;
                             edit.selection = None;
+                            edit.completion = None;
                         }
                         self.path_edit_fresh = false;
                     } else if let Some(edit) = self.path_edit.as_mut() {
                         edit.delete_word_forward();
+                        edit.completion = None;
                     }
                 }
                 _ => {}
@@ -9630,18 +9990,38 @@ impl FileManagerApp {
             cx.notify();
             return;
         }
-        let mut commit = false;
-        let mut cancel = false;
         let fresh = self.path_edit_fresh;
         match key {
-            "enter" => commit = true,
-            "escape" => cancel = true,
+            "enter" => {
+                self.path_completion_confirm(cx);
+                cx.notify();
+                return;
+            }
+            "escape" => {
+                if self.path_completion_escape(cx) {
+                    return;
+                }
+                self.cancel_path_edit(cx);
+                return;
+            }
+            "tab" => {
+                self.path_completion_tab(cx);
+                cx.notify();
+                return;
+            }
+            "up" | "down" => {
+                let step = if key == "down" { 1 } else { -1 };
+                self.path_completion_move(step, cx);
+                cx.notify();
+                return;
+            }
             "backspace" | "delete" | "space" => {
                 if fresh {
                     if let Some(edit) = self.path_edit.as_mut() {
                         edit.text.clear();
                         edit.cursor = 0;
                         edit.selection = None;
+                        edit.completion = None;
                     }
                     self.path_edit_fresh = false;
                     if key == "space"
@@ -9649,12 +10029,23 @@ impl FileManagerApp {
                     {
                         edit.insert(" ");
                     }
-                } else if let Some(edit) = self.path_edit.as_mut() {
-                    match key {
-                        "backspace" => edit.backspace(),
-                        "delete" => edit.delete_forward(),
-                        "space" => edit.insert(" "),
-                        _ => {}
+                    if key == "space" {
+                        self.refresh_path_completion(true, cx);
+                    }
+                } else {
+                    if let Some(edit) = self.path_edit.as_mut() {
+                        match key {
+                            "backspace" => edit.backspace(),
+                            "delete" => edit.delete_forward(),
+                            "space" => edit.insert(" "),
+                            _ => {}
+                        }
+                        if key != "space" {
+                            edit.completion = None;
+                        }
+                    }
+                    if key == "space" {
+                        self.refresh_path_completion(true, cx);
                     }
                 }
             }
@@ -9666,6 +10057,7 @@ impl FileManagerApp {
                         "home" => edit.move_home(mods.shift),
                         _ => edit.move_end(mods.shift),
                     }
+                    edit.completion = None;
                 }
                 self.path_edit_fresh = false;
             }
@@ -9676,33 +10068,16 @@ impl FileManagerApp {
                             edit.text.clear();
                             edit.cursor = 0;
                             edit.selection = None;
+                            edit.completion = None;
                         }
                         self.path_edit_fresh = false;
                     }
                     if let Some(edit) = self.path_edit.as_mut() {
                         edit.insert(ch);
                     }
+                    self.refresh_path_completion(true, cx);
                 }
             }
-        }
-        if commit {
-            self.path_edit_fresh = false;
-            let text = self
-                .path_edit
-                .take()
-                .map(|edit| edit.text)
-                .unwrap_or_default();
-            let trimmed = text.trim().trim_matches('"').trim();
-            if trimmed.is_empty() {
-                cx.notify();
-                return;
-            }
-            let path = ops::resolve_path_input(trimmed, &places::home_dir());
-            self.navigate_to(path, cx);
-        }
-        if cancel {
-            self.path_edit = None;
-            self.path_edit_fresh = false;
         }
         cx.notify();
     }
@@ -10489,6 +10864,70 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn path_edit_mouse_click_clears_selection_and_drag_selects() {
+        let text = "/home/spin/Documentos";
+        let mut edit = PathEdit::new_with_selection(text.into(), true);
+        assert_eq!(edit.selection, Some((0, text.len())));
+        edit.view_start.set(0);
+        edit.view_end.set(text.len());
+        edit.text_bounds
+            .set(Bounds::new(point(px(0.), px(0.)), size(px(400.), px(16.))));
+        let x_for = |byte: usize| -> f32 {
+            text[..byte]
+                .chars()
+                .map(|ch| crate::ui::rename_char_width_sized(ch, crate::ui::RENAME_TEXT_SIZE))
+                .sum()
+        };
+
+        assert!(edit.mouse_down_at(x_for(6), false, 1));
+        assert_eq!(edit.selection, None);
+        assert_eq!(edit.cursor, 6);
+        assert!(edit.mouse_up());
+        assert!(!edit.mouse_drag_at(x_for(10)));
+        assert_eq!(edit.selection, None);
+
+        assert!(edit.mouse_down_at(x_for(6), false, 1));
+        assert!(edit.mouse_drag_at(x_for(10)));
+        assert_eq!(edit.selection, Some((6, 10)));
+        assert_eq!(&edit.text[6..10], "spin");
+        assert_eq!(edit.cursor, 10);
+        assert!(edit.mouse_up());
+        assert!(!edit.mouse_drag_at(x_for(12)));
+
+        assert!(edit.mouse_down_at(x_for(8), false, 2));
+        assert_eq!(edit.selection, Some((6, 10)));
+        assert_eq!(edit.cursor, 10);
+        assert!(edit.mouse_up());
+
+        assert!(edit.mouse_down_at(x_for(8), true, 1));
+        assert_eq!(edit.selection, Some((6, 8)));
+        assert_eq!(edit.cursor, 8);
+        assert!(edit.mouse_up());
+
+        assert!(edit.mouse_down_at(x_for(8), false, 3));
+        assert_eq!(edit.selection, Some((0, text.len())));
+        assert!(edit.mouse_up());
+    }
+
+    #[::core::prelude::v1::test]
+    fn executable_files_open_by_running_and_chmod_updates_detection() {
+        let dir = std::env::temp_dir().join(format!("fm-app-executable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("script.sh");
+        std::fs::write(&file, b"#!/bin/sh\nexit 0\n").unwrap();
+        assert!(!is_executable_file(&file));
+        assert!(!is_executable_file(&dir));
+        assert!(!is_executable_file(&dir.join("missing")));
+
+        props::set_mode(&file, 0o755).unwrap();
+        assert!(is_executable_file(&file));
+        props::set_mode(&file, 0o644).unwrap();
+        assert!(!is_executable_file(&file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
     fn rename_multiline_maps_clicks_to_wrapped_lines() {
         let mut state = RenameState::new(
             PathBuf::from("/tmp/Nueva carpeta (2)"),
@@ -10945,6 +11384,7 @@ mod tests {
         assert!(defaults.previous_explorer.is_empty());
         assert!(!defaults.details_pane);
         assert!(!defaults.preview_pane);
+        assert_eq!(defaults.search_scope, SearchScope::CurrentFolder);
 
         let custom = Settings {
             theme: ThemeChoice::Dark,
@@ -10960,12 +11400,14 @@ mod tests {
             previous_explorer: "org.gnome.Nautilus.desktop".into(),
             details_pane: true,
             preview_pane: true,
+            search_scope: SearchScope::AllSubfolders,
         };
         let serialized = serialize_settings(&custom);
         assert!(serialized.contains("default_explorer=true\n"));
         assert!(serialized.contains("previous_explorer=org.gnome.Nautilus.desktop\n"));
         assert!(serialized.contains("details_pane=true\n"));
         assert!(serialized.contains("preview_pane=true\n"));
+        assert!(serialized.contains("search_scope=all\n"));
         let parsed = parse_settings(&serialized);
         assert_eq!(parsed.theme, ThemeChoice::Dark);
         assert!(parsed.show_hidden);
@@ -10980,6 +11422,21 @@ mod tests {
         assert_eq!(parsed.previous_explorer, "org.gnome.Nautilus.desktop");
         assert!(parsed.details_pane);
         assert!(parsed.preview_pane);
+        assert_eq!(parsed.search_scope, SearchScope::AllSubfolders);
+
+        assert_eq!(
+            parse_settings("search_scope=current\n").search_scope,
+            SearchScope::CurrentFolder
+        );
+        assert_eq!(
+            parse_settings("search_scope=todas\n").search_scope,
+            SearchScope::AllSubfolders
+        );
+        assert_eq!(
+            parse_settings("search_scope=invalido\n").search_scope,
+            SearchScope::CurrentFolder
+        );
+        assert_eq!(parse_settings("").search_scope, SearchScope::CurrentFolder);
 
         let parsed = parse_settings(
             "theme=light\nshow_hidden=1\nsidebar_width=999\nunknown=x\ndefault_view=lista\nicon_size=999\n",

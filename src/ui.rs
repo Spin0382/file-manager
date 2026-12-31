@@ -10,6 +10,7 @@ use crate::fs::{self, Entry, SortKey};
 use crate::ops::{self, ConflictPolicy};
 use crate::places::{self, Place, PlaceKind};
 use crate::props;
+use crate::search::SearchScope;
 use crate::theme::{Palette, ThemeMode};
 use crate::thumbs;
 use gpui::prelude::*;
@@ -4245,6 +4246,13 @@ impl FileManagerApp {
                     cx.stop_propagation();
                     app.path_edit_mouse_down(event, cx);
                 }),
+            )
+            .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
+                app.path_edit_mouse_drag(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| app.path_edit_mouse_up(cx)),
             );
         if editing {
             let edit = self.path_edit.as_ref();
@@ -4531,12 +4539,18 @@ impl FileManagerApp {
         let p = self.palette;
         let tab = self.tab();
         let active = self.search_active;
-        let placeholder = format!("Buscar en {}", tab_title(&tab.path));
+        let title = tab_title(&tab.path);
+        let placeholder = if tab.search_scope == SearchScope::AllSubfolders {
+            format!("Buscar en {title} y subcarpetas")
+        } else {
+            format!("Buscar en {title}")
+        };
         let search_chars = if tab.filter.is_empty() {
-            (((width - 48.0).max(48.0)) / 7.0).floor().max(4.0) as usize
+            (((width - 70.0).max(48.0)) / 7.0).floor().max(4.0) as usize
         } else {
             (((width - 96.0).max(48.0)) / 7.0).floor().max(4.0) as usize
         };
+        let options_tip = format!("Opciones de búsqueda · {}", tab.search_scope.label());
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
         let menu_cell = cell.clone();
@@ -4621,30 +4635,30 @@ impl FileManagerApp {
                     )
                 }
             })
+            .child(
+                div()
+                    .id("search-options")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .tooltip(tooltip(options_tip, p))
+                    .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                    .active(|s| s.bg(rgb(p.bg_button_pressed)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_search_options_menu(anchor_from(&menu_cell, true), cx);
+                        }),
+                    )
+                    .child(icon("chevron_down", 12., p.icon_muted)),
+            )
             .when(!tab.filter.is_empty(), |el| {
                 el.child(
-                    div()
-                        .id("search-options")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tooltip(tooltip("Opciones de búsqueda", p))
-                        .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
-                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                app.open_search_options_menu(anchor_from(&menu_cell, true), cx);
-                            }),
-                        )
-                        .child(icon("chevron_down", 12., p.icon_muted)),
-                )
-                .child(
                     div()
                         .id("search-clear")
                         .flex()
@@ -4668,6 +4682,116 @@ impl FileManagerApp {
                 )
             })
             .child(icon("search", 16., p.icon_muted))
+    }
+
+    fn render_path_completion(&self, window: &mut Window, cx: &AppCx) -> Div {
+        let p = self.palette;
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let Some(completion) = self
+            .path_edit
+            .as_ref()
+            .and_then(|edit| edit.completion.as_ref())
+        else {
+            return div();
+        };
+        let anchor = self.address_bounds.get();
+        let width = f32::from(anchor.size.width)
+            .clamp(240.0, 560.0)
+            .min((vw - 16.0).max(120.0));
+        let mut left = f32::from(anchor.origin.x);
+        if left + width > vw - 8.0 {
+            left = (vw - 8.0 - width).max(8.0);
+        }
+        let rows = completion.suggestions.len();
+        let footer = completion.total_matches > rows;
+        let height = rows as f32 * 28.0 + 8.0 + if footer { 20.0 } else { 0.0 };
+        let mut top = f32::from(anchor.origin.y + anchor.size.height) + 4.0;
+        if top + height > vh - 8.0 {
+            top = (f32::from(anchor.origin.y) - height - 4.0).max(8.0);
+        }
+        let mut children: Vec<AnyElement> = Vec::with_capacity(rows + 1);
+        for (ix, suggestion) in completion.suggestions.iter().enumerate() {
+            let selected = completion.selected == Some(ix);
+            let icon_el: AnyElement = if suggestion.is_dir {
+                folder_icon_div_sized(p, 16.).into_any_element()
+            } else {
+                let ext = suggestion
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_lowercase())
+                    .unwrap_or_default();
+                icon(fs::file_icon_name(false, false, &ext), 16., p.icon).into_any_element()
+            };
+            let tip = suggestion.path.display().to_string();
+            let row = div()
+                .id(("path-suggestion", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex_none()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .tooltip(tooltip(tip, p))
+                .when(selected, |el| el.bg(rgb(p.bg_menu_hover)))
+                .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_menu_hover))))
+                .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                    if *hovered {
+                        app.path_completion_hover(ix, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        app.path_completion_click(ix, event.click_count, cx);
+                    }),
+                )
+                .child(icon_el)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(suggestion.name.clone()),
+                );
+            children.push(row.into_any_element());
+        }
+        if footer {
+            children.push(
+                div()
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .text_xs()
+                    .text_color(rgb(p.text_tertiary))
+                    .child(format!(
+                        "… y {} más; escribe para filtrar",
+                        completion.total_matches - rows
+                    ))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("path-completion")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .occlude()
+            .py(px(4.))
+            .bg(rgb(p.bg_menu))
+            .border_1()
+            .border_color(rgb(p.border_menu))
+            .rounded(px(8.))
+            .shadow(menu_shadow(p))
+            .children(children)
     }
 
     fn render_sidebar(&self, cx: &AppCx) -> Stateful<Div> {
@@ -7507,12 +7631,17 @@ impl Render for FileManagerApp {
                     cx.notify();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.tab_drag_target.is_some() && !cx.has_active_drag() {
                     this.tab_drag_target = None;
                     cx.notify();
                 }
+                this.path_edit_mouse_drag(event, cx);
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.path_edit_mouse_up(cx)),
+            )
             .on_drag_move::<ColumnDrag>(cx.listener(
                 |this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
                     let x = f32::from(event.event.position.x);
@@ -7583,6 +7712,14 @@ impl Render for FileManagerApp {
             .when(self.tab_panel.is_some(), |el| {
                 el.child(self.render_tab_panel(window, cx))
             })
+            .when(
+                self.path_edit.as_ref().is_some_and(|edit| {
+                    edit.completion
+                        .as_ref()
+                        .is_some_and(|completion| !completion.suggestions.is_empty())
+                }),
+                |el| el.child(self.render_path_completion(window, cx)),
+            )
             .when(!self.menus.is_empty(), |el| {
                 el.child(
                     div()
