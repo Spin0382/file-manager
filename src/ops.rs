@@ -1031,6 +1031,21 @@ pub fn run_program(path: &Path) -> Result<(), String> {
     }
 }
 
+pub fn run_shell_command(command: &str, dir: &Path) -> Result<(), String> {
+    match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(dir)
+        .spawn()
+    {
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
+        Err(error) => Err(format!("No se pudo ejecutar la acción: {error}")),
+    }
+}
+
 pub fn open_terminal(dir: &Path) -> Result<(), String> {
     let candidates: [(&str, Option<&str>); 4] = [
         ("x-terminal-emulator", None),

@@ -1,15 +1,16 @@
 use crate::app::{
-    COL_NAME_MIN, ColumnId, ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag,
-    FileManagerApp, ICON_CELL_GAP_X, ICON_CELL_GAP_Y, ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState,
-    Menu, MenuAction, MenuAnchor, OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, TAB_GAP,
-    TAB_PANEL_ROW_H, TAB_PANEL_W, Tab, TabDrag, ThemeChoice, ThumbState, ViewMode,
-    clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
+    BulkRenameDialog, COL_NAME_MIN, ColumnId, ConfirmDialog, ConflictDialog, DragPreviewInfo,
+    DropTarget, FileDrag, FileManagerApp, ICON_CELL_GAP_X, ICON_CELL_GAP_Y, ICON_SIZE_MAX,
+    ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor, OpenWithState, PatternDialog,
+    PropertiesState, RenameState, TAB_GAP, TAB_PANEL_ROW_H, TAB_PANEL_W, Tab, TabDrag, ThemeChoice,
+    ThumbState, ViewMode, clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
     tab_panel_list_height, tab_panel_max_scroll, tab_strip_layout, tab_title,
 };
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::{self, ConflictPolicy};
 use crate::places::{self, Place, PlaceKind};
 use crate::props;
+use crate::search::SearchScope;
 use crate::theme::{Palette, ThemeMode};
 use crate::thumbs;
 use gpui::prelude::*;
@@ -1777,6 +1778,38 @@ fn dialog_header(
                 .on_mouse_down(MouseButton::Left, on_close)
                 .child(icon("dismiss", 16., p.icon_muted)),
         )
+}
+
+fn pattern_checkbox(
+    p: Palette,
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, on_down)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.))
+                .flex_none()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(if checked { p.accent } else { p.border_strong }))
+                .bg(rgb(if checked { p.accent_fill } else { p.bg_input }))
+                .when(checked, |el| {
+                    el.child(icon("checkmark", 10., p.accent_text))
+                }),
+        )
+        .child(div().text_sm().child(label))
 }
 
 fn overlay(id: &'static str, p: Palette, child: impl IntoElement) -> Stateful<Div> {
@@ -3701,12 +3734,13 @@ impl FileManagerApp {
         } else {
             p.bg_selected_inactive
         };
+        let row_h = self.cell_size_for(tab.view_mode).1;
         let el = div()
             .id(("row", visible_ix))
             .relative()
             .flex()
             .items_center()
-            .h(px(ROW_HEIGHT))
+            .h(px(row_h))
             .w_full()
             .flex_none()
             .overflow_hidden()
@@ -4245,6 +4279,13 @@ impl FileManagerApp {
                     cx.stop_propagation();
                     app.path_edit_mouse_down(event, cx);
                 }),
+            )
+            .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
+                app.path_edit_mouse_drag(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| app.path_edit_mouse_up(cx)),
             );
         if editing {
             let edit = self.path_edit.as_ref();
@@ -4531,12 +4572,18 @@ impl FileManagerApp {
         let p = self.palette;
         let tab = self.tab();
         let active = self.search_active;
-        let placeholder = format!("Buscar en {}", tab_title(&tab.path));
+        let title = tab_title(&tab.path);
+        let placeholder = if tab.search_scope == SearchScope::AllSubfolders {
+            format!("Buscar en {title} y subcarpetas")
+        } else {
+            format!("Buscar en {title}")
+        };
         let search_chars = if tab.filter.is_empty() {
-            (((width - 48.0).max(48.0)) / 7.0).floor().max(4.0) as usize
+            (((width - 70.0).max(48.0)) / 7.0).floor().max(4.0) as usize
         } else {
             (((width - 96.0).max(48.0)) / 7.0).floor().max(4.0) as usize
         };
+        let options_tip = format!("Opciones de búsqueda · {}", tab.search_scope.label());
         let cell: BoundsCell = Rc::new(Cell::new(Bounds::default()));
         let probe_cell = cell.clone();
         let menu_cell = cell.clone();
@@ -4621,30 +4668,30 @@ impl FileManagerApp {
                     )
                 }
             })
+            .child(
+                div()
+                    .id("search-options")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.))
+                    .flex_none()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .tooltip(tooltip(options_tip, p))
+                    .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
+                    .active(|s| s.bg(rgb(p.bg_button_pressed)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.open_search_options_menu(anchor_from(&menu_cell, true), cx);
+                        }),
+                    )
+                    .child(icon("chevron_down", 12., p.icon_muted)),
+            )
             .when(!tab.filter.is_empty(), |el| {
                 el.child(
-                    div()
-                        .id("search-options")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .tooltip(tooltip("Opciones de búsqueda", p))
-                        .hover(|s| s.bg(rgb(p.bg_crumb_hover)))
-                        .active(|s| s.bg(rgb(p.bg_button_pressed)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
-                                app.open_search_options_menu(anchor_from(&menu_cell, true), cx);
-                            }),
-                        )
-                        .child(icon("chevron_down", 12., p.icon_muted)),
-                )
-                .child(
                     div()
                         .id("search-clear")
                         .flex()
@@ -4668,6 +4715,117 @@ impl FileManagerApp {
                 )
             })
             .child(icon("search", 16., p.icon_muted))
+    }
+
+    fn render_path_completion(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        let Some(completion) = self
+            .path_edit
+            .as_ref()
+            .and_then(|edit| edit.completion.as_ref())
+        else {
+            return div().into_any_element();
+        };
+        let anchor = self.address_bounds.get();
+        let width = f32::from(anchor.size.width)
+            .clamp(240.0, 560.0)
+            .min((vw - 16.0).max(120.0));
+        let mut left = f32::from(anchor.origin.x);
+        if left + width > vw - 8.0 {
+            left = (vw - 8.0 - width).max(8.0);
+        }
+        let rows = completion.suggestions.len();
+        let footer = completion.total_matches > rows;
+        let height = rows as f32 * 28.0 + 8.0 + if footer { 20.0 } else { 0.0 };
+        let mut top = f32::from(anchor.origin.y + anchor.size.height) + 4.0;
+        if top + height > vh - 8.0 {
+            top = (f32::from(anchor.origin.y) - height - 4.0).max(8.0);
+        }
+        let mut children: Vec<AnyElement> = Vec::with_capacity(rows + 1);
+        for (ix, suggestion) in completion.suggestions.iter().enumerate() {
+            let selected = completion.selected == Some(ix);
+            let icon_el: AnyElement = if suggestion.is_dir {
+                folder_icon_div_sized(p, 16.).into_any_element()
+            } else {
+                let ext = suggestion
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_lowercase())
+                    .unwrap_or_default();
+                icon(fs::file_icon_name(false, false, &ext), 16., p.icon).into_any_element()
+            };
+            let tip = suggestion.path.display().to_string();
+            let row = div()
+                .id(("path-suggestion", ix))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(28.))
+                .mx(px(4.))
+                .px(px(8.))
+                .flex_none()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .tooltip(tooltip(tip, p))
+                .when(selected, |el| el.bg(rgb(p.bg_menu_hover)))
+                .when(!selected, |el| el.hover(|s| s.bg(rgb(p.bg_menu_hover))))
+                .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                    if *hovered {
+                        app.path_completion_hover(ix, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        app.path_completion_click(ix, event.click_count, cx);
+                    }),
+                )
+                .child(icon_el)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(suggestion.name.clone()),
+                );
+            children.push(row.into_any_element());
+        }
+        if footer {
+            children.push(
+                div()
+                    .px(px(12.))
+                    .pt(px(4.))
+                    .text_xs()
+                    .text_color(rgb(p.text_tertiary))
+                    .child(format!(
+                        "… y {} más; escribe para filtrar",
+                        completion.total_matches - rows
+                    ))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("path-completion")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .occlude()
+            .py(px(4.))
+            .bg(rgb(p.bg_menu))
+            .border_1()
+            .border_color(rgb(p.border_menu))
+            .rounded(px(8.))
+            .shadow(menu_shadow(p))
+            .children(children)
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &AppCx) -> Stateful<Div> {
@@ -6315,6 +6473,365 @@ impl FileManagerApp {
         )
     }
 
+    fn render_bulk_rename(
+        &self,
+        dialog: &BulkRenameDialog,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let template = dialog.template.as_str();
+        let cursor = dialog.cursor.min(template.len());
+        let selection = dialog.selection;
+        let (visible, cursor, selection) = text_window(template, cursor, selection, 64);
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Renombrar en lote",
+                "bulk-close",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_bulk_rename(cx);
+                }),
+            )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .px(px(16.))
+                .pb(px(8.))
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(
+                    "Plantilla: {nombre} (sin extensión), {ext} (sin punto), {n} (contador), {n:03} (con ceros), {completo} (nombre con extensión). Si no usas {ext} ni {completo}, se conserva la extensión.",
+                )
+                .into_any_element(),
+        );
+        let input = div()
+            .id("bulk-template-input")
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .w_full()
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_input))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .cursor_text()
+            .when(template.is_empty(), |el| {
+                el.child(cursor_div(p)).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text_tertiary))
+                        .child("Plantilla de nombre"),
+                )
+            })
+            .when(!template.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .children(text_with_cursor(&visible, cursor, selection, p)),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        children.push(div().px(px(16.)).child(input).into_any_element());
+        children.push(
+            div()
+                .px(px(16.))
+                .pt(px(10.))
+                .pb(px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(rgb(p.text_secondary))
+                .child("Vista previa")
+                .child(format!("{} cambios", dialog.preview.valid_count))
+                .into_any_element(),
+        );
+        if let Some(error) = dialog
+            .preview
+            .template_error
+            .as_ref()
+            .or(dialog.error.as_ref())
+        {
+            children.push(
+                div()
+                    .px(px(16.))
+                    .pb(px(4.))
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for row in &dialog.preview.rows {
+            let mut line = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(6.))
+                .w_full();
+            line = line
+                .child(
+                    div()
+                        .w(px(220.))
+                        .flex_none()
+                        .truncate()
+                        .text_sm()
+                        .child(row.old_name.clone()),
+                )
+                .child(icon("arrow_right", 12., p.icon_muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgb(if row.changed { p.text } else { p.text_tertiary }))
+                        .child(if row.new_name.is_empty() {
+                            "—".to_string()
+                        } else {
+                            row.new_name.clone()
+                        }),
+                );
+            if let Some(error) = row.error.as_ref() {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.danger))
+                        .child(error.clone()),
+                );
+            } else if !row.changed {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.text_tertiary))
+                        .child("sin cambios"),
+                );
+            }
+            rows.push(line.into_any_element());
+        }
+        children.push(
+            div()
+                .px(px(10.))
+                .child(
+                    div()
+                        .id("bulk-preview")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "bulk-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_bulk_rename(cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "bulk-ok",
+                    "Renombrar",
+                    DialogButtonKind::Primary,
+                    dialog.preview.can_apply,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_bulk_rename(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "bulk-overlay",
+            p,
+            dialog_shell(p, "bulk-dialog", 620.0, children),
+        )
+    }
+
+    fn render_pattern_dialog(
+        &self,
+        dialog: &PatternDialog,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let matches = self.pattern_match_count();
+        let query = dialog.query.as_str();
+        let cursor = dialog.cursor.min(query.len());
+        let selection = dialog.selection;
+        let (visible, cursor, selection) = text_window(query, cursor, selection, 56);
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Seleccionar por patrón",
+                "pattern-close",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_pattern_dialog(cx);
+                }),
+            )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .px(px(16.))
+                .pb(px(8.))
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(
+                    "Selecciona los elementos visibles que coincidan. Usa * y ?; sin comodines se busca en cualquier parte del nombre.",
+                )
+                .into_any_element(),
+        );
+        let input = div()
+            .id("pattern-input")
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .w_full()
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_input))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .cursor_text()
+            .when(query.is_empty(), |el| {
+                el.child(cursor_div(p)).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text_tertiary))
+                        .child("Patrón, p. ej. *.txt"),
+                )
+            })
+            .when(!query.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .children(text_with_cursor(&visible, cursor, selection, p)),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        children.push(div().px(px(16.)).child(input).into_any_element());
+        children.push(
+            div()
+                .px(px(16.))
+                .pt(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(pattern_checkbox(
+                    p,
+                    "pattern-case",
+                    "Coincidir mayúsculas/minúsculas",
+                    dialog.case_sensitive,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pattern_case(cx);
+                    }),
+                ))
+                .child(pattern_checkbox(
+                    p,
+                    "pattern-add",
+                    "Agregar a la selección actual",
+                    dialog.add_to_selection,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pattern_add(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        let hint = if dialog.query.trim().is_empty() {
+            "Escribe un patrón para seleccionar".to_string()
+        } else if matches == 1 {
+            "1 coincidencia".to_string()
+        } else {
+            format!("{matches} coincidencias")
+        };
+        children.push(
+            div()
+                .px(px(16.))
+                .pt(px(10.))
+                .text_xs()
+                .text_color(rgb(if matches == 0 && !dialog.query.trim().is_empty() {
+                    p.danger
+                } else {
+                    p.text_secondary
+                }))
+                .child(hint)
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "pattern-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_pattern_dialog(cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "pattern-ok",
+                    "Seleccionar",
+                    DialogButtonKind::Primary,
+                    !dialog.query.trim().is_empty(),
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_pattern_dialog(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "pattern-overlay",
+            p,
+            dialog_shell(p, "pattern-dialog", 460.0, children),
+        )
+    }
+
     fn render_tab_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let Some(panel) = self.tab_panel.as_ref() else {
@@ -7507,12 +8024,17 @@ impl Render for FileManagerApp {
                     cx.notify();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.tab_drag_target.is_some() && !cx.has_active_drag() {
                     this.tab_drag_target = None;
                     cx.notify();
                 }
+                this.path_edit_mouse_drag(event, cx);
             }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.path_edit_mouse_up(cx)),
+            )
             .on_drag_move::<ColumnDrag>(cx.listener(
                 |this, event: &DragMoveEvent<ColumnDrag>, _, cx| {
                     let x = f32::from(event.event.position.x);
@@ -7577,12 +8099,26 @@ impl Render for FileManagerApp {
             .when_some(self.confirm.as_ref(), |el, dialog| {
                 el.child(self.render_confirm(dialog, cx))
             })
+            .when_some(self.pattern_dialog.as_ref(), |el, dialog| {
+                el.child(self.render_pattern_dialog(dialog, cx))
+            })
+            .when_some(self.bulk_rename.as_ref(), |el, dialog| {
+                el.child(self.render_bulk_rename(dialog, cx))
+            })
             .when(self.settings_open, |el| {
                 el.child(self.render_settings(viewport_h, cx))
             })
             .when(self.tab_panel.is_some(), |el| {
                 el.child(self.render_tab_panel(window, cx))
             })
+            .when(
+                self.path_edit.as_ref().is_some_and(|edit| {
+                    edit.completion
+                        .as_ref()
+                        .is_some_and(|completion| !completion.suggestions.is_empty())
+                }),
+                |el| el.child(self.render_path_completion(window, cx)),
+            )
             .when(!self.menus.is_empty(), |el| {
                 el.child(
                     div()
