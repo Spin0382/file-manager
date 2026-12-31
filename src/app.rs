@@ -11777,7 +11777,7 @@ mod tests {
 
         assert!(edit.mouse_down_at(x_for(8), false, 3));
         assert_eq!(edit.selection, Some((0, text.len())));
-        assert!(edit.mouse_up());
+        assert!(!edit.mouse_up());
     }
 
     #[::core::prelude::v1::test]

@@ -61,6 +61,7 @@ mod tests {
         assert!(matches_pattern("Alfa.txt", "*.txt", false));
         assert!(!matches_pattern("beta.png", "*.txt", false));
         assert!(!matches_pattern("Alfa.txt", "ALB", true));
-        assert!(matches_pattern("beta.png", "Beta", true));
+        assert!(matches_pattern("Beta.png", "Beta", true));
+        assert!(!matches_pattern("beta.png", "Beta", true));
     }
 }

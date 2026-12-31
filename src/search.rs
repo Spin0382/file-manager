@@ -525,7 +525,11 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&root, root.join("sub/loop")).unwrap();
         let cancel = AtomicBool::new(false);
-        let outcome = search_dir(&root, "c.txt", &SearchOptions::default(), &cancel).unwrap();
+        let options = SearchOptions {
+            scope: SearchScope::AllSubfolders,
+            ..SearchOptions::default()
+        };
+        let outcome = search_dir(&root, "c.txt", &options, &cancel).unwrap();
         assert_eq!(outcome.entries.len(), 1);
         assert!(!outcome.cancelled);
 
