@@ -2612,7 +2612,7 @@ pub fn init_with_path_and_pending(
         None => (places::home_dir(), None),
     };
     cx.open_window(window_options(bounds, composited), move |window, cx| {
-        window.zoom_window();
+        window.on_next_frame(|window, _| window.zoom_window());
         let app = cx.new(|cx| FileManagerApp::new_at(dir.clone(), select.clone(), cx));
         let handle = app.read(cx).focus_handle.clone();
         window.focus(&handle, cx);
@@ -7401,7 +7401,7 @@ impl FileManagerApp {
         let composited = compositor_running();
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(window_options(bounds, composited), move |window, cx| {
-            window.zoom_window();
+            window.on_next_frame(|window, _| window.zoom_window());
             let app = cx.new(|cx| FileManagerApp::new_at(dir.clone(), select.clone(), cx));
             let handle = app.read(cx).focus_handle.clone();
             window.focus(&handle, cx);

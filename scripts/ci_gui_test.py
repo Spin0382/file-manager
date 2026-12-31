@@ -256,9 +256,6 @@ def main():
     tabs_root.mkdir()
     for i in range(1, 61):
         (pruebas / f"archivo_{i:03d}.txt").write_text(f"archivo {i}\n")
-    subcarpeta = pruebas / "Subcarpeta"
-    subcarpeta.mkdir()
-    (subcarpeta / "solo_sub.txt").write_text("solo en subcarpeta\n")
     (home / "CarpetaUnica").mkdir()
     tab_dirs = []
     for i in range(1, 26):
@@ -517,6 +514,10 @@ def main():
         print("zoom shortcuts OK")
 
         # Search defaults to the current folder, so a file inside a subfolder is not found.
+        subcarpeta = pruebas / "Subcarpeta"
+        subcarpeta.mkdir()
+        (subcarpeta / "solo_sub.txt").write_text("solo en subcarpeta\n")
+        time.sleep(0.5)
         sentinel = "FM-SENTINEL"
         subprocess.run(["xclip", "-selection", "clipboard"], input=sentinel, text=True, check=True)
         time.sleep(0.2)

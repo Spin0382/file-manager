@@ -653,8 +653,7 @@ mod tests {
         action.command = "echo %F".into();
         assert!(action.matches_files(&[txt.clone(), txt.clone()]));
         action.patterns = vec!["*.png".into()];
-        assert!(!action.matches_files(&[txt.clone()]));
-        action.patterns = vec!["*.png".into()];
+        assert!(!action.matches_files(std::slice::from_ref(&txt)));
         action.types = UcaTypes {
             image: true,
             ..Default::default()
