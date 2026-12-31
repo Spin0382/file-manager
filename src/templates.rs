@@ -1,5 +1,4 @@
 use crate::fs;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,11 +12,7 @@ pub fn templates_dir() -> Option<PathBuf> {
     let home = crate::places::home_dir();
     let xdg_templates = std::env::var_os("XDG_TEMPLATES_DIR");
     let xdg_config = std::env::var_os("XDG_CONFIG_HOME");
-    templates_dir_from(
-        xdg_templates.as_ref().map(|value| value.as_os_str()),
-        xdg_config.as_ref().map(|value| value.as_os_str()),
-        &home,
-    )
+    templates_dir_from(xdg_templates.as_deref(), xdg_config.as_deref(), &home)
 }
 
 pub fn templates_dir_from(
@@ -184,6 +179,7 @@ fn copy_dir(source: &Path, dest: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::fs as stdfs;
 
     fn temp_dir(tag: &str) -> PathBuf {

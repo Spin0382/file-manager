@@ -275,15 +275,14 @@ pub fn apply_renames(rows: &[RenamePreviewRow]) -> Result<Vec<(PathBuf, PathBuf)
         }
     }
     let mut finalized: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for index in 0..moved.len() {
-        let (source, temp, dest) = moved[index].clone();
+    for (index, (source, temp, dest)) in moved.iter().cloned().enumerate() {
         match std::fs::rename(&temp, &dest) {
             Ok(()) => finalized.push((source, dest)),
             Err(error) => {
-                let _ = std::fs::rename(&temp, &source);
                 for (done_source, done_dest) in finalized.iter().rev() {
                     let _ = std::fs::rename(done_dest, done_source);
                 }
+                let _ = std::fs::rename(&temp, &source);
                 for (rest_source, rest_temp, _) in moved[index + 1..].iter() {
                     let _ = std::fs::rename(rest_temp, rest_source);
                 }

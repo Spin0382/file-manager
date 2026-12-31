@@ -19,14 +19,6 @@ pub fn matches_pattern(name: &str, pattern: &str, case_sensitive: bool) -> bool 
     }
 }
 
-pub fn matching_indices(names: &[&str], pattern: &str, case_sensitive: bool) -> Vec<usize> {
-    names
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, name)| matches_pattern(name, pattern, case_sensitive).then_some(ix))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,12 +55,12 @@ mod tests {
     }
 
     #[test]
-    fn matching_indices_preserve_visible_order() {
-        let names = ["Alfa.txt", "beta.png", "Albatros.txt", "gamma.txt"];
-        assert_eq!(matching_indices(&names, "*.txt", false), vec![0, 2, 3]);
-        assert_eq!(matching_indices(&names, "alb", false), vec![0, 2]);
-        assert_eq!(matching_indices(&names, "ALB", true), vec![]);
-        assert_eq!(matching_indices(&names, "Beta", true), vec![1]);
-        assert!(matching_indices(&names, "", false).is_empty());
+    fn substring_and_wildcard_rules_match_thunar() {
+        assert!(matches_pattern("Alfa.txt", "lf", false));
+        assert!(matches_pattern("Albatros.txt", "alb", false));
+        assert!(matches_pattern("Alfa.txt", "*.txt", false));
+        assert!(!matches_pattern("beta.png", "*.txt", false));
+        assert!(!matches_pattern("Alfa.txt", "ALB", true));
+        assert!(matches_pattern("beta.png", "Beta", true));
     }
 }

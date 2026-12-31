@@ -256,6 +256,10 @@ def main():
     tabs_root.mkdir()
     for i in range(1, 61):
         (pruebas / f"archivo_{i:03d}.txt").write_text(f"archivo {i}\n")
+    subcarpeta = pruebas / "Subcarpeta"
+    subcarpeta.mkdir()
+    (subcarpeta / "solo_sub.txt").write_text("solo en subcarpeta\n")
+    (home / "CarpetaUnica").mkdir()
     tab_dirs = []
     for i in range(1, 26):
         directory = tabs_root / f"Carpeta {i:02d}"
@@ -486,6 +490,100 @@ def main():
         key("Escape")
         time.sleep(0.35)
         print("rename multiline editing OK")
+
+        # Zoom in/out/reset persists icon_size and changes details row height.
+        key("ctrl+shift+5")
+        time.sleep(0.6)
+        zoom_before = screenshot("zoom_details_100", geom)
+        key("ctrl+equal")
+        time.sleep(0.5)
+        zoom_after = screenshot("zoom_details_112", geom)
+        settings_path = home / ".config" / "file-manager" / "settings.txt"
+        settings_text = settings_path.read_text() if settings_path.exists() else ""
+        if "icon_size=112" not in settings_text:
+            raise AssertionError(f"zoom in did not persist icon_size=112: {settings_text!r}")
+        details_box = (SIDEBAR_W, TITLEBAR_H + ADDRESSBAR_H, ww - SCROLLBAR_GUTTER, wh - STATUSBAR_H)
+        zoom_diff = image_diff_count(zoom_before, zoom_after, details_box)
+        print(f"zoom details diff pixels: {zoom_diff}")
+        if zoom_diff < 500:
+            raise AssertionError("zoom in did not change details rows")
+        key("ctrl+minus")
+        time.sleep(0.5)
+        settings_text = settings_path.read_text() if settings_path.exists() else ""
+        if "icon_size=96" not in settings_text:
+            raise AssertionError(f"zoom out did not return to icon_size=96: {settings_text!r}")
+        key("ctrl+0")
+        time.sleep(0.4)
+        print("zoom shortcuts OK")
+
+        # Search defaults to the current folder, so a file inside a subfolder is not found.
+        sentinel = "FM-SENTINEL"
+        subprocess.run(["xclip", "-selection", "clipboard"], input=sentinel, text=True, check=True)
+        time.sleep(0.2)
+        key("ctrl+f")
+        time.sleep(0.3)
+        type_text("solo_sub")
+        time.sleep(0.9)
+        screenshot("search_current_scope", geom)
+        key("Down")
+        time.sleep(0.3)
+        key("ctrl+a")
+        time.sleep(0.3)
+        key("ctrl+c")
+        time.sleep(0.4)
+        got = clipboard_text().strip()
+        if got != sentinel:
+            raise AssertionError(f"default search should not find subfolder file, got {got!r}")
+        key("Escape")
+        time.sleep(0.4)
+        print("search current-folder scope OK")
+
+        # Select by pattern dialog selects matching visible files.
+        key("ctrl+s")
+        time.sleep(0.4)
+        type_text("*_00?.txt")
+        time.sleep(0.4)
+        screenshot("select_pattern_dialog", geom)
+        key("Return")
+        time.sleep(0.5)
+        lines = copy_selection_lines()
+        expected = [str(pruebas / f"archivo_{idx:03d}.txt") for idx in range(2, 10)]
+        if lines != expected:
+            raise AssertionError(f"pattern selection mismatch: {lines}")
+        print("select by pattern OK")
+
+        # Bulk rename dialog renames the selection and Ctrl+Z restores it.
+        key("ctrl+shift+r")
+        time.sleep(0.5)
+        screenshot("bulk_rename_dialog", geom)
+        key("Return")
+        time.sleep(0.7)
+        for number, idx in enumerate(range(2, 10), start=1):
+            renamed_path = pruebas / f"archivo_{idx:03d} ({number}).txt"
+            if not renamed_path.exists():
+                raise AssertionError(f"bulk rename missing {renamed_path.name}")
+        key("ctrl+z")
+        time.sleep(0.8)
+        for idx in range(2, 10):
+            if not (pruebas / f"archivo_{idx:03d}.txt").exists():
+                raise AssertionError(f"bulk rename undo missing archivo_{idx:03d}.txt")
+        print("bulk rename and undo OK")
+
+        # Path completion shows an inline selected suffix, Tab accepts it, Enter navigates.
+        key("ctrl+l")
+        time.sleep(0.3)
+        target = home / "CarpetaUnica"
+        type_text(str(target)[:-1])
+        time.sleep(0.4)
+        screenshot("path_completion_inline", geom)
+        key("Tab")
+        time.sleep(0.3)
+        screenshot("path_completion_tab", geom)
+        key("Return")
+        time.sleep(0.6)
+        copy_path_and_check(str(target), "path autocomplete navigation")
+        print("path completion OK")
+
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")
         print("GUI TESTS PASSED")

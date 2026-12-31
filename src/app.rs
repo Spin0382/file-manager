@@ -1931,7 +1931,7 @@ pub enum MenuAction {
     InvertSelection,
     SelectByPattern,
     RunUca {
-        action: UcaAction,
+        action: Box<UcaAction>,
         files: Vec<PathBuf>,
         working_dir: PathBuf,
     },
@@ -8587,7 +8587,7 @@ impl FileManagerApp {
                 Some(icon),
                 None,
                 MenuAction::RunUca {
-                    action: action.clone(),
+                    action: Box::new(action.clone()),
                     files: paths.clone(),
                     working_dir: working_dir.clone(),
                 },
@@ -9037,21 +9037,19 @@ impl FileManagerApp {
                     false,
                     true,
                 ));
-                if !in_trash {
-                    let uca_files: Vec<uca::UcaFile> = if multi || selected.contains(&path) {
-                        selected
-                            .iter()
-                            .map(|selected_path| uca::UcaFile::from_path(selected_path))
-                            .collect()
-                    } else {
-                        vec![uca::UcaFile::from_path(&path)]
-                    };
-                    let working_dir = path
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| self.tab().path.clone());
-                    items.extend(self.uca_menu_items(&uca_files, working_dir));
-                }
+                let uca_files: Vec<uca::UcaFile> = if multi || selected.contains(&path) {
+                    selected
+                        .iter()
+                        .map(|selected_path| uca::UcaFile::from_path(selected_path))
+                        .collect()
+                } else {
+                    vec![uca::UcaFile::from_path(&path)]
+                };
+                let working_dir = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.tab().path.clone());
+                items.extend(self.uca_menu_items(&uca_files, working_dir));
             }
         } else {
             let current = self.tab().path.clone();
@@ -9098,11 +9096,7 @@ impl FileManagerApp {
                     true,
                     true,
                 ));
-                let template_items = if in_trash {
-                    Vec::new()
-                } else {
-                    self.template_menu_items()
-                };
+                let template_items = self.template_menu_items();
                 if !template_items.is_empty() {
                     items.push(menu_item_submenu(
                         "Nuevo desde plantilla",
@@ -9204,11 +9198,9 @@ impl FileManagerApp {
                     false,
                     true,
                 ));
-                if !in_trash {
-                    let uca_dir = self.tab().path.clone();
-                    let uca_files = vec![uca::UcaFile::from_path(&uca_dir)];
-                    items.extend(self.uca_menu_items(&uca_files, uca_dir));
-                }
+                let uca_dir = self.tab().path.clone();
+                let uca_files = vec![uca::UcaFile::from_path(&uca_dir)];
+                items.extend(self.uca_menu_items(&uca_files, uca_dir));
             }
         }
         self.push_root_menu(pos, items, anchor);
@@ -9335,6 +9327,24 @@ impl FileManagerApp {
                 false,
             ),
             menu_item(
+                "Seleccionar por patrón…",
+                Some("search"),
+                Some("Ctrl+S"),
+                MenuAction::SelectByPattern,
+                true,
+                false,
+                false,
+            ),
+            menu_item(
+                "Renombrar en lote…",
+                Some("rename"),
+                None,
+                MenuAction::BulkRename,
+                selected.len() >= 2,
+                false,
+                false,
+            ),
+            menu_item(
                 "Copiar como ruta de acceso",
                 Some("copy"),
                 Some("Ctrl+Mayús+C"),
@@ -9442,6 +9452,16 @@ impl FileManagerApp {
                 true,
                 true,
             ));
+            let template_items = self.template_menu_items();
+            if !template_items.is_empty() {
+                items.push(menu_item_submenu(
+                    "Nuevo desde plantilla",
+                    Some("document_add"),
+                    template_items,
+                    true,
+                    false,
+                ));
+            }
             items.push(menu_item(
                 "Abrir en Terminal",
                 Some("code"),
@@ -11337,6 +11357,7 @@ impl FileManagerApp {
                 }
                 "f" | "e" => self.begin_search(cx),
                 "s" => self.open_select_pattern(cx),
+                "r" if mods.shift => self.open_bulk_rename(cx),
                 "=" | "+" | "plus" | "add" => self.zoom_action(ZoomAction::In, cx),
                 "-" | "_" | "minus" | "subtract" => self.zoom_action(ZoomAction::Out, cx),
                 "0" => self.zoom_action(ZoomAction::Reset, cx),

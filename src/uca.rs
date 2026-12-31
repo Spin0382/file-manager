@@ -334,31 +334,28 @@ pub fn parse_uca_xml(content: &str) -> Vec<UcaAction> {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let rest = &content[i..];
-            if rest.starts_with("<!--") {
-                if let Some(end) = rest[4..].find("-->") {
-                    i += 4 + end + 3;
-                } else {
+            if let Some(after) = rest.strip_prefix("<!--") {
+                let Some(end) = after.find("-->") else {
                     break;
-                }
+                };
+                i += "<!--".len() + end + "-->".len();
                 continue;
             }
-            if rest.starts_with("<?") {
-                if let Some(end) = rest[2..].find("?>") {
-                    i += 2 + end + 2;
-                } else {
+            if let Some(after) = rest.strip_prefix("<?") {
+                let Some(end) = after.find("?>") else {
                     break;
-                }
+                };
+                i += "<?".len() + end + "?>".len();
                 continue;
             }
-            if rest.starts_with("<![CDATA[") {
-                if let Some(end) = rest[9..].find("]]>") {
-                    if let Some((_, _, buffer)) = field.as_mut() {
-                        buffer.push_str(&rest[9..9 + end]);
-                    }
-                    i += 9 + end + 3;
-                } else {
+            if let Some(after) = rest.strip_prefix("<![CDATA[") {
+                let Some(end) = after.find("]]>") else {
                     break;
+                };
+                if let Some((_, _, buffer)) = field.as_mut() {
+                    buffer.push_str(&after[..end]);
                 }
+                i += "<![CDATA[".len() + end + "]]>".len();
                 continue;
             }
             if rest.starts_with("<!") {
