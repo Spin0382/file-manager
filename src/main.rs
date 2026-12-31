@@ -1,6 +1,7 @@
 mod app;
 mod archive;
 mod assets;
+mod bulk_rename;
 mod defaults;
 mod fs;
 mod openwith;
@@ -9,10 +10,14 @@ mod path_completion;
 mod places;
 mod props;
 mod search;
+mod select_pattern;
+mod templates;
 mod theme;
 mod thumbs;
+mod uca;
 mod ui;
 mod watch;
+mod zoom;
 
 use gpui::App;
 use gpui_platform::application;

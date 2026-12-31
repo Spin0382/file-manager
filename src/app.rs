@@ -1,4 +1,5 @@
 use crate::archive::{self, ArchiveFormat};
+use crate::bulk_rename;
 use crate::defaults;
 use crate::fs::{self, Entry, SortKey};
 use crate::openwith::{self, AppEntry};
@@ -7,8 +8,12 @@ use crate::path_completion::{self, PathCompletion};
 use crate::places::{self, Place, PlaceKind};
 use crate::props;
 use crate::search::{self, SearchOptions, SearchScope};
+use crate::select_pattern;
+use crate::templates;
 use crate::theme::{self, Palette, ThemeMode};
 use crate::thumbs;
+use crate::uca::{self, UcaAction};
+use crate::zoom::{self, ZoomAction};
 use gpui::prelude::*;
 use gpui::*;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -1744,6 +1749,45 @@ pub struct ConfirmDialog {
     pub action: ConfirmAction,
 }
 
+#[derive(Default)]
+pub struct PatternDialog {
+    pub query: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+    pub case_sensitive: bool,
+    pub add_to_selection: bool,
+}
+
+pub struct BulkRenameDialog {
+    pub template: String,
+    pub cursor: usize,
+    pub selection: Option<(usize, usize)>,
+    pub items: Vec<bulk_rename::RenameItem>,
+    pub preview: bulk_rename::RenamePreview,
+    pub error: Option<String>,
+}
+
+impl BulkRenameDialog {
+    fn new(items: Vec<bulk_rename::RenameItem>) -> Self {
+        let template = bulk_rename::DEFAULT_TEMPLATE.to_string();
+        let preview = bulk_rename::build_preview(&items, &template);
+        let cursor = template.len();
+        Self {
+            template,
+            cursor,
+            selection: None,
+            items,
+            preview,
+            error: None,
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.preview = bulk_rename::build_preview(&self.items, &self.template);
+        self.error = None;
+    }
+}
+
 pub struct OperationProgress {
     id: u64,
     pub label: String,
@@ -1867,6 +1911,7 @@ pub enum MenuAction {
     Copy,
     Paste,
     Rename,
+    BulkRename,
     Share,
     Delete,
     DeletePermanent,
@@ -1884,6 +1929,12 @@ pub enum MenuAction {
     SelectAll,
     SelectNone,
     InvertSelection,
+    SelectByPattern,
+    RunUca {
+        action: UcaAction,
+        files: Vec<PathBuf>,
+        working_dir: PathBuf,
+    },
     Refresh,
     ToggleHidden,
     ToggleExtensions,
@@ -1907,6 +1958,7 @@ pub enum MenuAction {
     NewJson,
     NewZip,
     NewShortcut,
+    NewFromTemplate(PathBuf),
     PinToHome(PathBuf),
     UnpinFromHome(PathBuf),
     AddFavorite(PathBuf),
@@ -1914,6 +1966,9 @@ pub enum MenuAction {
     ToggleDetailsPane,
     TogglePreviewPane,
     ToggleFoldersFirst,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     Redo,
     DuplicateTab,
     CloseOtherTabs,
@@ -2157,6 +2212,9 @@ enum UndoAction {
         is_dir: bool,
         content: Vec<u8>,
     },
+    BulkRename {
+        pairs: Vec<(PathBuf, PathBuf)>,
+    },
 }
 
 struct UndoOutcome {
@@ -2185,6 +2243,38 @@ fn execute_undo(action: UndoAction) -> UndoOutcome {
                 retry_undo: None,
             },
         },
+        UndoAction::BulkRename { pairs } => {
+            let mut restored = Vec::new();
+            let mut failed = Vec::new();
+            let mut errors = Vec::new();
+            for (old, new) in pairs.iter().rev() {
+                match ops::undo_rename(old, new) {
+                    Ok(()) => restored.push(old.clone()),
+                    Err(error) => {
+                        errors.push(error);
+                        failed.push((old.clone(), new.clone()));
+                    }
+                }
+            }
+            let failed_set: HashSet<_> = failed.iter().cloned().collect();
+            let done: Vec<(PathBuf, PathBuf)> = pairs
+                .iter()
+                .filter(|pair| !failed_set.contains(*pair))
+                .cloned()
+                .collect();
+            let target_dir = restored
+                .first()
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf);
+            UndoOutcome {
+                restored,
+                errors,
+                target_dir,
+                redo_action: (!done.is_empty()).then_some(UndoAction::BulkRename { pairs: done }),
+                retry_undo: (!failed.is_empty())
+                    .then_some(UndoAction::BulkRename { pairs: failed }),
+            }
+        }
         UndoAction::Move { pairs } => {
             let (restored, failed, errors) = ops::undo_move(&pairs);
             let failed_set: HashSet<_> = failed.iter().cloned().collect();
@@ -2276,6 +2366,41 @@ fn execute_redo(action: UndoAction) -> (UndoOutcome, Option<UndoAction>) {
                 None,
             ),
         },
+        UndoAction::BulkRename { pairs } => {
+            let mut renamed = Vec::new();
+            let mut failed = Vec::new();
+            let mut errors = Vec::new();
+            for (old, new) in &pairs {
+                match ops::redo_rename(old, new) {
+                    Ok(()) => renamed.push(new.clone()),
+                    Err(error) => {
+                        errors.push(error);
+                        failed.push((old.clone(), new.clone()));
+                    }
+                }
+            }
+            let failed_set: HashSet<_> = failed.iter().cloned().collect();
+            let done: Vec<(PathBuf, PathBuf)> = pairs
+                .iter()
+                .filter(|pair| !failed_set.contains(*pair))
+                .cloned()
+                .collect();
+            let target_dir = renamed
+                .first()
+                .and_then(|path| path.parent())
+                .map(Path::to_path_buf);
+            let updated = (!done.is_empty()).then_some(UndoAction::BulkRename { pairs: done });
+            (
+                UndoOutcome {
+                    restored: renamed,
+                    errors,
+                    target_dir,
+                    redo_action: None,
+                    retry_undo: None,
+                },
+                updated,
+            )
+        }
         UndoAction::Move { pairs } => {
             let (moved, failed, errors) = ops::redo_move(&pairs);
             let failed_set: HashSet<_> = failed.iter().cloned().collect();
@@ -2383,6 +2508,8 @@ pub struct FileManagerApp {
     pub preview_pane: bool,
     pub conflict: Option<ConflictDialog>,
     pub confirm: Option<ConfirmDialog>,
+    pub pattern_dialog: Option<PatternDialog>,
+    pub bulk_rename: Option<BulkRenameDialog>,
     pub pinned: Vec<PathBuf>,
     pub favorites: Vec<PathBuf>,
     pub address_anchor: Option<MenuAnchor>,
@@ -2595,12 +2722,18 @@ fn icon_size_for_value(icon_size: f32, mode: ViewMode) -> f32 {
     }
 }
 
+fn row_height_for_value(icon_size: f32, mode: ViewMode) -> f32 {
+    let base = mode.cell_size().1;
+    let scale = icon_size / ICON_SIZE_DEFAULT;
+    (base * scale).clamp(18.0, 44.0)
+}
+
 fn cell_size_for_value(icon_size: f32, mode: ViewMode) -> (f32, f32) {
     if mode.is_icons() {
         let icon = icon_size_for_value(icon_size, mode);
         (icon + 24.0, icon + 36.0 + ICON_CELL_GAP_Y)
     } else {
-        mode.cell_size()
+        (mode.cell_size().0, row_height_for_value(icon_size, mode))
     }
 }
 
@@ -2886,6 +3019,31 @@ fn menu_item_submenu(
         checked: false,
         separator_before,
         submenu: Some(submenu),
+    }
+}
+
+fn uca_icon(icon: &str) -> &'static str {
+    let lower = icon.to_ascii_lowercase();
+    if lower.contains("terminal") {
+        "code"
+    } else if lower.contains("folder") {
+        "folder"
+    } else if lower.contains("archive") || lower.contains("zip") {
+        "archive"
+    } else if lower.contains("image") || lower.contains("photo") {
+        "image"
+    } else if lower.contains("edit") || lower.contains("rename") {
+        "rename"
+    } else if lower.contains("delete") || lower.contains("trash") {
+        "delete"
+    } else if lower.contains("search") {
+        "search"
+    } else if lower.contains("document") || lower.contains("text") {
+        "document"
+    } else if lower.contains("play") || lower.contains("media") {
+        "play"
+    } else {
+        "app_generic"
     }
 }
 
@@ -3224,6 +3382,8 @@ impl FileManagerApp {
             preview_pane,
             conflict: None,
             confirm: None,
+            pattern_dialog: None,
+            bulk_rename: None,
             pinned,
             favorites,
             address_anchor: None,
@@ -4095,7 +4255,7 @@ impl FileManagerApp {
             edit.completion = None;
             return;
         }
-        let Some(mut completion) =
+        let Some(completion) =
             path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
         else {
             edit.completion = None;
@@ -4768,6 +4928,35 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    fn run_uca_action(
+        &mut self,
+        action: &UcaAction,
+        files: &[PathBuf],
+        working_dir: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_rename(cx);
+        let command = uca::expand_command(&action.command, files);
+        if command.trim().is_empty() {
+            self.status = Some(format!(
+                "Error: la acción «{}» no tiene un comando configurado",
+                action.name
+            ));
+            cx.notify();
+            return;
+        }
+        let dir = if working_dir.is_dir() {
+            working_dir.to_path_buf()
+        } else {
+            self.tab().path.clone()
+        };
+        match ops::run_shell_command(&command, &dir) {
+            Ok(()) => self.status = None,
+            Err(error) => self.status = Some(format!("Error: {error}")),
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) {
         let mut child = match openwith::spawn_default(path) {
             Ok(child) => child,
@@ -4894,6 +5083,39 @@ impl FileManagerApp {
             Ok(path) => self.after_create(path, cx),
             Err(error) => {
                 self.status = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn new_from_template(&mut self, template: PathBuf, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.trash_blocked(cx);
+            return;
+        }
+        self.finish_rename(cx);
+        self.ensure_not_searching(cx);
+        let Some(name) = template
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            self.status = Some("Error: la plantilla no es válida".into());
+            cx.notify();
+            return;
+        };
+        if std::fs::metadata(&template).is_err() {
+            self.status = Some(format!("Error: la plantilla «{name}» ya no existe"));
+            cx.notify();
+            return;
+        }
+        let dir = self.tab().path.clone();
+        let is_dir = template.is_dir();
+        let dest = templates::unique_destination(&dir, &name, is_dir);
+        match templates::copy_template(&template, &dest) {
+            Ok(()) => self.after_create(dest, cx),
+            Err(error) => {
+                self.status = Some(format!("Error: {error}"));
                 cx.notify();
             }
         }
@@ -5594,6 +5816,432 @@ impl FileManagerApp {
         cx.notify();
     }
 
+    pub(crate) fn open_select_pattern(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.menus.clear();
+        self.search_active = false;
+        self.search_selection = None;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.pattern_dialog = Some(PatternDialog::default());
+        cx.notify();
+    }
+
+    pub(crate) fn close_pattern_dialog(&mut self, cx: &mut Context<Self>) {
+        self.pattern_dialog = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pattern_case(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.pattern_dialog.as_mut() {
+            dialog.case_sensitive = !dialog.case_sensitive;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_pattern_add(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.pattern_dialog.as_mut() {
+            dialog.add_to_selection = !dialog.add_to_selection;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pattern_match_count(&self) -> usize {
+        let Some(dialog) = self.pattern_dialog.as_ref() else {
+            return 0;
+        };
+        let pattern = dialog.query.trim();
+        if pattern.is_empty() {
+            return 0;
+        }
+        let tab = self.tab();
+        tab.visible
+            .iter()
+            .filter(|&&ix| {
+                tab.entries.get(ix).is_some_and(|entry| {
+                    select_pattern::matches_pattern(&entry.name, pattern, dialog.case_sensitive)
+                })
+            })
+            .count()
+    }
+
+    fn edit_pattern_text(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut String, &mut usize, &mut Option<(usize, usize)>),
+    ) {
+        let Some(dialog) = self.pattern_dialog.as_mut() else {
+            return;
+        };
+        let mut cursor = dialog.cursor.min(dialog.query.len());
+        while cursor > 0 && !dialog.query.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        let mut selection = dialog.selection.and_then(|(start, end)| {
+            let start = start.min(dialog.query.len());
+            let end = end.min(dialog.query.len());
+            (start < end).then_some((start, end))
+        });
+        edit(&mut dialog.query, &mut cursor, &mut selection);
+        dialog.cursor = cursor;
+        dialog.selection = selection;
+        cx.notify();
+    }
+
+    fn handle_pattern_dialog_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        if mods.control {
+            match key {
+                "a" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    *selection = (!text.is_empty()).then_some((0, text.len()));
+                    *cursor = text.len();
+                }),
+                "c" | "x" => {
+                    let selected = self.pattern_dialog.as_ref().and_then(|dialog| {
+                        text_selected_range(&dialog.query, dialog.selection)
+                            .map(|(start, end)| dialog.query[start..end].to_string())
+                            .or_else(|| (!dialog.query.is_empty()).then(|| dialog.query.clone()))
+                    });
+                    if let Some(text) = selected {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if key == "x" {
+                            self.edit_pattern_text(cx, |query, cursor, selection| {
+                                text_delete_selection(query, cursor, selection);
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text.replace(['\n', '\r'], " ");
+                        self.edit_pattern_text(cx, |query, cursor, selection| {
+                            text_insert(query, cursor, selection, &text);
+                        });
+                    } else {
+                        cx.notify();
+                    }
+                }
+                "left" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    text_move_word(text, cursor, selection, true, mods.shift);
+                }),
+                "right" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    text_move_word(text, cursor, selection, false, mods.shift);
+                }),
+                "home" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    text_move_home(text, cursor, selection, mods.shift);
+                }),
+                "end" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    text_move_end(text, cursor, selection, mods.shift);
+                }),
+                "backspace" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    text_delete_word_back(text, cursor, selection);
+                }),
+                "delete" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                    text_delete_word_forward(text, cursor, selection);
+                }),
+                _ => {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        match key {
+            "escape" => self.close_pattern_dialog(cx),
+            "enter" => self.apply_pattern_dialog(cx),
+            "left" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_move_left(text, cursor, selection, mods.shift);
+            }),
+            "right" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_move_right(text, cursor, selection, mods.shift);
+            }),
+            "home" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_move_home(text, cursor, selection, mods.shift);
+            }),
+            "end" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_move_end(text, cursor, selection, mods.shift);
+            }),
+            "backspace" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_backspace(text, cursor, selection);
+            }),
+            "delete" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_delete_forward(text, cursor, selection);
+            }),
+            "space" => self.edit_pattern_text(cx, |text, cursor, selection| {
+                text_insert(text, cursor, selection, " ");
+            }),
+            _ => {
+                if let Some(ch) = Self::text_char(ks) {
+                    self.edit_pattern_text(cx, |text, cursor, selection| {
+                        text_insert(text, cursor, selection, ch);
+                    });
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_pattern_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.pattern_dialog.take() else {
+            return;
+        };
+        let pattern = dialog.query.trim().to_string();
+        if pattern.is_empty() {
+            cx.notify();
+            return;
+        }
+        let count =
+            self.apply_pattern_selection(&pattern, dialog.case_sensitive, dialog.add_to_selection);
+        self.status = Some(if count == 0 {
+            format!("Ningún elemento coincide con «{pattern}»")
+        } else if count == 1 {
+            "1 elemento seleccionado por patrón".into()
+        } else {
+            format!("{count} elementos seleccionados por patrón")
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_pattern_selection(
+        &mut self,
+        pattern: &str,
+        case_sensitive: bool,
+        add: bool,
+    ) -> usize {
+        let tab = self.tab_mut();
+        let mut matches = Vec::new();
+        let mut first = None;
+        for (pos, &ix) in tab.visible.iter().enumerate() {
+            let Some(entry) = tab.entries.get(ix) else {
+                continue;
+            };
+            if select_pattern::matches_pattern(&entry.name, pattern, case_sensitive) {
+                if first.is_none() {
+                    first = Some(pos);
+                }
+                matches.push(entry.path.clone());
+            }
+        }
+        if !add {
+            tab.selected.clear();
+        }
+        let count = matches.len();
+        for path in matches {
+            tab.selected.insert(path);
+        }
+        if let Some(pos) = first {
+            tab.anchor = Some(pos);
+            tab.focus = Some(pos);
+            scroll_to_index(tab, pos);
+        }
+        count
+    }
+
+    pub(crate) fn open_bulk_rename(&mut self, cx: &mut Context<Self>) {
+        self.finish_rename(cx);
+        self.ensure_not_searching(cx);
+        let paths = self.selected_paths();
+        let items: Vec<bulk_rename::RenameItem> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?.to_string();
+                let is_dir = path.is_dir();
+                Some(bulk_rename::RenameItem { path, name, is_dir })
+            })
+            .collect();
+        if items.len() < 2 {
+            self.status = Some("Selecciona al menos dos elementos para renombrar en lote".into());
+            cx.notify();
+            return;
+        }
+        self.menus.clear();
+        self.search_active = false;
+        self.search_selection = None;
+        self.path_edit = None;
+        self.path_edit_fresh = false;
+        self.bulk_rename = Some(BulkRenameDialog::new(items));
+        cx.notify();
+    }
+
+    pub(crate) fn close_bulk_rename(&mut self, cx: &mut Context<Self>) {
+        self.bulk_rename = None;
+        cx.notify();
+    }
+
+    fn edit_bulk_template(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut String, &mut usize, &mut Option<(usize, usize)>),
+    ) {
+        let Some(dialog) = self.bulk_rename.as_mut() else {
+            return;
+        };
+        let mut cursor = dialog.cursor.min(dialog.template.len());
+        while cursor > 0 && !dialog.template.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        let mut selection = dialog.selection.and_then(|(start, end)| {
+            let start = start.min(dialog.template.len());
+            let end = end.min(dialog.template.len());
+            (start < end).then_some((start, end))
+        });
+        edit(&mut dialog.template, &mut cursor, &mut selection);
+        dialog.cursor = cursor;
+        dialog.selection = selection;
+        dialog.refresh();
+        cx.notify();
+    }
+
+    fn handle_bulk_rename_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        if mods.control {
+            match key {
+                "a" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    *selection = (!text.is_empty()).then_some((0, text.len()));
+                    *cursor = text.len();
+                }),
+                "c" | "x" => {
+                    let selected = self.bulk_rename.as_ref().and_then(|dialog| {
+                        text_selected_range(&dialog.template, dialog.selection)
+                            .map(|(start, end)| dialog.template[start..end].to_string())
+                            .or_else(|| {
+                                (!dialog.template.is_empty()).then(|| dialog.template.clone())
+                            })
+                    });
+                    if let Some(text) = selected {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if key == "x" {
+                            self.edit_bulk_template(cx, |query, cursor, selection| {
+                                text_delete_selection(query, cursor, selection);
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let text = text.replace(['\n', '\r'], " ");
+                        self.edit_bulk_template(cx, |query, cursor, selection| {
+                            text_insert(query, cursor, selection, &text);
+                        });
+                    } else {
+                        cx.notify();
+                    }
+                }
+                "left" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    text_move_word(text, cursor, selection, true, mods.shift);
+                }),
+                "right" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    text_move_word(text, cursor, selection, false, mods.shift);
+                }),
+                "home" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    text_move_home(text, cursor, selection, mods.shift);
+                }),
+                "end" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    text_move_end(text, cursor, selection, mods.shift);
+                }),
+                "backspace" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    text_delete_word_back(text, cursor, selection);
+                }),
+                "delete" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                    text_delete_word_forward(text, cursor, selection);
+                }),
+                _ => {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        match key {
+            "escape" => self.close_bulk_rename(cx),
+            "enter" => self.apply_bulk_rename(cx),
+            "left" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_move_left(text, cursor, selection, mods.shift);
+            }),
+            "right" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_move_right(text, cursor, selection, mods.shift);
+            }),
+            "home" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_move_home(text, cursor, selection, mods.shift);
+            }),
+            "end" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_move_end(text, cursor, selection, mods.shift);
+            }),
+            "backspace" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_backspace(text, cursor, selection);
+            }),
+            "delete" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_delete_forward(text, cursor, selection);
+            }),
+            "space" => self.edit_bulk_template(cx, |text, cursor, selection| {
+                text_insert(text, cursor, selection, " ");
+            }),
+            _ => {
+                if let Some(ch) = Self::text_char(ks) {
+                    self.edit_bulk_template(cx, |text, cursor, selection| {
+                        text_insert(text, cursor, selection, ch);
+                    });
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_bulk_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self
+            .bulk_rename
+            .as_ref()
+            .map(|dialog| dialog.preview.clone())
+        else {
+            return;
+        };
+        if !preview.can_apply {
+            let message = if let Some(error) = preview.template_error.as_ref() {
+                error.clone()
+            } else if preview.rows.iter().any(|row| row.error.is_some()) {
+                "Corrige los errores antes de renombrar".into()
+            } else {
+                "No hay cambios que aplicar".into()
+            };
+            if let Some(dialog) = self.bulk_rename.as_mut() {
+                dialog.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+        match bulk_rename::apply_renames(&preview.rows) {
+            Ok(pairs) => {
+                self.bulk_rename = None;
+                if !pairs.is_empty() {
+                    let count = pairs.len();
+                    self.push_undo(UndoAction::BulkRename {
+                        pairs: pairs.clone(),
+                    });
+                    let pending: HashSet<PathBuf> =
+                        pairs.iter().map(|(_, new)| new.clone()).collect();
+                    self.tab_mut().pending_select = Some(pending);
+                    self.status = Some(if count == 1 {
+                        "1 elemento renombrado".into()
+                    } else {
+                        format!("{count} elementos renombrados")
+                    });
+                    self.reload_active(cx);
+                }
+                cx.notify();
+            }
+            Err(error) => {
+                if let Some(dialog) = self.bulk_rename.as_mut() {
+                    dialog.error = Some(error);
+                }
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn toggle_extensions(&mut self, cx: &mut Context<Self>) {
         let value = !self.settings.show_extensions;
         self.set_show_extensions(value, cx);
@@ -6275,6 +6923,22 @@ impl FileManagerApp {
     pub(crate) fn set_icon_size(&mut self, size: f32, cx: &mut Context<Self>) {
         self.settings.icon_size = clamp_icon_size(size);
         save_settings(&self.settings);
+        cx.notify();
+    }
+
+    pub(crate) fn zoom_action(&mut self, action: ZoomAction, cx: &mut Context<Self>) {
+        let current = self.settings.icon_size;
+        let next = zoom::apply_zoom(current, action);
+        if (next - current).abs() > 0.01 {
+            self.settings.icon_size = next;
+            save_settings(&self.settings);
+            self.status = Some(format!("Zoom: {}", zoom::zoom_label(next)));
+        } else {
+            self.status = Some(format!(
+                "Zoom: {} (límite alcanzado)",
+                zoom::zoom_label(current)
+            ));
+        }
         cx.notify();
     }
 
@@ -7786,6 +8450,34 @@ impl FileManagerApp {
                 false,
             ));
         }
+        let icon_size = self.settings.icon_size;
+        items.push(menu_item(
+            "Acercar",
+            Some("add"),
+            Some("Ctrl++"),
+            MenuAction::ZoomIn,
+            icon_size < ICON_SIZE_MAX - 0.5,
+            false,
+            true,
+        ));
+        items.push(menu_item(
+            "Alejar",
+            Some("subtract"),
+            Some("Ctrl+-"),
+            MenuAction::ZoomOut,
+            icon_size > ICON_SIZE_MIN + 0.5,
+            false,
+            false,
+        ));
+        items.push(menu_item(
+            "Tamaño normal",
+            Some("maximize"),
+            Some("Ctrl+0"),
+            MenuAction::ZoomReset,
+            (icon_size - ICON_SIZE_DEFAULT).abs() > 0.5,
+            false,
+            false,
+        ));
         items.push(menu_item(
             "Mostrar archivos ocultos",
             Some("eye"),
@@ -7875,6 +8567,74 @@ impl FileManagerApp {
             true,
         ));
         items
+    }
+
+    fn uca_menu_items(&self, files: &[uca::UcaFile], working_dir: PathBuf) -> Vec<MenuItem> {
+        let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+        let mut groups: Vec<(String, Vec<MenuItem>)> = Vec::new();
+        for action in uca::load_actions() {
+            if !action.matches_files(files) {
+                continue;
+            }
+            let group = if action.submenu.trim().is_empty() {
+                "Acciones personalizadas".to_string()
+            } else {
+                action.submenu.replace('/', " › ")
+            };
+            let icon = uca_icon(&action.icon);
+            let item = menu_item(
+                &action.name,
+                Some(icon),
+                None,
+                MenuAction::RunUca {
+                    action: action.clone(),
+                    files: paths.clone(),
+                    working_dir: working_dir.clone(),
+                },
+                true,
+                false,
+                false,
+            );
+            if let Some(existing) = groups.iter_mut().find(|(name, _)| *name == group) {
+                existing.1.push(item);
+            } else {
+                groups.push((group, vec![item]));
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(name, items)| menu_item_submenu(&name, Some("app_generic"), items, true, false))
+            .collect()
+    }
+
+    fn template_menu_items(&self) -> Vec<MenuItem> {
+        let Some(dir) = templates::templates_dir() else {
+            return Vec::new();
+        };
+        templates::list_templates(&dir)
+            .into_iter()
+            .map(|entry| {
+                let icon = if entry.is_dir {
+                    "folder"
+                } else {
+                    let ext = entry
+                        .name
+                        .rsplit_once('.')
+                        .map(|(_, ext)| ext.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    fs::file_icon_name(false, false, &ext)
+                };
+                menu_item(
+                    &entry.name,
+                    Some(icon),
+                    None,
+                    MenuAction::NewFromTemplate(entry.path),
+                    true,
+                    false,
+                    false,
+                )
+            })
+            .collect()
     }
 
     fn new_menu_items(&self) -> Vec<MenuItem> {
@@ -8143,6 +8903,17 @@ impl FileManagerApp {
                     false,
                     false,
                 ));
+                if multi || selected.len() >= 2 {
+                    items.push(menu_item(
+                        "Renombrar en lote…",
+                        Some("rename"),
+                        None,
+                        MenuAction::BulkRename,
+                        selected.len() >= 2,
+                        false,
+                        false,
+                    ));
+                }
                 items.push(menu_item(
                     "Compartir",
                     Some("share"),
@@ -8266,6 +9037,21 @@ impl FileManagerApp {
                     false,
                     true,
                 ));
+                if !in_trash {
+                    let uca_files: Vec<uca::UcaFile> = if multi || selected.contains(&path) {
+                        selected
+                            .iter()
+                            .map(|selected_path| uca::UcaFile::from_path(selected_path))
+                            .collect()
+                    } else {
+                        vec![uca::UcaFile::from_path(&path)]
+                    };
+                    let working_dir = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.tab().path.clone());
+                    items.extend(self.uca_menu_items(&uca_files, working_dir));
+                }
             }
         } else {
             let current = self.tab().path.clone();
@@ -8312,6 +9098,20 @@ impl FileManagerApp {
                     true,
                     true,
                 ));
+                let template_items = if in_trash {
+                    Vec::new()
+                } else {
+                    self.template_menu_items()
+                };
+                if !template_items.is_empty() {
+                    items.push(menu_item_submenu(
+                        "Nuevo desde plantilla",
+                        Some("document_add"),
+                        template_items,
+                        true,
+                        false,
+                    ));
+                }
                 items.push(menu_item(
                     "Pegar",
                     Some("clipboard_paste"),
@@ -8367,6 +9167,26 @@ impl FileManagerApp {
                     false,
                 ));
                 items.push(menu_item(
+                    "Seleccionar por patrón…",
+                    Some("checkmark_circle"),
+                    Some("Ctrl+S"),
+                    MenuAction::SelectByPattern,
+                    true,
+                    false,
+                    false,
+                ));
+                if selected.len() >= 2 {
+                    items.push(menu_item(
+                        "Renombrar en lote…",
+                        Some("rename"),
+                        None,
+                        MenuAction::BulkRename,
+                        true,
+                        false,
+                        false,
+                    ));
+                }
+                items.push(menu_item(
                     "Copiar como ruta de acceso",
                     Some("copy"),
                     Some("Ctrl+Mayús+C"),
@@ -8384,6 +9204,11 @@ impl FileManagerApp {
                     false,
                     true,
                 ));
+                if !in_trash {
+                    let uca_dir = self.tab().path.clone();
+                    let uca_files = vec![uca::UcaFile::from_path(&uca_dir)];
+                    items.extend(self.uca_menu_items(&uca_files, uca_dir));
+                }
             }
         }
         self.push_root_menu(pos, items, anchor);
@@ -9688,12 +10513,14 @@ impl FileManagerApp {
             MenuAction::Copy => self.copy_selection(false, cx),
             MenuAction::Paste => self.paste(cx),
             MenuAction::Rename => self.begin_rename(cx),
+            MenuAction::BulkRename => self.open_bulk_rename(cx),
             MenuAction::Share => self.share_selection(cx),
             MenuAction::Delete => self.delete_selection(cx),
             MenuAction::DeletePermanent => self.request_delete_permanent(cx),
             MenuAction::RestoreFromTrash => self.restore_selection(cx),
             MenuAction::NewFolder => self.new_folder(cx),
             MenuAction::NewFile => self.new_file(cx),
+            MenuAction::NewFromTemplate(template) => self.new_from_template(template, cx),
             MenuAction::NewCsv => self.new_csv_file(cx),
             MenuAction::NewMarkdown => self.new_markdown_file(cx),
             MenuAction::NewJson => self.new_json_file(cx),
@@ -9709,11 +10536,17 @@ impl FileManagerApp {
                 self.finish_rename(cx);
                 self.execute_path(&path, cx);
             }
+            MenuAction::RunUca {
+                action,
+                files,
+                working_dir,
+            } => self.run_uca_action(&action, &files, &working_dir, cx),
             MenuAction::Properties(path) => self.open_properties(path, cx),
             MenuAction::PropertiesSelection => self.open_properties_for_selection(cx),
             MenuAction::SelectAll => self.select_all(cx),
             MenuAction::SelectNone => self.select_none(cx),
             MenuAction::InvertSelection => self.invert_selection(cx),
+            MenuAction::SelectByPattern => self.open_select_pattern(cx),
             MenuAction::Refresh => {
                 self.finish_rename(cx);
                 self.refresh_all(cx);
@@ -9726,6 +10559,9 @@ impl FileManagerApp {
             MenuAction::EmptyTrash => self.request_empty_trash(cx),
             MenuAction::SetSort(key, asc) => self.set_sort(key, asc, cx),
             MenuAction::SetView(mode) => self.set_view_mode(mode, cx),
+            MenuAction::ZoomIn => self.zoom_action(ZoomAction::In, cx),
+            MenuAction::ZoomOut => self.zoom_action(ZoomAction::Out, cx),
+            MenuAction::ZoomReset => self.zoom_action(ZoomAction::Reset, cx),
             MenuAction::SetSearchScope(scope) => self.set_search_scope(scope, cx),
             MenuAction::ClearSearch => {
                 self.clear_search(cx);
@@ -10309,6 +11145,16 @@ impl FileManagerApp {
             return;
         }
 
+        if self.bulk_rename.is_some() {
+            self.handle_bulk_rename_key(ks, cx);
+            return;
+        }
+
+        if self.pattern_dialog.is_some() {
+            self.handle_pattern_dialog_key(ks, cx);
+            return;
+        }
+
         if self.settings_open {
             if key == "escape" || (mods.control && key == ",") {
                 self.close_settings(cx);
@@ -10490,6 +11336,10 @@ impl FileManagerApp {
                     }
                 }
                 "f" | "e" => self.begin_search(cx),
+                "s" => self.open_select_pattern(cx),
+                "=" | "+" | "plus" | "add" => self.zoom_action(ZoomAction::In, cx),
+                "-" | "_" | "minus" | "subtract" => self.zoom_action(ZoomAction::Out, cx),
+                "0" => self.zoom_action(ZoomAction::Reset, cx),
                 "n" => {
                     let current = self.tab().path.clone();
                     self.open_in_new_window(current, cx);
@@ -11535,9 +12385,13 @@ mod tests {
             cell_size_for_value(100.0, ViewMode::SmallIcons),
             (74.0, 102.0)
         );
-        assert_eq!(cell_size_for_value(100.0, ViewMode::List), (240.0, 24.0));
+        let (_, list_h) = cell_size_for_value(100.0, ViewMode::List);
+        assert!((list_h - 25.0).abs() < 0.001);
+        let (_, details_h) = cell_size_for_value(100.0, ViewMode::Details);
+        assert!((details_h - 29.1667).abs() < 0.01);
+        assert_eq!(cell_size_for_value(96.0, ViewMode::List), (240.0, 24.0));
         assert_eq!(
-            cell_size_for_value(100.0, ViewMode::Details),
+            cell_size_for_value(96.0, ViewMode::Details),
             (0.0, ROW_HEIGHT)
         );
 

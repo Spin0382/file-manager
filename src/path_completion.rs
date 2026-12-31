@@ -109,8 +109,10 @@ fn chars_equal_fold(a: char, b: char) -> bool {
     if a == b {
         return true;
     }
-    let mut fa = fs::fold_text(&a.to_string()).chars();
-    let mut fb = fs::fold_text(&b.to_string()).chars();
+    let folded_a = fs::fold_text(&a.to_string());
+    let folded_b = fs::fold_text(&b.to_string());
+    let mut fa = folded_a.chars();
+    let mut fb = folded_b.chars();
     fa.next() == fb.next() && fa.next().is_none() && fb.next().is_none()
 }
 

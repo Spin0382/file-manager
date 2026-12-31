@@ -1,9 +1,9 @@
 use crate::app::{
-    COL_NAME_MIN, ColumnId, ConfirmDialog, ConflictDialog, DragPreviewInfo, DropTarget, FileDrag,
-    FileManagerApp, ICON_CELL_GAP_X, ICON_CELL_GAP_Y, ICON_SIZE_MAX, ICON_SIZE_MIN, MarqueeState,
-    Menu, MenuAction, MenuAnchor, OpenWithState, PropertiesState, ROW_HEIGHT, RenameState, TAB_GAP,
-    TAB_PANEL_ROW_H, TAB_PANEL_W, Tab, TabDrag, ThemeChoice, ThumbState, ViewMode,
-    clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
+    BulkRenameDialog, COL_NAME_MIN, ColumnId, ConfirmDialog, ConflictDialog, DragPreviewInfo,
+    DropTarget, FileDrag, FileManagerApp, ICON_CELL_GAP_X, ICON_CELL_GAP_Y, ICON_SIZE_MAX,
+    ICON_SIZE_MIN, MarqueeState, Menu, MenuAction, MenuAnchor, OpenWithState, PatternDialog,
+    PropertiesState, RenameState, TAB_GAP, TAB_PANEL_ROW_H, TAB_PANEL_W, Tab, TabDrag, ThemeChoice,
+    ThumbState, ViewMode, clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
     tab_panel_list_height, tab_panel_max_scroll, tab_strip_layout, tab_title,
 };
 use crate::fs::{self, Entry, SortKey};
@@ -1778,6 +1778,38 @@ fn dialog_header(
                 .on_mouse_down(MouseButton::Left, on_close)
                 .child(icon("dismiss", 16., p.icon_muted)),
         )
+}
+
+fn pattern_checkbox(
+    p: Palette,
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    on_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, on_down)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.))
+                .flex_none()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(if checked { p.accent } else { p.border_strong }))
+                .bg(rgb(if checked { p.accent_fill } else { p.bg_input }))
+                .when(checked, |el| {
+                    el.child(icon("checkmark", 10., p.accent_text))
+                }),
+        )
+        .child(div().text_sm().child(label))
 }
 
 fn overlay(id: &'static str, p: Palette, child: impl IntoElement) -> Stateful<Div> {
@@ -3702,12 +3734,13 @@ impl FileManagerApp {
         } else {
             p.bg_selected_inactive
         };
+        let row_h = self.cell_size_for(tab.view_mode).1;
         let el = div()
             .id(("row", visible_ix))
             .relative()
             .flex()
             .items_center()
-            .h(px(ROW_HEIGHT))
+            .h(px(row_h))
             .w_full()
             .flex_none()
             .overflow_hidden()
@@ -4684,7 +4717,7 @@ impl FileManagerApp {
             .child(icon("search", 16., p.icon_muted))
     }
 
-    fn render_path_completion(&self, window: &mut Window, cx: &AppCx) -> Div {
+    fn render_path_completion(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let viewport = window.viewport_size();
         let vw = f32::from(viewport.width);
@@ -4694,7 +4727,7 @@ impl FileManagerApp {
             .as_ref()
             .and_then(|edit| edit.completion.as_ref())
         else {
-            return div();
+            return div().into_any_element();
         };
         let anchor = self.address_bounds.get();
         let width = f32::from(anchor.size.width)
@@ -4792,6 +4825,7 @@ impl FileManagerApp {
             .rounded(px(8.))
             .shadow(menu_shadow(p))
             .children(children)
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &AppCx) -> Stateful<Div> {
@@ -6439,6 +6473,365 @@ impl FileManagerApp {
         )
     }
 
+    fn render_bulk_rename(
+        &self,
+        dialog: &BulkRenameDialog,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let template = dialog.template.as_str();
+        let cursor = dialog.cursor.min(template.len());
+        let selection = dialog.selection;
+        let (visible, cursor, selection) = text_window(template, cursor, selection, 64);
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Renombrar en lote",
+                "bulk-close",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_bulk_rename(cx);
+                }),
+            )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .px(px(16.))
+                .pb(px(8.))
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(
+                    "Plantilla: {nombre} (sin extensión), {ext} (sin punto), {n} (contador), {n:03} (con ceros), {completo} (nombre con extensión). Si no usas {ext} ni {completo}, se conserva la extensión.",
+                )
+                .into_any_element(),
+        );
+        let input = div()
+            .id("bulk-template-input")
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .w_full()
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_input))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .cursor_text()
+            .when(template.is_empty(), |el| {
+                el.child(cursor_div(p)).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text_tertiary))
+                        .child("Plantilla de nombre"),
+                )
+            })
+            .when(!template.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .children(text_with_cursor(&visible, cursor, selection, p)),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        children.push(div().px(px(16.)).child(input).into_any_element());
+        children.push(
+            div()
+                .px(px(16.))
+                .pt(px(10.))
+                .pb(px(4.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(rgb(p.text_secondary))
+                .child("Vista previa")
+                .child(format!("{} cambios", dialog.preview.valid_count))
+                .into_any_element(),
+        );
+        if let Some(error) = dialog
+            .preview
+            .template_error
+            .as_ref()
+            .or(dialog.error.as_ref())
+        {
+            children.push(
+                div()
+                    .px(px(16.))
+                    .pb(px(4.))
+                    .text_xs()
+                    .text_color(rgb(p.danger))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for row in &dialog.preview.rows {
+            let mut line = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .px(px(6.))
+                .w_full();
+            line = line
+                .child(
+                    div()
+                        .w(px(220.))
+                        .flex_none()
+                        .truncate()
+                        .text_sm()
+                        .child(row.old_name.clone()),
+                )
+                .child(icon("arrow_right", 12., p.icon_muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgb(if row.changed { p.text } else { p.text_tertiary }))
+                        .child(if row.new_name.is_empty() {
+                            "—".to_string()
+                        } else {
+                            row.new_name.clone()
+                        }),
+                );
+            if let Some(error) = row.error.as_ref() {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.danger))
+                        .child(error.clone()),
+                );
+            } else if !row.changed {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(rgb(p.text_tertiary))
+                        .child("sin cambios"),
+                );
+            }
+            rows.push(line.into_any_element());
+        }
+        children.push(
+            div()
+                .px(px(10.))
+                .child(
+                    div()
+                        .id("bulk-preview")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "bulk-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_bulk_rename(cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "bulk-ok",
+                    "Renombrar",
+                    DialogButtonKind::Primary,
+                    dialog.preview.can_apply,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_bulk_rename(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "bulk-overlay",
+            p,
+            dialog_shell(p, "bulk-dialog", 620.0, children),
+        )
+    }
+
+    fn render_pattern_dialog(
+        &self,
+        dialog: &PatternDialog,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = self.palette;
+        let matches = self.pattern_match_count();
+        let query = dialog.query.as_str();
+        let cursor = dialog.cursor.min(query.len());
+        let selection = dialog.selection;
+        let (visible, cursor, selection) = text_window(query, cursor, selection, 56);
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            dialog_header(
+                p,
+                "Seleccionar por patrón",
+                "pattern-close",
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_pattern_dialog(cx);
+                }),
+            )
+            .into_any_element(),
+        );
+        children.push(
+            div()
+                .px(px(16.))
+                .pb(px(8.))
+                .text_sm()
+                .text_color(rgb(p.text_secondary))
+                .child(
+                    "Selecciona los elementos visibles que coincidan. Usa * y ?; sin comodines se busca en cualquier parte del nombre.",
+                )
+                .into_any_element(),
+        );
+        let input = div()
+            .id("pattern-input")
+            .flex()
+            .items_center()
+            .h(px(32.))
+            .w_full()
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_input))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .cursor_text()
+            .when(query.is_empty(), |el| {
+                el.child(cursor_div(p)).child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(p.text_tertiary))
+                        .child("Patrón, p. ej. *.txt"),
+                )
+            })
+            .when(!query.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .children(text_with_cursor(&visible, cursor, selection, p)),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        children.push(div().px(px(16.)).child(input).into_any_element());
+        children.push(
+            div()
+                .px(px(16.))
+                .pt(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(pattern_checkbox(
+                    p,
+                    "pattern-case",
+                    "Coincidir mayúsculas/minúsculas",
+                    dialog.case_sensitive,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pattern_case(cx);
+                    }),
+                ))
+                .child(pattern_checkbox(
+                    p,
+                    "pattern-add",
+                    "Agregar a la selección actual",
+                    dialog.add_to_selection,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pattern_add(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        let hint = if dialog.query.trim().is_empty() {
+            "Escribe un patrón para seleccionar".to_string()
+        } else if matches == 1 {
+            "1 coincidencia".to_string()
+        } else {
+            format!("{matches} coincidencias")
+        };
+        children.push(
+            div()
+                .px(px(16.))
+                .pt(px(10.))
+                .text_xs()
+                .text_color(rgb(if matches == 0 && !dialog.query.trim().is_empty() {
+                    p.danger
+                } else {
+                    p.text_secondary
+                }))
+                .child(hint)
+                .into_any_element(),
+        );
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .child(dialog_button(
+                    p,
+                    "pattern-cancel",
+                    "Cancelar",
+                    DialogButtonKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_pattern_dialog(cx);
+                    }),
+                ))
+                .child(dialog_button(
+                    p,
+                    "pattern-ok",
+                    "Seleccionar",
+                    DialogButtonKind::Primary,
+                    !dialog.query.trim().is_empty(),
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_pattern_dialog(cx);
+                    }),
+                ))
+                .into_any_element(),
+        );
+        overlay(
+            "pattern-overlay",
+            p,
+            dialog_shell(p, "pattern-dialog", 460.0, children),
+        )
+    }
+
     fn render_tab_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let Some(panel) = self.tab_panel.as_ref() else {
@@ -7705,6 +8098,12 @@ impl Render for FileManagerApp {
             })
             .when_some(self.confirm.as_ref(), |el, dialog| {
                 el.child(self.render_confirm(dialog, cx))
+            })
+            .when_some(self.pattern_dialog.as_ref(), |el, dialog| {
+                el.child(self.render_pattern_dialog(dialog, cx))
+            })
+            .when_some(self.bulk_rename.as_ref(), |el, dialog| {
+                el.child(self.render_bulk_rename(dialog, cx))
             })
             .when(self.settings_open, |el| {
                 el.child(self.render_settings(viewport_h, cx))
