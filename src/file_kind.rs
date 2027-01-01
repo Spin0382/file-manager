@@ -56,10 +56,12 @@ struct SniffCache {
     order: VecDeque<CacheKey>,
 }
 
+#[allow(dead_code)]
 pub fn describe_entry(entry: &Entry) -> String {
     describe_entry_status(entry)
 }
 
+#[allow(dead_code)]
 pub fn describe_entry_quick(entry: &Entry) -> String {
     describe_entry_details_quick(entry)
 }
