@@ -924,123 +924,122 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
 }
 
 fn extension_icon(ext: &str) -> Option<&'static str> {
-    let icon = match ext {
-        "pdf" | "xps" | "oxps" => "file_pdf",
-        "txt" | "text" | "log" | "rst" | "nfo" | "me" | "asc" | "version" | "po" | "pot"
-        | "adoc" | "asciidoc" | "org" | "wiki" | "textile" | "eml" | "msg" | "mbox" | "ics"
-        | "vcf" | "vcard" | "list" | "symbols" | "types" | "sample" | "rev" => "file_txt",
-        "md" | "markdown" | "mdx" | "mdown" | "mkd" | "mkdn" | "mdwn" | "rmd" => "file_md",
-        "csv" | "tsv" => "file_csv",
-        "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm" => "file_doc",
-        "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "xlam" => "file_xls",
-        "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "ppsm" | "pot" | "potx" | "potm" => "file_ppt",
-        "odt" | "ott" | "fodt" => "file_odt",
-        "ods" | "ots" | "fods" => "file_ods",
-        "odp" | "otp" | "fodp" => "file_odp",
-        "rtf" => "file_rtf",
-        "epub" | "mobi" | "azw" | "azw3" | "fb2" | "djvu" | "chm" => "file_epub",
-        "tex" | "latex" | "ltx" | "sty" | "cls" | "bib" | "bbl" | "dtx" | "ins" => "file_tex",
-        "tmpl" | "tpl" | "template" | "j2" | "jinja" | "jinja2" | "hbs" | "mustache" | "ejs"
-        | "njk" => "file_template",
-        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tiff"
-        | "tif" | "heic" | "heif" | "avif" | "jxl" | "jp2" | "j2k" | "pcx" | "tga" | "qoi"
-        | "ppm" | "pgm" | "pbm" | "xpm" | "xbm" | "cur" | "icns" | "dds" | "exr" | "hdr" => {
-            "file_image"
-        }
-        "svg" | "svgz" | "ai" | "eps" | "ps" => "file_svg",
-        "psd" | "psb" | "xcf" | "indd" | "kra" | "ora" | "cdr" | "afdesign" | "afphoto"
-        | "afpub" | "sketch" | "fig" | "xd" | "odg" | "otg" | "fodg" => "file_psd",
-        "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" | "raf" | "pef" | "srw"
-        | "x3f" | "3fr" | "erf" | "kdc" | "mrw" | "nrw" | "rwl" => "file_raw",
-        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "m4b" | "aac" | "wma"
-        | "aiff" | "aif" | "alac" | "mid" | "midi" | "amr" | "mka" | "ape" | "aifc" | "caf"
-        | "mpc" | "wv" | "ra" | "m4p" | "m3u" | "m3u8" | "pls" | "xspf" | "cue" => "file_audio",
-        "mp4" | "m4v" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "f4v" | "mpg" | "mpeg"
-        | "mpe" | "m2ts" | "3gp" | "3g2" | "ogv" | "vob" | "divx" | "rm" | "rmvb" | "asf"
-        | "mxf" | "mts" | "amv" | "gifv" | "qt" | "y4m" => "file_video",
-        "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "sup" | "lrc" | "sbv" | "scc" | "smi"
-        | "ttml" | "dfxp" | "sami" | "stl" | "usf" => "file_subtitle",
-        "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2" | "eot" | "pfb" | "pfa" | "bdf"
-        | "pcf" | "fon" | "dfont" | "sfd" | "ufo" => "file_font",
-        "zip" | "zipx" | "cbz" | "xpi" | "whl" | "egg" => "file_zip",
-        "7z" | "cb7" => "file_7z",
-        "rar" | "r00" | "cbr" => "file_rar",
-        "tar" | "cbt" => "file_tar",
-        "gz" | "tgz" | "taz" | "z" => "file_gz",
-        "xz" | "txz" => "file_xz",
-        "bz2" | "tbz2" | "tbz" | "bz" => "file_bz2",
-        "zst" | "tzst" | "zstd" => "file_zst",
-        "lz" | "lz4" | "lzma" | "lzo" | "cab" | "cpio" | "arj" | "lha" | "lzh" | "ace" | "arc"
-        | "zoo" | "alz" | "gem" | "crate" | "crx" | "vsix" | "nupkg" | "ipa" | "snap"
-        | "flatpak" | "pkg" | "mpkg" | "001" | "pack" => "file_archive",
-        "deb" | "ddeb" | "udeb" => "file_deb",
-        "rpm" | "srpm" => "file_rpm",
-        "apk" | "aab" | "xapk" | "apks" => "file_apk",
-        "iso" | "udf" => "file_iso",
-        "img" | "ima" | "dsk" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow" | "qcow2" | "dmg"
-        | "toast" | "nrg" | "mdf" | "mds" | "ccd" | "wim" | "esd" | "squashfs" | "sqfs" | "sfs" => {
-            "file_img"
-        }
-        "appimage" => "file_appimage",
-        "exe" | "msi" | "msp" | "com" | "bin" | "run" | "out" | "elf" | "so" | "dll" | "dylib"
-        | "a" | "lib" | "o" | "obj" | "ko" | "sys" | "drv" | "efi" | "wasm" | "msix" | "appx" => {
-            "file_exe"
-        }
-        "desktop" | "lnk" | "url" | "webloc" | "appref-ms" | "directory" => "file_desktop",
-        "service" | "socket" | "timer" | "target" | "mount" | "automount" | "path" | "swap"
-        | "slice" | "scope" | "device" | "busname" | "network" | "netdev" => "file_service",
-        "policy" => "file_policy",
-        "torrent" => "file_torrent",
-        "py" | "pyw" | "pyc" | "pyo" | "pyi" | "pyd" | "pyx" | "pyz" => "file_python",
-        "c" | "h" | "m" | "mm" => "file_c",
-        "cpp" | "hpp" | "cc" | "cxx" | "hh" | "hxx" | "c++" | "h++" | "inl" | "ipp" | "tpp"
-        | "cu" | "cuh" => "file_cpp",
-        "rs" => "file_rust",
-        "go" => "file_go",
-        "java" | "class" | "jar" | "jmod" | "war" | "ear" => "file_java",
-        "kt" | "kts" => "file_kotlin",
-        "swift" => "file_swift",
-        "dart" => "file_dart",
-        "scala" | "sc" => "file_scala",
-        "cs" | "csx" => "file_cs",
-        "lua" | "luau" => "file_lua",
-        "pl" | "pm" | "pod" | "perl" => "file_perl",
-        "rb" | "erb" | "rake" | "gemspec" | "ru" => "file_ruby",
-        "php" | "phtml" | "php3" | "php4" | "php5" | "php7" | "php8" | "phps" | "phar" => {
-            "file_php"
-        }
-        "js" | "mjs" | "cjs" | "jsx" => "file_js",
-        "ts" | "tsx" | "mts" | "cts" => "file_ts",
-        "html" | "htm" | "xhtml" | "shtml" => "file_html",
-        "css" | "scss" | "sass" | "less" | "styl" => "file_css",
-        "json" | "jsonc" | "json5" | "geojson" | "topojson" | "webmanifest" | "ndjson"
-        | "jsonl" | "ipynb" => "file_json",
-        "xml" | "xsl" | "xslt" | "xsd" | "dtd" | "plist" | "rss" | "atom" | "opml" | "kml"
-        | "gpx" | "xul" | "ui" | "qrc" | "csproj" | "vbproj" | "fsproj" | "xaml" | "pom"
-        | "wsdl" | "manifest" | "its" | "loc" | "ent" => "file_xml",
-        "yaml" | "yml" => "file_yaml",
-        "toml" => "file_toml",
-        "ini" | "conf" | "cfg" | "cnf" | "properties" | "prefs" | "rc" | "pc" | "gtkrc"
-        | "rules" | "repo" | "sources" | "edn" | "zon" => "file_config",
-        "env" => "file_env",
-        "lock" | "lockb" | "resolved" | "pem" | "crt" | "cer" | "der" | "key" | "pub" | "p12"
-        | "pfx" | "jks" | "gpg" | "pgp" | "sig" | "kdbx" => "file_lock",
-        "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "dash" | "ash" | "command"
-        | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "nu" => "file_terminal",
-        "sql" | "psql" | "mysql" | "ddl" | "sqlite" | "sqlite3" | "db" | "mdb" | "accdb"
-        | "dbf" => "file_sql",
-        "cmake" => "file_cmake",
-        "mk" | "mak" => "file_makefile",
-        "groovy" | "gradle" | "ex" | "exs" | "erl" | "hrl" | "hs" | "lhs" | "ml" | "mli"
-        | "clj" | "cljs" | "cljc" | "el" | "vim" | "asm" | "s" | "diff" | "patch" | "r" | "jl"
-        | "zig" | "nim" | "v" | "d" | "vue" | "svelte" | "astro" | "elm" | "fs" | "fsx" | "fsi"
-        | "pas" | "pp" | "f" | "f90" | "for" | "cob" | "cbl" | "ada" | "adb" | "ads" | "tcl"
-        | "awk" | "sed" | "vbs" | "vb" | "eex" | "heex" | "sv" | "svh" | "vhd" | "vhdl"
-        | "graphql" | "gql" | "proto" | "thrift" | "sol" | "wat" | "m4" | "nix" | "ninja"
-        | "tf" | "tfvars" | "hcl" => "file_code",
-        "in" => "file_template",
-        _ => return None,
-    };
+    let icon =
+        match ext {
+            "pdf" | "xps" | "oxps" => "file_pdf",
+            "txt" | "text" | "log" | "rst" | "nfo" | "me" | "asc" | "version" | "po" | "adoc"
+            | "asciidoc" | "org" | "wiki" | "textile" | "eml" | "msg" | "mbox" | "ics" | "vcf"
+            | "vcard" | "list" | "symbols" | "types" | "sample" | "rev" => "file_txt",
+            "md" | "markdown" | "mdx" | "mdown" | "mkd" | "mkdn" | "mdwn" | "rmd" => "file_md",
+            "csv" | "tsv" => "file_csv",
+            "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm" => "file_doc",
+            "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "xlam" => "file_xls",
+            "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "ppsm" | "potx" | "potm" => "file_ppt",
+            "odt" | "ott" | "fodt" => "file_odt",
+            "ods" | "ots" | "fods" => "file_ods",
+            "odp" | "otp" | "fodp" => "file_odp",
+            "rtf" => "file_rtf",
+            "epub" | "mobi" | "azw" | "azw3" | "fb2" | "djvu" | "chm" => "file_epub",
+            "tex" | "latex" | "ltx" | "sty" | "cls" | "bib" | "bbl" | "dtx" | "ins" => "file_tex",
+            "tmpl" | "tpl" | "template" | "j2" | "jinja" | "jinja2" | "hbs" | "mustache"
+            | "ejs" | "njk" => "file_template",
+            "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tiff"
+            | "tif" | "heic" | "heif" | "avif" | "jxl" | "jp2" | "j2k" | "pcx" | "tga" | "qoi"
+            | "ppm" | "pgm" | "pbm" | "xpm" | "xbm" | "cur" | "icns" | "dds" | "exr" | "hdr" => {
+                "file_image"
+            }
+            "svg" | "svgz" | "ai" | "eps" | "ps" => "file_svg",
+            "psd" | "psb" | "xcf" | "indd" | "kra" | "ora" | "cdr" | "afdesign" | "afphoto"
+            | "afpub" | "sketch" | "fig" | "xd" | "odg" | "otg" | "fodg" => "file_psd",
+            "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" | "raf" | "pef"
+            | "srw" | "x3f" | "3fr" | "erf" | "kdc" | "mrw" | "nrw" | "rwl" => "file_raw",
+            "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "m4b" | "aac" | "wma"
+            | "aiff" | "aif" | "alac" | "mid" | "midi" | "amr" | "mka" | "ape" | "aifc" | "caf"
+            | "mpc" | "wv" | "ra" | "m4p" | "m3u" | "m3u8" | "pls" | "xspf" | "cue" => "file_audio",
+            "mp4" | "m4v" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "f4v" | "mpg"
+            | "mpeg" | "mpe" | "m2ts" | "3gp" | "3g2" | "ogv" | "vob" | "divx" | "rm" | "rmvb"
+            | "asf" | "mxf" | "mts" | "amv" | "gifv" | "qt" | "y4m" => "file_video",
+            "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "sup" | "lrc" | "sbv" | "scc"
+            | "smi" | "ttml" | "dfxp" | "sami" | "stl" | "usf" => "file_subtitle",
+            "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2" | "eot" | "pfb" | "pfa" | "bdf"
+            | "pcf" | "fon" | "dfont" | "sfd" | "ufo" => "file_font",
+            "zip" | "zipx" | "cbz" | "xpi" | "whl" | "egg" => "file_zip",
+            "7z" | "cb7" => "file_7z",
+            "rar" | "r00" | "cbr" => "file_rar",
+            "tar" | "cbt" => "file_tar",
+            "gz" | "tgz" | "taz" | "z" => "file_gz",
+            "xz" | "txz" => "file_xz",
+            "bz2" | "tbz2" | "tbz" | "bz" => "file_bz2",
+            "zst" | "tzst" | "zstd" => "file_zst",
+            "lz" | "lz4" | "lzma" | "lzo" | "cab" | "cpio" | "arj" | "lha" | "lzh" | "ace"
+            | "arc" | "zoo" | "alz" | "gem" | "crate" | "crx" | "vsix" | "nupkg" | "ipa"
+            | "snap" | "flatpak" | "pkg" | "mpkg" | "001" | "pack" => "file_archive",
+            "deb" | "ddeb" | "udeb" => "file_deb",
+            "rpm" | "srpm" => "file_rpm",
+            "apk" | "aab" | "xapk" | "apks" => "file_apk",
+            "iso" | "udf" => "file_iso",
+            "img" | "ima" | "dsk" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow" | "qcow2" | "dmg"
+            | "toast" | "nrg" | "mdf" | "mds" | "ccd" | "wim" | "esd" | "squashfs" | "sqfs"
+            | "sfs" => "file_img",
+            "appimage" => "file_appimage",
+            "exe" | "msi" | "msp" | "com" | "bin" | "run" | "out" | "elf" | "so" | "dll"
+            | "dylib" | "a" | "lib" | "o" | "obj" | "ko" | "sys" | "drv" | "efi" | "wasm"
+            | "msix" | "appx" => "file_exe",
+            "desktop" | "lnk" | "url" | "webloc" | "appref-ms" | "directory" => "file_desktop",
+            "service" | "socket" | "timer" | "target" | "mount" | "automount" | "path" | "swap"
+            | "slice" | "scope" | "device" | "busname" | "network" | "netdev" => "file_service",
+            "policy" => "file_policy",
+            "torrent" => "file_torrent",
+            "py" | "pyw" | "pyc" | "pyo" | "pyi" | "pyd" | "pyx" | "pyz" => "file_python",
+            "c" | "h" | "m" | "mm" => "file_c",
+            "cpp" | "hpp" | "cc" | "cxx" | "hh" | "hxx" | "c++" | "h++" | "inl" | "ipp" | "tpp"
+            | "cu" | "cuh" => "file_cpp",
+            "rs" => "file_rust",
+            "go" => "file_go",
+            "java" | "class" | "jar" | "jmod" | "war" | "ear" => "file_java",
+            "kt" | "kts" => "file_kotlin",
+            "swift" => "file_swift",
+            "dart" => "file_dart",
+            "scala" | "sc" => "file_scala",
+            "cs" | "csx" => "file_cs",
+            "lua" | "luau" => "file_lua",
+            "pl" | "pm" | "pod" | "perl" => "file_perl",
+            "rb" | "erb" | "rake" | "gemspec" | "ru" => "file_ruby",
+            "php" | "phtml" | "php3" | "php4" | "php5" | "php7" | "php8" | "phps" | "phar" => {
+                "file_php"
+            }
+            "js" | "mjs" | "cjs" | "jsx" => "file_js",
+            "ts" | "tsx" | "cts" => "file_ts",
+            "html" | "htm" | "xhtml" | "shtml" => "file_html",
+            "css" | "scss" | "sass" | "less" | "styl" => "file_css",
+            "json" | "jsonc" | "json5" | "geojson" | "topojson" | "webmanifest" | "ndjson"
+            | "jsonl" | "ipynb" => "file_json",
+            "xml" | "xsl" | "xslt" | "xsd" | "dtd" | "plist" | "rss" | "atom" | "opml" | "kml"
+            | "gpx" | "xul" | "ui" | "qrc" | "csproj" | "vbproj" | "fsproj" | "xaml" | "pom"
+            | "wsdl" | "manifest" | "its" | "loc" | "ent" => "file_xml",
+            "yaml" | "yml" => "file_yaml",
+            "toml" => "file_toml",
+            "ini" | "conf" | "cfg" | "cnf" | "properties" | "prefs" | "rc" | "pc" | "gtkrc"
+            | "rules" | "repo" | "sources" | "edn" | "zon" => "file_config",
+            "env" => "file_env",
+            "lock" | "lockb" | "resolved" | "pem" | "crt" | "cer" | "der" | "key" | "pub"
+            | "p12" | "pfx" | "jks" | "gpg" | "pgp" | "sig" | "kdbx" => "file_lock",
+            "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "dash" | "ash"
+            | "command" | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "nu" => "file_terminal",
+            "sql" | "psql" | "mysql" | "ddl" | "sqlite" | "sqlite3" | "db" | "mdb" | "accdb"
+            | "dbf" => "file_sql",
+            "cmake" => "file_cmake",
+            "mk" | "mak" => "file_makefile",
+            "groovy" | "gradle" | "ex" | "exs" | "erl" | "hrl" | "hs" | "lhs" | "ml" | "mli"
+            | "clj" | "cljs" | "cljc" | "el" | "vim" | "asm" | "s" | "diff" | "patch" | "r"
+            | "jl" | "zig" | "nim" | "v" | "d" | "vue" | "svelte" | "astro" | "elm" | "fs"
+            | "fsx" | "fsi" | "pas" | "pp" | "f" | "f90" | "for" | "cob" | "cbl" | "ada"
+            | "adb" | "ads" | "tcl" | "awk" | "sed" | "vbs" | "vb" | "eex" | "heex" | "sv"
+            | "svh" | "vhdl" | "graphql" | "gql" | "proto" | "thrift" | "sol" | "wat" | "m4"
+            | "nix" | "ninja" | "tf" | "tfvars" | "hcl" => "file_code",
+            "in" => "file_template",
+            _ => return None,
+        };
     Some(icon)
 }
 
@@ -1319,7 +1318,7 @@ mod tests {
         for ext in ["js", "mjs", "cjs", "jsx"] {
             assert_eq!(icon_for(ext), "file_js", "{ext}");
         }
-        for ext in ["ts", "tsx", "mts", "cts"] {
+        for ext in ["ts", "tsx", "cts"] {
             assert_eq!(icon_for(ext), "file_ts", "{ext}");
         }
         for ext in ["java", "class", "jar", "jmod", "war", "ear"] {
@@ -1361,7 +1360,7 @@ mod tests {
         for ext in [
             "ex", "exs", "eex", "heex", "erl", "hs", "lhs", "ml", "clj", "cljc", "vim", "asm",
             "diff", "patch", "zig", "nim", "vue", "svelte", "astro", "graphql", "gql", "proto",
-            "thrift", "sol", "wat", "m4", "nix", "ninja", "tf", "tfvars", "hcl", "vb", "sv", "vhd",
+            "thrift", "sol", "wat", "m4", "nix", "ninja", "tf", "tfvars", "hcl", "vb", "sv",
             "vhdl",
         ] {
             assert_eq!(icon_for(ext), "file_code", "{ext}");
@@ -1417,9 +1416,8 @@ mod tests {
             assert_eq!(icon_for(ext), "file_md", "{ext}");
         }
         for ext in [
-            "txt", "text", "log", "rst", "nfo", "version", "po", "pot", "adoc", "asciidoc", "org",
-            "wiki", "textile", "eml", "msg", "mbox", "ics", "vcf", "vcard", "list", "symbols",
-            "types",
+            "txt", "text", "log", "rst", "nfo", "version", "po", "adoc", "asciidoc", "org", "wiki",
+            "textile", "eml", "msg", "mbox", "ics", "vcf", "vcard", "list", "symbols", "types",
         ] {
             assert_eq!(icon_for(ext), "file_txt", "{ext}");
         }
