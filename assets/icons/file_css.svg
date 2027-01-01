@@ -1,8 +1,5 @@
 <svg width="96" height="96" viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg">
 <path d="M26 8H56L76 28V82C76 85.314 73.314 88 70 88H26C22.686 88 20 85.314 20 82V14C20 10.686 22.686 8 26 8Z" fill="#FFFFFF" stroke="#C9CFD8" stroke-width="1.5"/>
 <path d="M56 8V22C56 25.314 58.686 28 62 28H76L56 8Z" fill="#DDE2E8"/>
-<path d="M30 40H66L62.5 72L48 76.5L33.5 72L30 40Z" fill="#264DE4"/>
-<path d="M48 40H66L62.5 72L48 76.5V40Z" fill="#2965F1"/>
-<path d="M43 47C40.5 47 39 48.5 39 51V54C39 56 37.8 57.5 36 58C37.8 58.5 39 60 39 62V65C39 67.5 40.5 69 43 69" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
-<path d="M53 47C55.5 47 57 48.5 57 51V54C57 56 58.2 57.5 60 58C58.2 58.5 57 60 57 62V65C57 67.5 55.5 69 53 69" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round"/>
+<g transform="translate(29 39) scale(1.58333)"><path d="M1.5 0h21l-1.91 21.563L11.977 24l-8.565-2.438L1.5 0zm17.09 4.413L5.41 4.41l.213 2.622 10.125.002-.255 2.716h-6.64l.24 2.573h6.182l-.366 3.523-2.91.804-2.956-.81-.188-2.11h-2.61l.29 3.855L12 19.288l5.373-1.53L18.59 4.414z" fill="#264DE4" fill-rule="evenodd"/><clipPath id="cssclip"><path d="M1.5 0h21l-1.91 21.563L11.977 24l-8.565-2.438L1.5 0zm17.09 4.413L5.41 4.41l.213 2.622 10.125.002-.255 2.716h-6.64l.24 2.573h6.182l-.366 3.523-2.91.804-2.956-.81-.188-2.11h-2.61l.29 3.855L12 19.288l5.373-1.53L18.59 4.414z" clip-rule="evenodd"/></clipPath><rect x="12" y="0" width="12" height="24" fill="#2965F1" clip-path="url(#cssclip)"/></g>
 </svg>
