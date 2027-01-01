@@ -11547,7 +11547,7 @@ impl FileManagerApp {
             }
             "backspace" => {
                 if !self.type_ahead_backspace(cx) {
-                    self.go_back(cx);
+                    self.go_up(cx);
                 }
             }
             "f2" => self.begin_rename(cx),

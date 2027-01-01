@@ -616,6 +616,41 @@ def main():
         copy_path_and_check(str(relative), "relative path resolves from home")
         print("relative path completion OK")
 
+        # Backspace clears quick search, then goes up and keeps going up to root while held.
+        retroceso = home / "Retroceso" / "Nivel 1" / "Nivel 2"
+        retroceso.mkdir(parents=True)
+        key("ctrl+l")
+        time.sleep(0.3)
+        type_text(str(retroceso))
+        time.sleep(0.3)
+        key("Return")
+        time.sleep(0.6)
+        copy_path_and_check(str(retroceso), "navigate to backspace test folder")
+        type_text("thunar")
+        time.sleep(0.3)
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "--repeat", "6", "--delay", "40", "BackSpace"],
+            check=True,
+        )
+        time.sleep(0.4)
+        copy_path_and_check(
+            str(retroceso), "quick search backspace clears query without leaving folder"
+        )
+        key("BackSpace")
+        time.sleep(0.6)
+        key("Escape")
+        time.sleep(0.2)
+        copy_path_and_check(str(retroceso.parent), "backspace past empty quick search goes up")
+        subprocess.run(
+            ["xdotool", "key", "--clearmodifiers", "--repeat", "10", "--delay", "40", "BackSpace"],
+            check=True,
+        )
+        time.sleep(1.0)
+        key("Escape")
+        time.sleep(0.2)
+        copy_path_and_check("/", "held backspace keeps going up to root")
+        print("quick search backspace-up OK")
+
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")
         print("GUI TESTS PASSED")

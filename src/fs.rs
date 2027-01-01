@@ -766,6 +766,9 @@ fn named_file_icon_direct(name: &str) -> Option<&'static str> {
     {
         return Some("file_docker");
     }
+    if name_is_any(name, &["cacerts"]) {
+        return Some("file_key");
+    }
     if name_is_any(
         name,
         &[
@@ -1023,7 +1026,8 @@ fn extension_icon(ext: &str) -> Option<&'static str> {
             | "rules" | "repo" | "sources" | "edn" | "zon" => "file_config",
             "env" => "file_env",
             "lock" | "lockb" | "resolved" | "pem" | "crt" | "cer" | "der" | "key" | "pub"
-            | "p12" | "pfx" | "jks" | "gpg" | "pgp" | "sig" | "kdbx" => "file_lock",
+            | "p12" | "pfx" | "gpg" | "pgp" | "sig" | "kdbx" => "file_lock",
+            "jks" | "jceks" | "ks" => "file_key",
             "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "dash" | "ash"
             | "command" | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "nu" => "file_terminal",
             "sql" | "psql" | "mysql" | "ddl" | "sqlite" | "sqlite3" | "db" | "mdb" | "accdb"
@@ -1403,9 +1407,12 @@ mod tests {
         assert_eq!(icon_for("env"), "file_env");
         for ext in [
             "lock", "lockb", "resolved", "pem", "crt", "cer", "der", "key", "pub", "p12", "pfx",
-            "jks", "gpg", "pgp", "sig", "kdbx",
+            "gpg", "pgp", "sig", "kdbx",
         ] {
             assert_eq!(icon_for(ext), "file_lock", "{ext}");
+        }
+        for ext in ["jks", "jceks", "ks"] {
+            assert_eq!(icon_for(ext), "file_key", "{ext}");
         }
         for ext in [
             "in", "tmpl", "tpl", "template", "j2", "jinja2", "hbs", "mustache", "ejs",
@@ -1619,6 +1626,7 @@ mod tests {
             ("go.mod", "file_go"),
             ("go.sum", "file_go"),
             ("Cargo.lock", "file_lock"),
+            ("cacerts", "file_key"),
             ("package-lock.json", "file_lock"),
             ("yarn.lock", "file_lock"),
             ("poetry.lock", "file_lock"),
@@ -1826,6 +1834,7 @@ mod tests {
             "file_java",
             "file_js",
             "file_json",
+            "file_key",
             "file_kotlin",
             "file_license",
             "file_lock",
