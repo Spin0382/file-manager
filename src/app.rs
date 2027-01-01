@@ -1866,7 +1866,7 @@ fn compute_status_counts(
             }
             if counts.selected_count == 1 {
                 counts.selected_name = Some(entry.name.clone());
-                counts.selected_kind = Some(file_kind::describe_entry(entry));
+                counts.selected_kind = Some(file_kind::describe_entry_status(entry));
                 counts.selected_is_dir = entry.is_dir();
                 counts.selected_size = if entry.is_dir() {
                     None
