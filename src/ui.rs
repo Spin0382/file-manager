@@ -6,6 +6,7 @@ use crate::app::{
     ThumbState, ViewMode, clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
     tab_panel_list_height, tab_panel_max_scroll, tab_strip_layout, tab_title,
 };
+use crate::file_kind;
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::{self, ConflictPolicy};
 use crate::places::{self, Place, PlaceKind};
@@ -1654,7 +1655,8 @@ fn auto_fit_column_width(app: &FileManagerApp, column: ColumnId) -> f32 {
             let mut widest = estimate_text_width("Tipo", 12.5);
             for &ix in &tab.visible {
                 if let Some(entry) = tab.entries.get(ix) {
-                    widest = widest.max(estimate_text_width(fs::type_label(entry), 12.0));
+                    let label = file_kind::describe_entry_quick(entry);
+                    widest = widest.max(estimate_text_width(&label, 12.0));
                 }
             }
             clamp_column_width(ColumnId::Kind, widest + 28.0)
@@ -3712,7 +3714,7 @@ impl FileManagerApp {
                 cache.modified.clone()
             }
         };
-        let type_label = SharedString::new_static(fs::type_label(entry));
+        let type_label = SharedString::from(file_kind::describe_entry_quick(entry));
         let size = if entry.is_dir() {
             SharedString::default()
         } else {
@@ -4717,6 +4719,47 @@ impl FileManagerApp {
             .child(icon("search", 16., p.icon_muted))
     }
 
+    fn render_quick_search(&self) -> Stateful<Div> {
+        let p = self.palette;
+        let text = self.type_ahead.as_str();
+        let cursor = text.len();
+        div()
+            .id("quick-search")
+            .absolute()
+            .right(px(10.))
+            .bottom(px(STATUSBAR_H + 10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .w(px(220.))
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .bg(rgb(p.bg_input))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .shadow(menu_shadow(p))
+            .occlude()
+            .child(icon("search", 14., p.icon_muted))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_sm()
+                    .children(text_with_cursor(text, cursor, None, p)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(p.text_tertiary))
+                    .child("Esc"),
+            )
+    }
+
     fn render_path_completion(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let viewport = window.viewport_size();
@@ -5152,15 +5195,15 @@ impl FileManagerApp {
         );
         if let Some(entry) = entry {
             let name = entry.name.clone();
-            let kind = fs::type_label(entry).to_string();
+            let kind = file_kind::describe_entry(entry);
             let modified = entry
                 .modified
                 .map(fs::format_date)
                 .unwrap_or_else(|| "—".into());
             let size = if entry.is_dir() {
-                "—".to_string()
+                None
             } else {
-                format_size_es(entry.size)
+                Some(format_size_es(entry.size))
             };
             let trash_info = if entry.path.starts_with(places::trash_dir()) {
                 ops::trash_info(&entry.path)
@@ -5192,7 +5235,9 @@ impl FileManagerApp {
                 detail_rows
                     .push(detail_row_w("Ubicación", location, label_w, p).into_any_element());
             }
-            detail_rows.push(detail_row_w("Tamaño", size, label_w, p).into_any_element());
+            if let Some(size) = size {
+                detail_rows.push(detail_row_w("Tamaño", size, label_w, p).into_any_element());
+            }
             detail_rows.push(detail_row_w("Modificado", modified, label_w, p).into_any_element());
             children.push(
                 div()
@@ -5297,11 +5342,11 @@ impl FileManagerApp {
         );
         if let Some(entry) = entry {
             let name = entry.name.clone();
-            let kind = fs::type_label(entry).to_string();
+            let kind = file_kind::describe_entry(entry);
             let size = if entry.is_dir() {
-                "—".to_string()
+                None
             } else {
-                format_size_es(entry.size)
+                Some(format_size_es(entry.size))
             };
             let preview = self
                 .preview_image
@@ -5346,7 +5391,9 @@ impl FileManagerApp {
                             .child(name),
                     )
                     .child(detail_row_w("Tipo", kind, 84.0, p))
-                    .child(detail_row_w("Tamaño", size, 84.0, p))
+                    .when_some(size, |el, size| {
+                        el.child(detail_row_w("Tamaño", size, 84.0, p))
+                    })
                     .into_any_element(),
             );
         } else {
@@ -5378,38 +5425,41 @@ impl FileManagerApp {
         let summary_text = if summary.searching || summary.search_loading {
             summary.text.clone()
         } else if summary.selected == 0 {
-            let folders = format!(
-                "{} {}",
-                summary.folders,
-                if summary.folders == 1 {
-                    "carpeta"
-                } else {
-                    "carpetas"
-                }
-            );
-            let files = format!(
-                "{} {}: {}",
-                summary.files,
-                if summary.files == 1 {
-                    "archivo"
-                } else {
-                    "archivos"
-                },
-                format_size_pair(summary.total_bytes)
-            );
-            match summary.free_bytes {
-                Some(free) => format!(
-                    "{folders}  |  {files}  |  Espacio libre: {}",
-                    fs::format_size(free)
-                ),
-                None => format!("{folders}  |  {files}"),
+            let mut parts: Vec<String> = Vec::new();
+            if summary.folders > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    summary.folders,
+                    if summary.folders == 1 {
+                        "carpeta"
+                    } else {
+                        "carpetas"
+                    }
+                ));
+            }
+            if summary.files > 0 {
+                parts.push(format!(
+                    "{} {}: {}",
+                    summary.files,
+                    if summary.files == 1 {
+                        "archivo"
+                    } else {
+                        "archivos"
+                    },
+                    format_size_pair(summary.total_bytes)
+                ));
+            }
+            if parts.is_empty() {
+                "0 elementos".to_string()
+            } else {
+                parts.join("  |  ")
             }
         } else if summary.selected == 1 {
             let name = summary.selected_name.clone().unwrap_or_default();
             let kind = summary.selected_kind.clone().unwrap_or_default();
             let base = match summary.selected_size {
                 Some(size) => format!("«{name}»  |  {}  |  {kind}", format_size_pair(size)),
-                None => format!("«{name}»  |  —  |  {kind}"),
+                None => format!("«{name}»  |  {kind}"),
             };
             let trash_detail = self.tab().visible.iter().find_map(|&ix| {
                 let entry = self.tab().entries.get(ix)?;
@@ -5434,11 +5484,35 @@ impl FileManagerApp {
                 None => base,
             }
         } else {
-            format!(
-                "{} elementos seleccionados: {}",
-                summary.selected_count,
-                format_size_pair(summary.selected_bytes)
-            )
+            let mut parts: Vec<String> = Vec::new();
+            if summary.selected_folders > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    summary.selected_folders,
+                    if summary.selected_folders == 1 {
+                        "carpeta"
+                    } else {
+                        "carpetas"
+                    }
+                ));
+            }
+            if summary.selected_files > 0 {
+                parts.push(format!(
+                    "{} {}: {}",
+                    summary.selected_files,
+                    if summary.selected_files == 1 {
+                        "archivo"
+                    } else {
+                        "archivos"
+                    },
+                    format_size_pair(summary.selected_bytes)
+                ));
+            }
+            if parts.is_empty() {
+                format!("{} elementos seleccionados", summary.selected_count)
+            } else {
+                parts.join("  |  ")
+            }
         };
         let view_mode = self.tab().view_mode;
         let progress = self.progress.as_ref().map(|op| {
@@ -5617,12 +5691,9 @@ impl FileManagerApp {
         let reserved = if props.error.is_some() { 290.0 } else { 196.0 };
         let content_max_h = (viewport_h - reserved).clamp(200.0, 560.0);
         let size = if props.loading {
-            "Calculando…".to_string()
+            Some("Calculando…".to_string())
         } else {
-            props
-                .size
-                .map(format_size_es_pair)
-                .unwrap_or_else(|| "—".to_string())
+            props.size.map(format_size_es_pair)
         };
         let modified = props
             .modified
@@ -5692,7 +5763,9 @@ impl FileManagerApp {
                 .into_any_element(),
             );
         }
-        info.push(props_row("Tamaño", p, size).into_any_element());
+        if let Some(size) = size {
+            info.push(props_row("Tamaño", p, size).into_any_element());
+        }
         if props.is_dir && !props.multiple {
             let contains = match (props.items, props.files, props.folders) {
                 (Some(items), Some(files), Some(folders)) => {
@@ -8087,6 +8160,9 @@ impl Render for FileManagerApp {
                     .child(self.render_content(window, cx)),
             )
             .child(statusbar_view)
+            .when(!self.type_ahead.is_empty(), |el| {
+                el.child(self.render_quick_search())
+            })
             .when_some(self.properties.as_ref(), |el, props| {
                 el.child(self.render_properties(props, viewport_h, cx))
             })

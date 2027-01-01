@@ -570,6 +570,24 @@ def main():
                 raise AssertionError(f"bulk rename undo missing archivo_{idx:03d}.txt")
         print("bulk rename and undo OK")
 
+        # Thunar-style quick search selects by prefix, Backspace edits it, Esc closes it.
+        key("Escape")
+        time.sleep(0.25)
+        type_text("archivo_059")
+        time.sleep(0.45)
+        screenshot("quick_search", geom)
+        lines = copy_selection_lines()
+        if lines != [str(pruebas / "archivo_059.txt")]:
+            raise AssertionError(f"quick search selection mismatch: {lines}")
+        key("BackSpace")
+        time.sleep(0.3)
+        key("Escape")
+        time.sleep(0.2)
+        key("Escape")
+        time.sleep(0.2)
+        copy_path_and_check(str(pruebas), "quick search backspace keeps folder")
+        print("quick search OK")
+
         # Path completion shows an inline selected suffix, Tab accepts it, Enter navigates.
         key("ctrl+l")
         time.sleep(0.3)
