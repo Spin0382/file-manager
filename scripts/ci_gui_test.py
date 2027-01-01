@@ -638,12 +638,16 @@ def main():
         )
         key("BackSpace")
         time.sleep(0.6)
+        key("Escape")
+        time.sleep(0.2)
         copy_path_and_check(str(retroceso.parent), "backspace past empty quick search goes up")
         subprocess.run(
             ["xdotool", "key", "--clearmodifiers", "--repeat", "10", "--delay", "40", "BackSpace"],
             check=True,
         )
         time.sleep(1.0)
+        key("Escape")
+        time.sleep(0.2)
         copy_path_and_check("/", "held backspace keeps going up to root")
         print("quick search backspace-up OK")
 
