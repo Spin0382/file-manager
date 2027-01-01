@@ -1,59 +1,56 @@
-use crate::fs::Entry;
+use crate::fs::{Entry, ScriptKind, SpecialKind};
 use std::io::Read;
 use std::path::Path;
 
 const SNIFF_LIMIT: usize = 256;
 
-pub fn is_executable_mode(mode: u32) -> bool {
-    mode & 0o111 != 0
-}
-
 pub fn describe_entry(entry: &Entry) -> String {
     if entry.is_symlink {
-        return describe_symlink(
-            &entry.path,
-            entry.target.as_deref(),
-            std::fs::metadata(&entry.path).is_ok(),
-        );
+        return describe_symlink(&entry.path, entry.target.as_deref(), !entry.is_broken_link);
     }
     if entry.is_dir() {
         return "carpeta".to_string();
     }
-    describe_regular(&entry.path, &entry.name, &entry.ext, entry.permissions)
+    if let Some(label) = describe_special(entry.special) {
+        return label.to_string();
+    }
+    if let Some(script) = entry.script {
+        return script_label(script).to_string();
+    }
+    if let Some(label) = label_for_name_or_extension(&entry.name, &entry.ext) {
+        return label.to_string();
+    }
+    if entry.is_elf || entry.is_executable {
+        return "ejecutable".to_string();
+    }
+    if let Some(bytes) = sniff_prefix(&entry.path)
+        && let Some(label) = label_for_content(bytes.as_slice())
+    {
+        return label.to_string();
+    }
+    "archivo".to_string()
 }
 
 pub fn describe_entry_quick(entry: &Entry) -> String {
     if entry.is_symlink {
-        return describe_symlink(
-            &entry.path,
-            entry.target.as_deref(),
-            std::fs::metadata(&entry.path).is_ok(),
-        );
+        return describe_symlink(&entry.path, entry.target.as_deref(), !entry.is_broken_link);
     }
     if entry.is_dir() {
         return "carpeta".to_string();
     }
-    describe_regular_quick(&entry.name, &entry.ext, entry.permissions)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn describe_props(
-    path: &Path,
-    name: &str,
-    is_dir: bool,
-    is_symlink: bool,
-    link_valid: bool,
-    link_target: Option<&Path>,
-    ext: &str,
-    mode: u32,
-) -> String {
-    if is_symlink {
-        return describe_symlink(path, link_target, link_valid);
+    if let Some(label) = describe_special(entry.special) {
+        return label.to_string();
     }
-    if is_dir {
-        return "carpeta".to_string();
+    if let Some(script) = entry.script {
+        return script_label(script).to_string();
     }
-    describe_regular(path, name, ext, mode)
+    if let Some(label) = label_for_name_or_extension(&entry.name, &entry.ext) {
+        return label.to_string();
+    }
+    if entry.is_elf || entry.is_executable {
+        return "ejecutable".to_string();
+    }
+    "archivo".to_string()
 }
 
 fn describe_symlink(path: &Path, target: Option<&Path>, valid: bool) -> String {
@@ -69,30 +66,27 @@ fn describe_symlink(path: &Path, target: Option<&Path>, valid: bool) -> String {
     }
 }
 
-fn describe_regular_quick(name: &str, ext: &str, mode: u32) -> String {
-    if let Some(label) = label_for_name_or_extension(name, ext) {
-        return label.to_string();
+fn describe_special(special: SpecialKind) -> Option<&'static str> {
+    match special {
+        SpecialKind::None => None,
+        SpecialKind::BlockDevice => Some("archivo de dispositivo de bloque"),
+        SpecialKind::CharDevice => Some("archivo de dispositivo de caracteres"),
+        SpecialKind::Socket => Some("socket"),
+        SpecialKind::Fifo => Some("tubería"),
     }
-    if is_executable_mode(mode) {
-        return "ejecutable".to_string();
-    }
-    "archivo".to_string()
 }
 
-fn describe_regular(path: &Path, name: &str, ext: &str, mode: u32) -> String {
-    if let Some(label) = label_for_name_or_extension(name, ext) {
-        return label.to_string();
+fn script_label(script: ScriptKind) -> &'static str {
+    match script {
+        ScriptKind::Python => "script de Python",
+        ScriptKind::Shell => "script de shell",
+        ScriptKind::Node => "script de JavaScript",
+        ScriptKind::Ruby => "script de Ruby",
+        ScriptKind::Php => "script de PHP",
+        ScriptKind::Perl => "script de Perl",
+        ScriptKind::Lua => "script de Lua",
+        ScriptKind::Other => "script",
     }
-    let prefix = sniff_prefix(path);
-    if let Some(bytes) = prefix.as_deref()
-        && let Some(label) = label_for_content(bytes)
-    {
-        return label.to_string();
-    }
-    if is_executable_mode(mode) {
-        return "ejecutable".to_string();
-    }
-    "archivo".to_string()
 }
 
 fn label_for_name_or_extension(name: &str, ext: &str) -> Option<&'static str> {
@@ -327,6 +321,10 @@ mod tests {
         let python = root.join("script.py");
         stdfs::write(&python, b"print('hola')\n").unwrap();
         assert_eq!(describe_entry(&entry_for(&python)), "script de Python");
+        assert_eq!(
+            describe_entry_quick(&entry_for(&python)),
+            "script de Python"
+        );
 
         let shell = root.join("run.sh");
         stdfs::write(&shell, b"#!/bin/sh\necho ok\n").unwrap();
@@ -336,6 +334,7 @@ mod tests {
         stdfs::write(&elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
         stdfs::set_permissions(&elf, stdfs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(describe_entry(&entry_for(&elf)), "ejecutable");
+        assert_eq!(describe_entry_quick(&entry_for(&elf)), "ejecutable");
 
         let unknown_exec = root.join("lanzador");
         stdfs::write(&unknown_exec, b"texto plano").unwrap();
@@ -381,6 +380,7 @@ mod tests {
         let folder = root.join("carpeta");
         stdfs::create_dir_all(&folder).unwrap();
         assert_eq!(describe_entry(&entry_for(&folder)), "carpeta");
+        assert_eq!(describe_entry_quick(&entry_for(&folder)), "carpeta");
         let _ = stdfs::remove_dir_all(&root);
     }
 
@@ -395,26 +395,14 @@ mod tests {
             describe_entry(&entry_for(&link)),
             format!("enlace a {}", target.display())
         );
+        assert_eq!(
+            describe_entry_quick(&entry_for(&link)),
+            format!("enlace a {}", target.display())
+        );
         let broken = root.join("roto");
         std::os::unix::fs::symlink(root.join("no-existe"), &broken).unwrap();
         assert_eq!(describe_entry(&entry_for(&broken)), "enlace roto");
-        assert_eq!(
-            describe_props(
-                &link,
-                "enlace",
-                false,
-                true,
-                true,
-                Some(target.as_path()),
-                "txt",
-                0o777,
-            ),
-            format!("enlace a {}", target.display())
-        );
-        assert_eq!(
-            describe_props(&broken, "roto", false, true, false, None, "", 0o777),
-            "enlace roto"
-        );
+        assert_eq!(describe_entry_quick(&entry_for(&broken)), "enlace roto");
         let _ = stdfs::remove_dir_all(&root);
     }
 }

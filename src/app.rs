@@ -2800,6 +2800,12 @@ fn entries_equal(a: &[Entry], b: &[Entry]) -> bool {
             && left.size == right.size
             && left.modified == right.modified
             && left.is_symlink == right.is_symlink
+            && left.is_executable == right.is_executable
+            && left.is_broken_link == right.is_broken_link
+            && left.link_target_is_dir == right.link_target_is_dir
+            && left.special == right.special
+            && left.script == right.script
+            && left.is_elf == right.is_elf
     })
 }
 

@@ -149,11 +149,6 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
     } else {
         None
     };
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -166,16 +161,9 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
     let mode = link_meta.permissions().mode();
     let uid = link_meta.uid();
     let gid = link_meta.gid();
-    let kind = file_kind::describe_props(
-        path,
-        &name,
-        is_dir,
-        is_symlink,
-        link_valid,
-        link_target.as_deref(),
-        &ext,
-        mode,
-    );
+    let entry = fs::entry_for(path.to_path_buf(), name.clone(), String::new());
+    let kind = file_kind::describe_entry(&entry);
+    let icon = fs::file_icon(&entry);
     Ok(PropertyInfo {
         path: path.to_path_buf(),
         name,
@@ -193,7 +181,7 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
         permissions: format_permissions(mode),
         permissions_octal: format!("{:04o}", mode & 0o7777),
         mode: mode & 0o7777,
-        icon: fs::file_icon_name(is_dir, is_symlink, &ext),
+        icon,
         owner: user_name(uid).unwrap_or_else(|| uid.to_string()),
         owner_id: uid,
         group: group_name(gid).unwrap_or_else(|| gid.to_string()),
