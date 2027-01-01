@@ -12688,6 +12688,8 @@ mod tests {
         assert_eq!(counts.files, 2);
         assert_eq!(counts.total_bytes, 2048);
         assert_eq!(counts.selected_count, 0);
+        assert_eq!(counts.selected_folders, 0);
+        assert_eq!(counts.selected_files, 0);
         assert_eq!(counts.selected_name, None);
         assert_eq!(counts.selected_kind, None);
         assert!(!counts.selected_is_dir);
@@ -12698,6 +12700,8 @@ mod tests {
         assert_eq!(counts.selected_name.as_deref(), Some("carpeta"));
         assert_eq!(counts.selected_kind.as_deref(), Some("carpeta"));
         assert!(counts.selected_is_dir);
+        assert_eq!(counts.selected_folders, 1);
+        assert_eq!(counts.selected_files, 0);
         assert_eq!(counts.selected_size, None);
         assert_eq!(counts.selected_bytes, 0);
 
@@ -12707,6 +12711,8 @@ mod tests {
         assert_eq!(counts.selected_name.as_deref(), Some("b.pdf"));
         assert_eq!(counts.selected_kind.as_deref(), Some("documento PDF"));
         assert!(!counts.selected_is_dir);
+        assert_eq!(counts.selected_folders, 0);
+        assert_eq!(counts.selected_files, 1);
         assert_eq!(counts.selected_size, Some(2048));
         assert_eq!(counts.selected_bytes, 2048);
 
@@ -12717,6 +12723,8 @@ mod tests {
         assert_eq!(counts.selected_kind, None);
         assert_eq!(counts.selected_size, None);
         assert!(!counts.selected_is_dir);
+        assert_eq!(counts.selected_folders, 1);
+        assert_eq!(counts.selected_files, 1);
         assert_eq!(counts.selected_bytes, 2048);
     }
 

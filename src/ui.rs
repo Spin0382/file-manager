@@ -5201,9 +5201,9 @@ impl FileManagerApp {
                 .map(fs::format_date)
                 .unwrap_or_else(|| "—".into());
             let size = if entry.is_dir() {
-                "—".to_string()
+                None
             } else {
-                format_size_es(entry.size)
+                Some(format_size_es(entry.size))
             };
             let trash_info = if entry.path.starts_with(places::trash_dir()) {
                 ops::trash_info(&entry.path)
@@ -5235,7 +5235,9 @@ impl FileManagerApp {
                 detail_rows
                     .push(detail_row_w("Ubicación", location, label_w, p).into_any_element());
             }
-            detail_rows.push(detail_row_w("Tamaño", size, label_w, p).into_any_element());
+            if let Some(size) = size {
+                detail_rows.push(detail_row_w("Tamaño", size, label_w, p).into_any_element());
+            }
             detail_rows.push(detail_row_w("Modificado", modified, label_w, p).into_any_element());
             children.push(
                 div()
@@ -5342,9 +5344,9 @@ impl FileManagerApp {
             let name = entry.name.clone();
             let kind = file_kind::describe_entry(entry);
             let size = if entry.is_dir() {
-                "—".to_string()
+                None
             } else {
-                format_size_es(entry.size)
+                Some(format_size_es(entry.size))
             };
             let preview = self
                 .preview_image
@@ -5389,7 +5391,9 @@ impl FileManagerApp {
                             .child(name),
                     )
                     .child(detail_row_w("Tipo", kind, 84.0, p))
-                    .child(detail_row_w("Tamaño", size, 84.0, p))
+                    .when_some(size, |el, size| {
+                        el.child(detail_row_w("Tamaño", size, 84.0, p))
+                    })
                     .into_any_element(),
             );
         } else {
@@ -5687,12 +5691,9 @@ impl FileManagerApp {
         let reserved = if props.error.is_some() { 290.0 } else { 196.0 };
         let content_max_h = (viewport_h - reserved).clamp(200.0, 560.0);
         let size = if props.loading {
-            "Calculando…".to_string()
+            Some("Calculando…".to_string())
         } else {
-            props
-                .size
-                .map(format_size_es_pair)
-                .unwrap_or_else(|| "—".to_string())
+            props.size.map(format_size_es_pair)
         };
         let modified = props
             .modified
@@ -5762,7 +5763,9 @@ impl FileManagerApp {
                 .into_any_element(),
             );
         }
-        info.push(props_row("Tamaño", p, size).into_any_element());
+        if let Some(size) = size {
+            info.push(props_row("Tamaño", p, size).into_any_element());
+        }
         if props.is_dir && !props.multiple {
             let contains = match (props.items, props.files, props.folders) {
                 (Some(items), Some(files), Some(folders)) => {

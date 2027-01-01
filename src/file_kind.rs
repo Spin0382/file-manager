@@ -246,6 +246,10 @@ fn label_for_extension(ext: &str) -> Option<&'static str> {
 }
 
 fn sniff_prefix(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut buffer = vec![0u8; SNIFF_LIMIT];
     let read = file.read(&mut buffer).ok()?;
