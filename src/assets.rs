@@ -87,6 +87,7 @@ icons!(
     "file_java",
     "file_js",
     "file_json",
+    "file_key",
     "file_kotlin",
     "file_license",
     "file_lock",
