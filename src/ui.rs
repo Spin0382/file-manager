@@ -1655,7 +1655,7 @@ fn auto_fit_column_width(app: &FileManagerApp, column: ColumnId) -> f32 {
             let mut widest = estimate_text_width("Tipo", 12.5);
             for &ix in &tab.visible {
                 if let Some(entry) = tab.entries.get(ix) {
-                    let label = file_kind::describe_entry_quick(entry);
+                    let label = file_kind::describe_entry_details_quick(entry);
                     widest = widest.max(estimate_text_width(&label, 12.0));
                 }
             }
@@ -3714,7 +3714,7 @@ impl FileManagerApp {
                 cache.modified.clone()
             }
         };
-        let type_label = SharedString::from(file_kind::describe_entry_quick(entry));
+        let type_label = SharedString::from(file_kind::describe_entry_details_quick(entry));
         let size = if entry.is_dir() {
             SharedString::default()
         } else {
@@ -5195,7 +5195,7 @@ impl FileManagerApp {
         );
         if let Some(entry) = entry {
             let name = entry.name.clone();
-            let kind = file_kind::describe_entry(entry);
+            let kind = file_kind::describe_entry_details(entry);
             let modified = entry
                 .modified
                 .map(fs::format_date)
@@ -5342,7 +5342,7 @@ impl FileManagerApp {
         );
         if let Some(entry) = entry {
             let name = entry.name.clone();
-            let kind = file_kind::describe_entry(entry);
+            let kind = file_kind::describe_entry_details(entry);
             let size = if entry.is_dir() {
                 None
             } else {

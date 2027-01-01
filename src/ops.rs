@@ -1085,7 +1085,12 @@ pub fn resolve_path_input(text: &str, home: &Path) -> PathBuf {
     if let Some(rest) = trimmed.strip_prefix("~/") {
         return home.join(rest);
     }
-    PathBuf::from(trimmed)
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    }
 }
 
 pub fn rename_selection_range(name: &str, is_dir: bool) -> (usize, usize) {
@@ -1667,6 +1672,11 @@ mod tests {
             PathBuf::from("/tmp/a b")
         );
         assert_eq!(resolve_path_input("/var", home), PathBuf::from("/var"));
+        assert_eq!(resolve_path_input(".local", home), home.join(".local"));
+        assert_eq!(
+            resolve_path_input("Documentos/Thunar", home),
+            home.join("Documentos/Thunar")
+        );
         assert_eq!(
             resolve_path_input("file:///tmp/a%20b", home),
             PathBuf::from("/tmp/a b")

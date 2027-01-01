@@ -162,7 +162,7 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
     let uid = link_meta.uid();
     let gid = link_meta.gid();
     let entry = fs::entry_for(path.to_path_buf(), name.clone(), String::new());
-    let kind = file_kind::describe_entry(&entry);
+    let kind = file_kind::describe_entry_properties(&entry);
     let icon = fs::file_icon(&entry);
     Ok(PropertyInfo {
         path: path.to_path_buf(),
@@ -321,7 +321,7 @@ mod tests {
         let info = collect(&link).unwrap();
         assert!(info.is_symlink);
         assert!(!info.is_dir);
-        assert_eq!(info.kind, format!("enlace a {}", target.display()));
+        assert_eq!(info.kind, "documento de texto sin formato (enlace)");
         assert_eq!(info.link_target.as_deref(), Some(target.as_path()));
         assert!(info.link_valid);
         assert!(!info.link_target_is_dir);
@@ -349,7 +349,7 @@ mod tests {
         let folder_info = collect(&folder_link).unwrap();
         assert!(folder_info.is_symlink);
         assert!(!folder_info.is_dir);
-        assert_eq!(folder_info.kind, format!("enlace a {}", folder.display()));
+        assert_eq!(folder_info.kind, "carpeta (enlace)");
         assert!(folder_info.link_target_is_dir);
         assert!(folder_info.link_valid);
         let _ = stdfs::remove_dir_all(&dir);
