@@ -618,7 +618,9 @@ fn script_icon(script: ScriptKind) -> &'static str {
         ScriptKind::Node => "file_js",
         ScriptKind::Ruby => "file_ruby",
         ScriptKind::Php => "file_php",
-        ScriptKind::Perl | ScriptKind::Lua | ScriptKind::Other => "file_code",
+        ScriptKind::Perl => "file_perl",
+        ScriptKind::Lua => "file_lua",
+        ScriptKind::Other => "file_code",
     }
 }
 
@@ -633,14 +635,50 @@ fn name_starts_with_ignore_ascii_case(name: &str, prefix: &str) -> bool {
         && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn named_file_icon(name: &str) -> Option<&'static str> {
-    if name.is_empty() {
-        return None;
+fn name_matches_prefixes(name: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        if name.len() < prefix.len()
+            || !name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return false;
+        }
+        matches!(
+            name.as_bytes().get(prefix.len()).copied(),
+            None | Some(b'.' | b'-' | b'_')
+        )
+    })
+}
+
+fn strip_in_suffixes(mut name: &str) -> Option<&str> {
+    let mut stripped = false;
+    for _ in 0..2 {
+        if name.len() >= 3 && name.as_bytes()[name.len() - 3..].eq_ignore_ascii_case(b".in") {
+            name = &name[..name.len() - 3];
+            stripped = true;
+        } else {
+            break;
+        }
     }
-    if name_is_any(name, &["readme"]) {
+    stripped.then_some(name)
+}
+
+fn extension_of(name: &str) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+}
+
+fn named_file_icon_direct(name: &str) -> Option<&'static str> {
+    if name_is_any(name, &["readme"])
+        || name_matches_prefixes(
+            name,
+            &["contributing", "code_of_conduct", "code-of-conduct"],
+        )
+    {
         return Some("file_md");
     }
-    if name_is_any(
+    if name_matches_prefixes(
         name,
         &[
             "license",
@@ -648,17 +686,50 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             "copying",
             "copyright",
             "notice",
-            "authors",
-            "thanks",
-            "changelog",
-            "changes",
-            "news",
+            "unlicense",
+        ],
+    ) {
+        return Some("file_license");
+    }
+    if name_matches_prefixes(name, &["authors", "contributors", "maintainers"]) {
+        return Some("file_authors");
+    }
+    if name_matches_prefixes(name, &["changelog", "changes", "history"]) {
+        return Some("file_changelog");
+    }
+    if name_matches_prefixes(name, &["news"]) {
+        return Some("file_news");
+    }
+    if name_matches_prefixes(name, &["faq"]) {
+        return Some("file_faq");
+    }
+    if name_matches_prefixes(name, &["hacking"]) {
+        return Some("file_hacking");
+    }
+    if name_matches_prefixes(name, &["thanks", "credits"]) {
+        return Some("file_thanks");
+    }
+    if name_is_any(
+        name,
+        &[
             "todo",
             "install",
             "version",
+            "patches",
+            "linguas",
+            "potfiles",
+            "procfile",
+            "description",
+            "index",
         ],
     ) {
         return Some("file_txt");
+    }
+    if name_is_any(name, &["pipfile"]) {
+        return Some("file_toml");
+    }
+    if name_is_any(name, &["jenkinsfile"]) {
+        return Some("file_code");
     }
     if name_is_any(
         name,
@@ -682,6 +753,7 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
     if name_is_any(name, &["dockerfile", "containerfile", ".dockerignore"])
         || name_starts_with_ignore_ascii_case(name, "dockerfile.")
         || name_starts_with_ignore_ascii_case(name, "containerfile.")
+        || name_starts_with_ignore_ascii_case(name, "docker-compose.")
         || name_is_any(
             name,
             &[
@@ -697,6 +769,30 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
     if name_is_any(
         name,
         &[
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "bun.lockb",
+            "cargo.lock",
+            "poetry.lock",
+            "pipfile.lock",
+            "composer.lock",
+            "gemfile.lock",
+            "flake.lock",
+            "mix.lock",
+            "pubspec.lock",
+            "podfile.lock",
+            "package.resolved",
+            "deno.lock",
+            "uv.lock",
+        ],
+    ) {
+        return Some("file_lock");
+    }
+    if name_is_any(
+        name,
+        &[
             ".gitignore",
             ".gitattributes",
             ".gitmodules",
@@ -704,6 +800,9 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             ".gitconfig",
             ".git-blame-ignore-revs",
             ".mailmap",
+            "head",
+            "codeowners",
+            "packed-refs",
         ],
     ) {
         return Some("file_git");
@@ -718,6 +817,7 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             ".bash_profile",
             ".bash_login",
             ".bash_logout",
+            ".bash_aliases",
             ".profile",
             ".zshrc",
             ".zprofile",
@@ -727,10 +827,17 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             ".kshrc",
             ".cshrc",
             ".tcshrc",
+            ".xinitrc",
+            ".xprofile",
+            ".xsession",
             "pkgbuild",
+            "apkbuild",
         ],
     ) {
         return Some("file_terminal");
+    }
+    if name_matches_prefixes(name, &[".env", ".envrc"]) {
+        return Some("file_env");
     }
     if name_is_any(
         name,
@@ -739,7 +846,10 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             ".npmrc",
             ".yarnrc",
             ".prettierrc",
+            ".prettierignore",
             ".eslintrc",
+            ".eslintignore",
+            ".npmignore",
             ".babelrc",
             ".stylelintrc",
             ".swcrc",
@@ -747,6 +857,12 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             ".inputrc",
             ".vimrc",
             ".nanorc",
+            ".clangd",
+            "configure",
+            "configure.ac",
+            "configure.in",
+            "config",
+            "exclude",
             "hosts",
             "fstab",
             "crontab",
@@ -754,7 +870,7 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             "ssh_config",
             "sshd_config",
         ],
-    ) || name_starts_with_ignore_ascii_case(name, ".env")
+    ) || name_matches_prefixes(name, &[".clang", ".gcc", ".scan"])
     {
         return Some("file_config");
     }
@@ -771,6 +887,8 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
             "thorfile",
             "berksfile",
             "puppetfile",
+            "fastfile",
+            "appfile",
         ],
     ) {
         return Some("file_ruby");
@@ -778,17 +896,40 @@ fn named_file_icon(name: &str) -> Option<&'static str> {
     if name_is_any(name, &["go.mod", "go.sum", "go.work", "go.work.sum"]) {
         return Some("file_go");
     }
-    if name_is_any(name, &["cargo.lock"]) {
-        return Some("file_toml");
+    None
+}
+
+fn named_file_icon(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(icon) = named_file_icon_direct(name) {
+        return Some(icon);
+    }
+    if let Some(stem) = strip_in_suffixes(name) {
+        if let Some(icon) = named_file_icon_direct(stem) {
+            return Some(icon);
+        }
+        if let Some(ext) = extension_of(stem) {
+            if ext == "policy" {
+                return Some("file_xml");
+            }
+            if let Some(icon) = extension_icon(&ext) {
+                return Some(icon);
+            }
+        }
+        return Some("file_template");
     }
     None
 }
 
 fn extension_icon(ext: &str) -> Option<&'static str> {
     let icon = match ext {
-        "pdf" => "file_pdf",
-        "txt" | "text" | "log" | "rst" | "nfo" | "me" | "asc" | "rtf" => "file_txt",
-        "md" | "markdown" | "mdx" | "mdown" | "mkd" | "mkdn" | "mdwn" => "file_md",
+        "pdf" | "xps" | "oxps" => "file_pdf",
+        "txt" | "text" | "log" | "rst" | "nfo" | "me" | "asc" | "version" | "po" | "pot"
+        | "adoc" | "asciidoc" | "org" | "wiki" | "textile" | "eml" | "msg" | "mbox" | "ics"
+        | "vcf" | "vcard" | "list" | "symbols" | "types" | "sample" | "rev" => "file_txt",
+        "md" | "markdown" | "mdx" | "mdown" | "mkd" | "mkdn" | "mdwn" | "rmd" => "file_md",
         "csv" | "tsv" => "file_csv",
         "doc" | "docx" | "docm" | "dot" | "dotx" | "dotm" => "file_doc",
         "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "xlam" => "file_xls",
@@ -796,74 +937,108 @@ fn extension_icon(ext: &str) -> Option<&'static str> {
         "odt" | "ott" | "fodt" => "file_odt",
         "ods" | "ots" | "fods" => "file_ods",
         "odp" | "otp" | "fodp" => "file_odp",
+        "rtf" => "file_rtf",
+        "epub" | "mobi" | "azw" | "azw3" | "fb2" | "djvu" | "chm" => "file_epub",
+        "tex" | "latex" | "ltx" | "sty" | "cls" | "bib" | "bbl" | "dtx" | "ins" => "file_tex",
+        "tmpl" | "tpl" | "template" | "j2" | "jinja" | "jinja2" | "hbs" | "mustache" | "ejs"
+        | "njk" => "file_template",
         "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tiff"
-        | "tif" | "heic" | "heif" | "avif" | "jxl" => "file_image",
-        "svg" | "svgz" | "ai" | "eps" => "file_svg",
-        "psd" | "psb" | "xcf" | "indd" => "file_psd",
-        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff"
-        | "aif" | "alac" | "mid" | "midi" | "amr" | "mka" | "ape" => "file_audio",
+        | "tif" | "heic" | "heif" | "avif" | "jxl" | "jp2" | "j2k" | "pcx" | "tga" | "qoi"
+        | "ppm" | "pgm" | "pbm" | "xpm" | "xbm" | "cur" | "icns" | "dds" | "exr" | "hdr" => {
+            "file_image"
+        }
+        "svg" | "svgz" | "ai" | "eps" | "ps" => "file_svg",
+        "psd" | "psb" | "xcf" | "indd" | "kra" | "ora" | "cdr" | "afdesign" | "afphoto"
+        | "afpub" | "sketch" | "fig" | "xd" | "odg" | "otg" | "fodg" => "file_psd",
+        "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "orf" | "rw2" | "raf" | "pef" | "srw"
+        | "x3f" | "3fr" | "erf" | "kdc" | "mrw" | "nrw" | "rwl" => "file_raw",
+        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "m4b" | "aac" | "wma"
+        | "aiff" | "aif" | "alac" | "mid" | "midi" | "amr" | "mka" | "ape" | "aifc" | "caf"
+        | "mpc" | "wv" | "ra" | "m4p" | "m3u" | "m3u8" | "pls" | "xspf" | "cue" => "file_audio",
         "mp4" | "m4v" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "f4v" | "mpg" | "mpeg"
         | "mpe" | "m2ts" | "3gp" | "3g2" | "ogv" | "vob" | "divx" | "rm" | "rmvb" | "asf"
-        | "mxf" => "file_video",
-        "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "sup" | "lrc" | "sbv" | "scc" => {
-            "file_subtitle"
-        }
+        | "mxf" | "mts" | "amv" | "gifv" | "qt" | "y4m" => "file_video",
+        "srt" | "vtt" | "ass" | "ssa" | "sub" | "idx" | "sup" | "lrc" | "sbv" | "scc" | "smi"
+        | "ttml" | "dfxp" | "sami" | "stl" | "usf" => "file_subtitle",
         "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2" | "eot" | "pfb" | "pfa" | "bdf"
-        | "pcf" | "fon" => "file_font",
+        | "pcf" | "fon" | "dfont" | "sfd" | "ufo" => "file_font",
         "zip" | "zipx" | "cbz" | "xpi" | "whl" | "egg" => "file_zip",
-        "7z" => "file_7z",
-        "rar" | "r00" => "file_rar",
-        "tar" => "file_tar",
+        "7z" | "cb7" => "file_7z",
+        "rar" | "r00" | "cbr" => "file_rar",
+        "tar" | "cbt" => "file_tar",
         "gz" | "tgz" | "taz" | "z" => "file_gz",
         "xz" | "txz" => "file_xz",
         "bz2" | "tbz2" | "tbz" | "bz" => "file_bz2",
-        "zst" | "tzst" => "file_zst",
+        "zst" | "tzst" | "zstd" => "file_zst",
         "lz" | "lz4" | "lzma" | "lzo" | "cab" | "cpio" | "arj" | "lha" | "lzh" | "ace" | "arc"
-        | "zoo" | "alz" => "file_archive",
+        | "zoo" | "alz" | "gem" | "crate" | "crx" | "vsix" | "nupkg" | "ipa" | "snap"
+        | "flatpak" | "pkg" | "mpkg" | "001" | "pack" => "file_archive",
         "deb" | "ddeb" | "udeb" => "file_deb",
         "rpm" | "srpm" => "file_rpm",
         "apk" | "aab" | "xapk" | "apks" => "file_apk",
         "iso" | "udf" => "file_iso",
-        "img" | "ima" | "raw" | "dsk" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow" | "qcow2"
-        | "dmg" | "toast" => "file_img",
+        "img" | "ima" | "dsk" | "vhd" | "vhdx" | "vmdk" | "vdi" | "qcow" | "qcow2" | "dmg"
+        | "toast" | "nrg" | "mdf" | "mds" | "ccd" | "wim" | "esd" | "squashfs" | "sqfs" | "sfs" => {
+            "file_img"
+        }
         "appimage" => "file_appimage",
         "exe" | "msi" | "msp" | "com" | "bin" | "run" | "out" | "elf" | "so" | "dll" | "dylib"
-        | "a" | "lib" | "o" | "obj" | "ko" | "sys" | "drv" | "efi" => "file_exe",
+        | "a" | "lib" | "o" | "obj" | "ko" | "sys" | "drv" | "efi" | "wasm" | "msix" | "appx" => {
+            "file_exe"
+        }
         "desktop" | "lnk" | "url" | "webloc" | "appref-ms" | "directory" => "file_desktop",
         "service" | "socket" | "timer" | "target" | "mount" | "automount" | "path" | "swap"
         | "slice" | "scope" | "device" | "busname" | "network" | "netdev" => "file_service",
         "policy" => "file_policy",
         "torrent" => "file_torrent",
-        "py" | "pyw" | "pyc" | "pyo" | "pyi" | "pyd" | "pyx" => "file_python",
-        "c" | "h" | "cpp" | "hpp" | "cc" | "cxx" | "hh" | "hxx" | "c++" | "h++" | "inl" | "ipp"
-        | "tpp" | "m" | "mm" | "cu" | "cuh" => "file_c",
+        "py" | "pyw" | "pyc" | "pyo" | "pyi" | "pyd" | "pyx" | "pyz" => "file_python",
+        "c" | "h" | "m" | "mm" => "file_c",
+        "cpp" | "hpp" | "cc" | "cxx" | "hh" | "hxx" | "c++" | "h++" | "inl" | "ipp" | "tpp"
+        | "cu" | "cuh" => "file_cpp",
         "rs" => "file_rust",
-        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => "file_js",
-        "java" | "class" | "jar" | "jmod" | "war" | "ear" => "file_java",
         "go" => "file_go",
+        "java" | "class" | "jar" | "jmod" | "war" | "ear" => "file_java",
+        "kt" | "kts" => "file_kotlin",
+        "swift" => "file_swift",
+        "dart" => "file_dart",
+        "scala" | "sc" => "file_scala",
+        "cs" | "csx" => "file_cs",
+        "lua" | "luau" => "file_lua",
+        "pl" | "pm" | "pod" | "perl" => "file_perl",
         "rb" | "erb" | "rake" | "gemspec" | "ru" => "file_ruby",
         "php" | "phtml" | "php3" | "php4" | "php5" | "php7" | "php8" | "phps" | "phar" => {
             "file_php"
         }
+        "js" | "mjs" | "cjs" | "jsx" => "file_js",
+        "ts" | "tsx" | "mts" | "cts" => "file_ts",
         "html" | "htm" | "xhtml" | "shtml" => "file_html",
         "css" | "scss" | "sass" | "less" | "styl" => "file_css",
         "json" | "jsonc" | "json5" | "geojson" | "topojson" | "webmanifest" | "ndjson"
         | "jsonl" | "ipynb" => "file_json",
         "xml" | "xsl" | "xslt" | "xsd" | "dtd" | "plist" | "rss" | "atom" | "opml" | "kml"
-        | "gpx" | "xul" | "ui" | "qrc" | "csproj" | "vbproj" | "fsproj" => "file_xml",
+        | "gpx" | "xul" | "ui" | "qrc" | "csproj" | "vbproj" | "fsproj" | "xaml" | "pom"
+        | "wsdl" | "manifest" | "its" | "loc" | "ent" => "file_xml",
         "yaml" | "yml" => "file_yaml",
         "toml" => "file_toml",
-        "ini" | "conf" | "cfg" | "cnf" | "properties" | "prefs" | "env" | "rc" | "lock" => {
-            "file_config"
-        }
+        "ini" | "conf" | "cfg" | "cnf" | "properties" | "prefs" | "rc" | "pc" | "gtkrc"
+        | "rules" | "repo" | "sources" | "edn" | "zon" => "file_config",
+        "env" => "file_env",
+        "lock" | "lockb" | "resolved" | "pem" | "crt" | "cer" | "der" | "key" | "pub" | "p12"
+        | "pfx" | "jks" | "gpg" | "pgp" | "sig" | "kdbx" => "file_lock",
         "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "dash" | "ash" | "command"
-        | "bat" | "cmd" | "ps1" | "psm1" | "psd1" => "file_terminal",
-        "sql" | "psql" | "mysql" | "ddl" | "sqlite" | "sqlite3" | "db" => "file_sql",
+        | "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "nu" => "file_terminal",
+        "sql" | "psql" | "mysql" | "ddl" | "sqlite" | "sqlite3" | "db" | "mdb" | "accdb"
+        | "dbf" => "file_sql",
         "cmake" => "file_cmake",
         "mk" | "mak" => "file_makefile",
-        "lua" | "pl" | "pm" | "swift" | "dart" | "kt" | "kts" | "scala" | "groovy" | "ex"
-        | "exs" | "erl" | "hrl" | "hs" | "ml" | "mli" | "clj" | "cljs" | "el" | "vim" | "asm"
-        | "s" | "diff" | "patch" | "r" | "jl" | "zig" | "nim" | "v" | "d" => "file_code",
+        "groovy" | "gradle" | "ex" | "exs" | "erl" | "hrl" | "hs" | "lhs" | "ml" | "mli"
+        | "clj" | "cljs" | "cljc" | "el" | "vim" | "asm" | "s" | "diff" | "patch" | "r" | "jl"
+        | "zig" | "nim" | "v" | "d" | "vue" | "svelte" | "astro" | "elm" | "fs" | "fsx" | "fsi"
+        | "pas" | "pp" | "f" | "f90" | "for" | "cob" | "cbl" | "ada" | "adb" | "ads" | "tcl"
+        | "awk" | "sed" | "vbs" | "vb" | "eex" | "heex" | "sv" | "svh" | "vhd" | "vhdl"
+        | "graphql" | "gql" | "proto" | "thrift" | "sol" | "wat" | "m4" | "nix" | "ninja"
+        | "tf" | "tfvars" | "hcl" => "file_code",
+        "in" => "file_template",
         _ => return None,
     };
     Some(icon)
@@ -1132,17 +1307,34 @@ mod tests {
         for ext in ["py", "pyw", "pyc", "pyo", "pyi", "pyd", "pyx"] {
             assert_eq!(icon_for(ext), "file_python", "{ext}");
         }
-        for ext in [
-            "c", "h", "cpp", "hpp", "cc", "cxx", "hh", "hxx", "c++", "h++", "inl", "m", "mm",
-        ] {
+        for ext in ["c", "h", "m", "mm"] {
             assert_eq!(icon_for(ext), "file_c", "{ext}");
         }
+        for ext in [
+            "cpp", "hpp", "cc", "cxx", "hh", "hxx", "c++", "h++", "inl", "ipp", "tpp", "cu", "cuh",
+        ] {
+            assert_eq!(icon_for(ext), "file_cpp", "{ext}");
+        }
         assert_eq!(icon_for("rs"), "file_rust");
-        for ext in ["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"] {
+        for ext in ["js", "mjs", "cjs", "jsx"] {
             assert_eq!(icon_for(ext), "file_js", "{ext}");
+        }
+        for ext in ["ts", "tsx", "mts", "cts"] {
+            assert_eq!(icon_for(ext), "file_ts", "{ext}");
         }
         for ext in ["java", "class", "jar", "jmod", "war", "ear"] {
             assert_eq!(icon_for(ext), "file_java", "{ext}");
+        }
+        for ext in ["kt", "kts"] {
+            assert_eq!(icon_for(ext), "file_kotlin", "{ext}");
+        }
+        assert_eq!(icon_for("swift"), "file_swift");
+        assert_eq!(icon_for("dart"), "file_dart");
+        for ext in ["scala", "sc"] {
+            assert_eq!(icon_for(ext), "file_scala", "{ext}");
+        }
+        for ext in ["cs", "csx"] {
+            assert_eq!(icon_for(ext), "file_cs", "{ext}");
         }
         assert_eq!(icon_for("go"), "file_go");
         for ext in ["rb", "erb", "rake", "gemspec"] {
@@ -1150,6 +1342,12 @@ mod tests {
         }
         for ext in ["php", "phtml", "php8"] {
             assert_eq!(icon_for(ext), "file_php", "{ext}");
+        }
+        for ext in ["lua", "luau"] {
+            assert_eq!(icon_for(ext), "file_lua", "{ext}");
+        }
+        for ext in ["pl", "pm", "pod", "perl"] {
+            assert_eq!(icon_for(ext), "file_perl", "{ext}");
         }
         for ext in ["html", "htm", "xhtml"] {
             assert_eq!(icon_for(ext), "file_html", "{ext}");
@@ -1160,7 +1358,12 @@ mod tests {
         for ext in ["sh", "bash", "zsh", "fish", "ksh", "ps1", "bat", "cmd"] {
             assert_eq!(icon_for(ext), "file_terminal", "{ext}");
         }
-        for ext in ["lua", "pl", "swift", "dart", "kt"] {
+        for ext in [
+            "ex", "exs", "eex", "heex", "erl", "hs", "lhs", "ml", "clj", "cljc", "vim", "asm",
+            "diff", "patch", "zig", "nim", "vue", "svelte", "astro", "graphql", "gql", "proto",
+            "thrift", "sol", "wat", "m4", "nix", "ninja", "tf", "tfvars", "hcl", "vb", "sv", "vhd",
+            "vhdl",
+        ] {
             assert_eq!(icon_for(ext), "file_code", "{ext}");
         }
         assert_eq!(icon_for("unknown_ext"), "file_unknown");
@@ -1171,7 +1374,9 @@ mod tests {
         for ext in ["json", "jsonc", "json5", "geojson", "webmanifest", "ipynb"] {
             assert_eq!(icon_for(ext), "file_json", "{ext}");
         }
-        for ext in ["xml", "xsl", "xsd", "plist", "rss", "csproj"] {
+        for ext in [
+            "xml", "xsl", "xsd", "plist", "rss", "csproj", "its", "loc", "ent",
+        ] {
             assert_eq!(icon_for(ext), "file_xml", "{ext}");
         }
         for ext in ["yaml", "yml"] {
@@ -1184,22 +1389,44 @@ mod tests {
             "cfg",
             "cnf",
             "properties",
-            "env",
+            "prefs",
             "rc",
-            "lock",
+            "pc",
+            "gtkrc",
+            "rules",
+            "repo",
+            "sources",
+            "edn",
+            "zon",
         ] {
             assert_eq!(icon_for(ext), "file_config", "{ext}");
+        }
+        assert_eq!(icon_for("env"), "file_env");
+        for ext in [
+            "lock", "lockb", "resolved", "pem", "crt", "cer", "der", "key", "pub", "p12", "pfx",
+            "jks", "gpg", "pgp", "sig", "kdbx",
+        ] {
+            assert_eq!(icon_for(ext), "file_lock", "{ext}");
+        }
+        for ext in [
+            "in", "tmpl", "tpl", "template", "j2", "jinja2", "hbs", "mustache", "ejs",
+        ] {
+            assert_eq!(icon_for(ext), "file_template", "{ext}");
         }
         for ext in ["md", "markdown", "mdx", "mdown"] {
             assert_eq!(icon_for(ext), "file_md", "{ext}");
         }
-        for ext in ["txt", "text", "log", "rst", "nfo"] {
+        for ext in [
+            "txt", "text", "log", "rst", "nfo", "version", "po", "pot", "adoc", "asciidoc", "org",
+            "wiki", "textile", "eml", "msg", "mbox", "ics", "vcf", "vcard", "list", "symbols",
+            "types",
+        ] {
             assert_eq!(icon_for(ext), "file_txt", "{ext}");
         }
         for ext in ["csv", "tsv"] {
             assert_eq!(icon_for(ext), "file_csv", "{ext}");
         }
-        for ext in ["sql", "sqlite", "db"] {
+        for ext in ["sql", "sqlite", "db", "mdb", "accdb", "dbf"] {
             assert_eq!(icon_for(ext), "file_sql", "{ext}");
         }
         for ext in ["service", "socket", "timer", "mount", "target"] {
@@ -1232,32 +1459,56 @@ mod tests {
         for ext in ["odp", "otp", "fodp"] {
             assert_eq!(icon_for(ext), "file_odp", "{ext}");
         }
-        assert_eq!(icon_for("pdf"), "file_pdf");
+        for ext in ["pdf", "xps", "oxps"] {
+            assert_eq!(icon_for(ext), "file_pdf", "{ext}");
+        }
+        assert_eq!(icon_for("rtf"), "file_rtf");
+        for ext in ["epub", "mobi", "azw", "azw3", "fb2", "djvu", "chm"] {
+            assert_eq!(icon_for(ext), "file_epub", "{ext}");
+        }
+        for ext in ["tex", "latex", "ltx", "sty", "cls", "bib", "dtx", "ins"] {
+            assert_eq!(icon_for(ext), "file_tex", "{ext}");
+        }
         for ext in [
             "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "avif", "ico",
+            "cur", "icns", "dds", "exr", "hdr",
         ] {
             assert_eq!(icon_for(ext), "file_image", "{ext}");
+        }
+        for ext in [
+            "raw", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "pef",
+        ] {
+            assert_eq!(icon_for(ext), "file_raw", "{ext}");
         }
         for ext in ["svg", "svgz", "ai", "eps"] {
             assert_eq!(icon_for(ext), "file_svg", "{ext}");
         }
-        for ext in ["psd", "psb", "xcf", "indd"] {
+        for ext in [
+            "psd", "psb", "xcf", "indd", "cdr", "afdesign", "afphoto", "afpub", "sketch", "fig",
+            "xd", "odg", "otg", "fodg",
+        ] {
             assert_eq!(icon_for(ext), "file_psd", "{ext}");
         }
         for ext in [
-            "mp3", "flac", "ogg", "oga", "wav", "m4a", "aac", "opus", "wma",
+            "mp3", "flac", "ogg", "oga", "wav", "m4a", "aac", "opus", "wma", "aifc", "caf", "mpc",
+            "wv", "ra", "m4p", "m3u", "m3u8", "pls", "xspf", "cue",
         ] {
             assert_eq!(icon_for(ext), "file_audio", "{ext}");
         }
         for ext in [
-            "mp4", "mkv", "avi", "mov", "webm", "wmv", "flv", "mpg", "m2ts",
+            "mp4", "mkv", "avi", "mov", "webm", "wmv", "flv", "mpg", "m2ts", "mts", "amv", "gifv",
+            "qt", "y4m",
         ] {
             assert_eq!(icon_for(ext), "file_video", "{ext}");
         }
-        for ext in ["srt", "vtt", "ass", "ssa", "sub", "lrc"] {
+        for ext in [
+            "srt", "vtt", "ass", "ssa", "sub", "lrc", "sami", "stl", "usf",
+        ] {
             assert_eq!(icon_for(ext), "file_subtitle", "{ext}");
         }
-        for ext in ["ttf", "otf", "ttc", "woff", "woff2", "eot"] {
+        for ext in [
+            "ttf", "otf", "ttc", "woff", "woff2", "eot", "dfont", "sfd", "ufo",
+        ] {
             assert_eq!(icon_for(ext), "file_font", "{ext}");
         }
     }
@@ -1267,11 +1518,15 @@ mod tests {
         for ext in ["zip", "zipx", "cbz", "whl"] {
             assert_eq!(icon_for(ext), "file_zip", "{ext}");
         }
-        assert_eq!(icon_for("7z"), "file_7z");
-        for ext in ["rar", "r00"] {
+        for ext in ["7z", "cb7"] {
+            assert_eq!(icon_for(ext), "file_7z", "{ext}");
+        }
+        for ext in ["rar", "r00", "cbr"] {
             assert_eq!(icon_for(ext), "file_rar", "{ext}");
         }
-        assert_eq!(icon_for("tar"), "file_tar");
+        for ext in ["tar", "cbt"] {
+            assert_eq!(icon_for(ext), "file_tar", "{ext}");
+        }
         for ext in ["gz", "tgz", "taz"] {
             assert_eq!(icon_for(ext), "file_gz", "{ext}");
         }
@@ -1281,10 +1536,13 @@ mod tests {
         for ext in ["bz2", "tbz2", "tbz"] {
             assert_eq!(icon_for(ext), "file_bz2", "{ext}");
         }
-        for ext in ["zst", "tzst"] {
+        for ext in ["zst", "tzst", "zstd"] {
             assert_eq!(icon_for(ext), "file_zst", "{ext}");
         }
-        for ext in ["lz4", "lzma", "cab", "cpio"] {
+        for ext in [
+            "lz4", "lzma", "cab", "cpio", "gem", "crate", "crx", "vsix", "nupkg", "ipa", "snap",
+            "flatpak", "pkg", "mpkg", "001", "pack",
+        ] {
             assert_eq!(icon_for(ext), "file_archive", "{ext}");
         }
         for ext in ["deb", "ddeb", "udeb"] {
@@ -1299,11 +1557,16 @@ mod tests {
         for ext in ["iso", "udf"] {
             assert_eq!(icon_for(ext), "file_iso", "{ext}");
         }
-        for ext in ["img", "ima", "raw", "vhd", "vmdk", "qcow2", "dmg"] {
+        for ext in [
+            "img", "ima", "vhd", "vmdk", "qcow2", "dmg", "nrg", "mdf", "mds", "ccd", "wim", "esd",
+            "squashfs", "sqfs", "sfs",
+        ] {
             assert_eq!(icon_for(ext), "file_img", "{ext}");
         }
         assert_eq!(icon_for("appimage"), "file_appimage");
-        for ext in ["exe", "msi", "bin", "run", "out", "elf", "so", "dll", "o"] {
+        for ext in [
+            "exe", "msi", "bin", "run", "out", "elf", "so", "dll", "o", "wasm", "msix", "appx",
+        ] {
             assert_eq!(icon_for(ext), "file_exe", "{ext}");
         }
     }
@@ -1313,10 +1576,21 @@ mod tests {
         let cases = [
             ("README", "file_md"),
             ("README.md", "file_md"),
-            ("LICENSE", "file_txt"),
-            ("CHANGELOG", "file_txt"),
+            ("LICENSE", "file_license"),
+            ("LICENSE-MIT", "file_license"),
+            ("COPYING", "file_license"),
+            ("COPYING.LIB", "file_license"),
+            ("AUTHORS", "file_authors"),
+            ("CHANGELOG", "file_changelog"),
+            ("ChangeLog.gio-migration", "file_changelog"),
+            ("NEWS", "file_news"),
+            ("FAQ", "file_faq"),
+            ("HACKING", "file_hacking"),
+            ("THANKS", "file_thanks"),
+            ("TODO", "file_txt"),
             ("Makefile", "file_makefile"),
             ("GNUmakefile", "file_makefile"),
+            ("Makefile.in", "file_makefile"),
             ("CMakeLists.txt", "file_cmake"),
             ("meson.build", "file_meson"),
             ("meson_options.txt", "file_meson"),
@@ -1326,23 +1600,66 @@ mod tests {
             (".gitignore", "file_git"),
             (".gitattributes", "file_git"),
             (".gitconfig", "file_git"),
+            (".git-blame-ignore-revs", "file_git"),
             (".gitlab-ci.yml", "file_gitlab"),
             (".bashrc", "file_terminal"),
             (".zshrc", "file_terminal"),
             (".profile", "file_terminal"),
-            (".env", "file_config"),
-            (".env.local", "file_config"),
+            (".env", "file_env"),
+            (".env.local", "file_env"),
+            (".envrc", "file_env"),
             (".editorconfig", "file_config"),
             (".npmrc", "file_config"),
+            (".clang-format", "file_config"),
+            (".clang-tidy", "file_config"),
+            (".gcc-analyzer-false-positives", "file_config"),
+            (".scan-build-false-positives", "file_config"),
+            ("configure.ac", "file_config"),
             ("hosts", "file_config"),
             ("Gemfile", "file_ruby"),
             ("Rakefile", "file_ruby"),
             ("go.mod", "file_go"),
             ("go.sum", "file_go"),
-            ("Cargo.lock", "file_toml"),
+            ("Cargo.lock", "file_lock"),
+            ("package-lock.json", "file_lock"),
+            ("yarn.lock", "file_lock"),
+            ("poetry.lock", "file_lock"),
             ("Cargo.toml", "file_toml"),
             ("package.json", "file_json"),
             ("main.py", "file_python"),
+            ("ori.version", "file_txt"),
+            ("org.xfce.FileManager.service.in", "file_service"),
+            ("org.xfce.Thunar.FileManager1.service.in", "file_service"),
+            ("org.xfce.Thunar.service.in", "file_service"),
+            ("thunar.service.in", "file_service"),
+            ("org.xfce.thunar.appdata.xml.in", "file_xml"),
+            ("org.xfce.thunar.policy.in.in", "file_xml"),
+            ("org.xfce.thunar.policy.in", "file_xml"),
+            ("thunar.desktop.in", "file_desktop"),
+            ("thunar-bulk-rename.desktop.in", "file_desktop"),
+            ("thunar-sendto-email.desktop.in.in", "file_desktop"),
+            ("xfce-revision.h.in", "file_c"),
+            ("thunarx-config.h.in", "file_c"),
+            ("thunarx-3.pc.in", "file_config"),
+            ("gtkdocentities.ent.in", "file_xml"),
+            ("thunarx-docs.xml.in", "file_xml"),
+            ("unknown.in", "file_template"),
+            ("Pipfile", "file_toml"),
+            ("Jenkinsfile", "file_code"),
+            ("CODEOWNERS", "file_git"),
+            ("APKBUILD", "file_terminal"),
+            ("CONTRIBUTING.md", "file_md"),
+            ("CODE_OF_CONDUCT.md", "file_md"),
+            ("docker-compose.override.yml", "file_docker"),
+            ("LINGUAS", "file_txt"),
+            ("POTFILES", "file_txt"),
+            ("README.gtkrc", "file_config"),
+            ("xfce.its", "file_xml"),
+            ("xfce.loc", "file_xml"),
+            ("thunar-marshal.list", "file_txt"),
+            ("thunarx.symbols", "file_txt"),
+            ("thunarx.types", "file_txt"),
+            ("am.po", "file_txt"),
         ];
         for (name, expected) in cases {
             let ext = Path::new(name)
@@ -1352,6 +1669,224 @@ mod tests {
                 .to_ascii_lowercase();
             let item = entry(name, EntryKind::File, 1, ext.as_str());
             assert_eq!(file_icon(&item), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn thunar_and_local_bin_icon_mapping_has_no_generic_fallbacks() {
+        let thunar_cases = [
+            ("org.xfce.thunar.policy.in.in", "file_xml"),
+            ("org.xfce.thunar.appdata.xml.in", "file_xml"),
+            ("org.xfce.Thunar.service.in", "file_service"),
+            ("thunar.service.in", "file_service"),
+            ("org.xfce.FileManager.service.in", "file_service"),
+            ("org.xfce.Thunar.FileManager1.service.in", "file_service"),
+            ("xfce-revision.h.in", "file_c"),
+            ("thunar.desktop.in", "file_desktop"),
+            ("thunar-bulk-rename.desktop.in", "file_desktop"),
+            ("thunar-settings.desktop.in", "file_desktop"),
+            ("thunar-tpa.desktop.in", "file_desktop"),
+            ("AUTHORS", "file_authors"),
+            ("COPYING", "file_license"),
+            ("COPYING.LIB", "file_license"),
+            ("ChangeLog.gio-migration", "file_changelog"),
+            ("NEWS", "file_news"),
+            ("FAQ", "file_faq"),
+            ("HACKING", "file_hacking"),
+            ("THANKS", "file_thanks"),
+            (".clang-format", "file_config"),
+            (".gcc-analyzer-false-positives", "file_config"),
+            (".scan-build-false-positives", "file_config"),
+            (".git-blame-ignore-revs", "file_git"),
+            (".gitlab-ci.yml", "file_gitlab"),
+            ("meson.build", "file_meson"),
+            ("meson_options.txt", "file_meson"),
+            ("thunar-marshal.list", "file_txt"),
+            ("thunarx.symbols", "file_txt"),
+            ("thunarx.types", "file_txt"),
+            ("README.gtkrc", "file_config"),
+            ("xfce.its", "file_xml"),
+            ("xfce.loc", "file_xml"),
+            ("LINGUAS", "file_txt"),
+            ("POTFILES", "file_txt"),
+            ("am.po", "file_txt"),
+            ("gtkdocentities.ent.in", "file_xml"),
+            ("thunarx-3.pc.in", "file_config"),
+            ("thunar-uca/uca.xml.in", "file_xml"),
+            ("thunar-uca-editor.ui", "file_xml"),
+            ("org.xfce.thunar.png", "file_image"),
+            ("org.xfce.thunar.svg", "file_svg"),
+            ("nautilus-bulk-rename.py", "file_python"),
+            ("README.md", "file_md"),
+            ("Default.md", "file_md"),
+        ];
+        for (name, expected) in thunar_cases {
+            let ext = Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let item = entry(name, EntryKind::File, 1, ext.as_str());
+            assert_eq!(file_icon(&item), expected, "{name}");
+            assert_ne!(file_icon(&item), "file_unknown", "{name}");
+        }
+        let shell_tool = IconInfo {
+            script: Some(ScriptKind::Shell),
+            is_executable: true,
+            name: "thunar-settings",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&shell_tool), "file_terminal");
+        let python_tool = IconInfo {
+            script: Some(ScriptKind::Python),
+            is_executable: true,
+            name: "f2py",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&python_tool), "file_python");
+        let elf_tool = IconInfo {
+            is_elf: true,
+            is_executable: true,
+            name: "file-manager",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&elf_tool), "file_exe");
+        let shell_script = IconInfo {
+            name: "play-clipboard.sh",
+            ext: "sh",
+            is_executable: true,
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&shell_script), "file_terminal");
+        let version_file = IconInfo {
+            name: "ori.version",
+            ext: "version",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&version_file), "file_txt");
+        let valid_link = IconInfo {
+            is_symlink: true,
+            name: "yt-dlp",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&valid_link), "file_symlink");
+        let broken_link = IconInfo {
+            is_symlink: true,
+            is_broken_link: true,
+            name: "deno",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&broken_link), "file_symlink_broken");
+        let generic = IconInfo {
+            name: "something",
+            ..IconInfo::default()
+        };
+        assert_eq!(file_icon_for(&generic), "file_unknown");
+    }
+
+    #[test]
+    fn file_icon_names_have_registered_assets() {
+        let names = [
+            "file_7z",
+            "file_apk",
+            "file_appimage",
+            "file_archive",
+            "file_audio",
+            "file_authors",
+            "file_block_device",
+            "file_bz2",
+            "file_c",
+            "file_changelog",
+            "file_char_device",
+            "file_cmake",
+            "file_code",
+            "file_config",
+            "file_cpp",
+            "file_cs",
+            "file_css",
+            "file_csv",
+            "file_dart",
+            "file_deb",
+            "file_desktop",
+            "file_doc",
+            "file_docker",
+            "file_env",
+            "file_epub",
+            "file_exe",
+            "file_faq",
+            "file_fifo",
+            "file_font",
+            "file_git",
+            "file_gitlab",
+            "file_go",
+            "file_gz",
+            "file_hacking",
+            "file_html",
+            "file_image",
+            "file_img",
+            "file_iso",
+            "file_java",
+            "file_js",
+            "file_json",
+            "file_kotlin",
+            "file_license",
+            "file_lock",
+            "file_lua",
+            "file_makefile",
+            "file_md",
+            "file_meson",
+            "file_news",
+            "file_odp",
+            "file_ods",
+            "file_odt",
+            "file_pdf",
+            "file_perl",
+            "file_php",
+            "file_policy",
+            "file_ppt",
+            "file_psd",
+            "file_python",
+            "file_rar",
+            "file_raw",
+            "file_rpm",
+            "file_rtf",
+            "file_ruby",
+            "file_rust",
+            "file_scala",
+            "file_service",
+            "file_socket",
+            "file_sql",
+            "file_subtitle",
+            "file_svg",
+            "file_swift",
+            "file_symlink",
+            "file_symlink_broken",
+            "file_tar",
+            "file_template",
+            "file_terminal",
+            "file_tex",
+            "file_thanks",
+            "file_toml",
+            "file_torrent",
+            "file_txt",
+            "file_ts",
+            "file_unknown",
+            "file_video",
+            "file_xls",
+            "file_xml",
+            "file_xz",
+            "file_yaml",
+            "file_zip",
+            "file_zst",
+            "folder",
+            "folder_symlink",
+        ];
+        for name in names {
+            let path = format!("icons/{name}.svg");
+            assert!(
+                crate::assets::icon_bytes(path.as_str()).is_some(),
+                "missing asset for {name}"
+            );
         }
     }
 
@@ -1468,13 +2003,13 @@ mod tests {
                 "perl",
                 "#!/usr/bin/perl -w\n",
                 ScriptKind::Perl,
-                "file_code",
+                "file_perl",
             ),
             (
                 "lua",
                 "#!/usr/bin/env lua5.4\n",
                 ScriptKind::Lua,
-                "file_code",
+                "file_lua",
             ),
             (
                 "unknown",
