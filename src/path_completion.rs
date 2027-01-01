@@ -34,13 +34,13 @@ fn split_segment(text: &str) -> (&str, &str) {
     }
 }
 
-fn base_dir_for(prefix: &str, base_dir: &Path, home: &Path) -> PathBuf {
+fn base_dir_for(prefix: &str, home: &Path) -> PathBuf {
     let dir_part = prefix.strip_suffix('/').unwrap_or(prefix);
     if dir_part.is_empty() {
         if prefix.starts_with('/') {
             PathBuf::from("/")
         } else {
-            base_dir.to_path_buf()
+            home.to_path_buf()
         }
     } else if dir_part == "~" {
         home.to_path_buf()
@@ -51,19 +51,14 @@ fn base_dir_for(prefix: &str, base_dir: &Path, home: &Path) -> PathBuf {
         if path.is_absolute() {
             path
         } else {
-            base_dir.join(path)
+            home.join(path)
         }
     }
 }
 
-pub fn complete_path(
-    text: &str,
-    base_dir: &Path,
-    home: &Path,
-    show_hidden: bool,
-) -> Option<PathCompletion> {
+pub fn complete_path(text: &str, home: &Path, show_hidden: bool) -> Option<PathCompletion> {
     let (prefix, typed) = split_segment(text);
-    let dir = base_dir_for(prefix, base_dir, home);
+    let dir = base_dir_for(prefix, home);
     let reader = std::fs::read_dir(&dir).ok()?;
     let folded_typed = fs::fold_text(typed);
     let hidden_allowed = show_hidden || typed.starts_with('.');
@@ -192,7 +187,7 @@ mod tests {
     fn matches_prefix_case_insensitively_and_orders_folders_first() {
         let root = sample_tree("prefix");
         let text = format!("{}/D", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(completion.typed, "D");
         let names: Vec<&str> = completion
             .suggestions
@@ -208,14 +203,14 @@ mod tests {
         assert!(inline_suffix(&completion).is_none());
 
         let lower = format!("{}/d", root.display());
-        let completion = complete_path(&lower, &root, &root, false).unwrap();
+        let completion = complete_path(&lower, &root, false).unwrap();
         assert_eq!(completion.suggestions.len(), 4);
 
         let hidden = format!("{}/.o", root.display());
-        let completion = complete_path(&hidden, &root, &root, false).unwrap();
+        let completion = complete_path(&hidden, &root, false).unwrap();
         assert_eq!(completion.suggestions.len(), 1);
         assert_eq!(completion.suggestions[0].name, ".oculto");
-        let hidden_off = complete_path(&hidden, &root, &root, false).unwrap();
+        let hidden_off = complete_path(&hidden, &root, false).unwrap();
         assert_eq!(hidden_off.suggestions[0].name, ".oculto");
         let _ = stdfs::remove_dir_all(&root);
     }
@@ -224,7 +219,7 @@ mod tests {
     fn unique_folder_suggests_inline_suffix_with_slash() {
         let root = sample_tree("inline");
         let text = format!("{}/Des", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(completion.suggestions.len(), 1);
         assert_eq!(inline_suffix(&completion).as_deref(), Some("cargas/"));
         assert_eq!(
@@ -237,11 +232,11 @@ mod tests {
         );
 
         let doc = format!("{}/Doc", root.display());
-        let completion = complete_path(&doc, &root, &root, false).unwrap();
+        let completion = complete_path(&doc, &root, false).unwrap();
         assert_eq!(inline_suffix(&completion).as_deref(), Some("umentos/"));
 
         let exact = format!("{}/Descargas", root.display());
-        let completion = complete_path(&exact, &root, &root, false).unwrap();
+        let completion = complete_path(&exact, &root, false).unwrap();
         assert_eq!(inline_suffix(&completion).as_deref(), Some("/"));
         let _ = stdfs::remove_dir_all(&root);
     }
@@ -253,11 +248,11 @@ mod tests {
             stdfs::create_dir_all(root.join(name)).unwrap();
         }
         let text = format!("{}/A", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(completion.suggestions.len(), 3);
         assert_eq!(inline_suffix(&completion).as_deref(), Some("l"));
         let text = format!("{}/Al", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(inline_suffix(&completion), None);
         let _ = stdfs::remove_dir_all(&root);
     }
@@ -266,7 +261,7 @@ mod tests {
     fn file_suggestion_has_no_slash_and_restores_base_text() {
         let root = sample_tree("file");
         let text = format!("{}/dat", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(completion.suggestions.len(), 1);
         assert!(!completion.suggestions[0].is_dir);
         assert_eq!(inline_suffix(&completion).as_deref(), Some("o.txt"));
@@ -279,15 +274,22 @@ mod tests {
     }
 
     #[test]
-    fn relative_paths_and_home_expansion_use_the_right_base() {
+    fn relative_paths_resolve_from_home_like_thunar() {
         let root = sample_tree("relative");
-        let completion = complete_path("sub/Ar", &root, &root, false).unwrap();
+        stdfs::create_dir_all(root.join(".local")).unwrap();
+        let completion = complete_path("sub/Ar", &root, false).unwrap();
         assert_eq!(completion.base_prefix, "sub/");
         assert_eq!(completion.typed, "Ar");
         assert_eq!(completion.suggestions[0].name, "Archivo");
         assert_eq!(apply_suggestion(&completion, 0), "sub/Archivo/");
 
-        let completion = complete_path("~/Des", &root, &root, false).unwrap();
+        let hidden = complete_path(".loc", &root, false).unwrap();
+        assert_eq!(hidden.base_prefix, "");
+        assert_eq!(hidden.typed, ".loc");
+        assert_eq!(hidden.suggestions[0].name, ".local");
+        assert_eq!(apply_suggestion(&hidden, 0), ".local/");
+
+        let completion = complete_path("~/Des", &root, false).unwrap();
         assert_eq!(completion.base_prefix, "~/");
         assert_eq!(apply_suggestion(&completion, 0), "~/Descargas/");
         let _ = stdfs::remove_dir_all(&root);
@@ -297,7 +299,7 @@ mod tests {
     fn trailing_slash_lists_children_without_inline_suffix() {
         let root = sample_tree("slash");
         let text = format!("{}/", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(completion.typed, "");
         assert_eq!(completion.base_prefix, text);
         assert!(inline_suffix(&completion).is_none());
@@ -321,7 +323,7 @@ mod tests {
             stdfs::write(root.join(format!("item{ix:02}.txt")), b"x").unwrap();
         }
         let text = format!("{}/item", root.display());
-        let completion = complete_path(&text, &root, &root, false).unwrap();
+        let completion = complete_path(&text, &root, false).unwrap();
         assert_eq!(completion.suggestions.len(), MAX_SUGGESTIONS);
         assert_eq!(completion.total_matches, MAX_SUGGESTIONS + 3);
         let _ = stdfs::remove_dir_all(&root);
@@ -330,8 +332,8 @@ mod tests {
     #[test]
     fn missing_directory_and_no_matches_return_none() {
         let root = sample_tree("none");
-        assert!(complete_path(&format!("{}/zzz", root.display()), &root, &root, false).is_none());
-        assert!(complete_path("/definitely/missing/path/x", &root, &root, false).is_none());
+        assert!(complete_path(&format!("{}/zzz", root.display()), &root, false).is_none());
+        assert!(complete_path("/definitely/missing/path/x", &root, false).is_none());
         let _ = stdfs::remove_dir_all(&root);
     }
 }

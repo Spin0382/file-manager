@@ -4311,7 +4311,6 @@ impl FileManagerApp {
 
     fn refresh_path_completion(&mut self, auto_inline: bool, cx: &mut Context<Self>) {
         let home = places::home_dir();
-        let base_dir = self.tab().path.clone();
         let show_hidden = self.tab().show_hidden;
         let Some(edit) = self.path_edit.as_mut() else {
             return;
@@ -4320,8 +4319,7 @@ impl FileManagerApp {
             edit.completion = None;
             return;
         }
-        let Some(completion) =
-            path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
+        let Some(completion) = path_completion::complete_path(&edit.text, &home, show_hidden)
         else {
             edit.completion = None;
             return;
@@ -4341,7 +4339,6 @@ impl FileManagerApp {
 
     fn path_completion_move(&mut self, step: isize, cx: &mut Context<Self>) {
         let home = places::home_dir();
-        let base_dir = self.tab().path.clone();
         let show_hidden = self.tab().show_hidden;
         let Some(edit) = self.path_edit.as_mut() else {
             return;
@@ -4351,8 +4348,7 @@ impl FileManagerApp {
             return;
         }
         if edit.completion.is_none() {
-            let Some(completion) =
-                path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
+            let Some(completion) = path_completion::complete_path(&edit.text, &home, show_hidden)
             else {
                 return;
             };
@@ -4390,7 +4386,6 @@ impl FileManagerApp {
 
     fn path_completion_tab(&mut self, cx: &mut Context<Self>) {
         let home = places::home_dir();
-        let base_dir = self.tab().path.clone();
         let show_hidden = self.tab().show_hidden;
         let Some(edit) = self.path_edit.as_mut() else {
             return;
@@ -4401,8 +4396,7 @@ impl FileManagerApp {
         }
         self.path_edit_fresh = false;
         if edit.completion.is_none()
-            && let Some(completion) =
-                path_completion::complete_path(&edit.text, &base_dir, &home, show_hidden)
+            && let Some(completion) = path_completion::complete_path(&edit.text, &home, show_hidden)
         {
             edit.completion = Some(completion);
         }
@@ -4776,7 +4770,7 @@ impl FileManagerApp {
             path.clone()
         };
         let joined = if expanded.is_relative() {
-            self.tab().path.join(expanded)
+            places::home_dir().join(expanded)
         } else {
             expanded
         };

@@ -603,6 +603,19 @@ def main():
         copy_path_and_check(str(target), "path autocomplete navigation")
         print("path completion OK")
 
+        # Relative location resolves from HOME like Thunar, even from another folder.
+        relative = home / ".prueba_relativa"
+        relative.mkdir()
+        key("ctrl+l")
+        time.sleep(0.3)
+        type_text(".prueba")
+        time.sleep(0.45)
+        screenshot("path_relative_home", geom)
+        key("Return")
+        time.sleep(0.6)
+        copy_path_and_check(str(relative), "relative path resolves from home")
+        print("relative path completion OK")
+
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")
         print("GUI TESTS PASSED")
