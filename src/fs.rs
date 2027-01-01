@@ -98,7 +98,7 @@ pub fn entry_for(path: PathBuf, name: String, location: String) -> Entry {
     let special = if is_symlink {
         SpecialKind::None
     } else {
-        match link_meta.as_ref().map(|m| m.file_type()) {
+        match link_meta.as_ref().ok().map(|m| m.file_type()) {
             Some(file_type) if file_type.is_block_device() => SpecialKind::BlockDevice,
             Some(file_type) if file_type.is_char_device() => SpecialKind::CharDevice,
             Some(file_type) if file_type.is_socket() => SpecialKind::Socket,
