@@ -12723,14 +12723,15 @@ mod tests {
         assert_eq!(counts.selected_bytes, 2048);
 
         selected.insert(PathBuf::from("/tmp/a.txt"));
+        selected.insert(PathBuf::from("/tmp/carpeta"));
         let counts = compute_status_counts(&entries, &visible, &selected);
-        assert_eq!(counts.selected_count, 2);
+        assert_eq!(counts.selected_count, 3);
         assert_eq!(counts.selected_name, None);
         assert_eq!(counts.selected_kind, None);
         assert_eq!(counts.selected_size, None);
         assert!(!counts.selected_is_dir);
         assert_eq!(counts.selected_folders, 1);
-        assert_eq!(counts.selected_files, 1);
+        assert_eq!(counts.selected_files, 2);
         assert_eq!(counts.selected_bytes, 2048);
     }
 
