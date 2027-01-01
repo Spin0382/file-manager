@@ -581,9 +581,11 @@ def main():
             raise AssertionError(f"quick search selection mismatch: {lines}")
         key("BackSpace")
         time.sleep(0.3)
-        copy_path_and_check(str(pruebas), "quick search backspace keeps folder")
         key("Escape")
-        time.sleep(0.25)
+        time.sleep(0.2)
+        key("Escape")
+        time.sleep(0.2)
+        copy_path_and_check(str(pruebas), "quick search backspace keeps folder")
         print("quick search OK")
 
         # Path completion shows an inline selected suffix, Tab accepts it, Enter navigates.
