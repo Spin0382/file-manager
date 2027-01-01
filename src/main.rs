@@ -3,6 +3,7 @@ mod archive;
 mod assets;
 mod bulk_rename;
 mod defaults;
+mod file_kind;
 mod fs;
 mod openwith;
 mod ops;

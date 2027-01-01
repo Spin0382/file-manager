@@ -1,3 +1,4 @@
+use crate::file_kind;
 use crate::fs;
 use std::fs as stdfs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -18,7 +19,7 @@ pub struct DirStats {
 pub struct PropertyInfo {
     pub path: PathBuf,
     pub name: String,
-    pub kind: &'static str,
+    pub kind: String,
     pub location: String,
     pub is_dir: bool,
     pub is_symlink: bool,
@@ -165,10 +166,20 @@ pub fn collect(path: &Path) -> Result<PropertyInfo, String> {
     let mode = link_meta.permissions().mode();
     let uid = link_meta.uid();
     let gid = link_meta.gid();
+    let kind = file_kind::describe_props(
+        path,
+        &name,
+        is_dir,
+        is_symlink,
+        link_valid,
+        link_target.as_deref(),
+        &ext,
+        mode,
+    );
     Ok(PropertyInfo {
         path: path.to_path_buf(),
         name,
-        kind: fs::type_label_parts(is_dir, is_symlink, &ext),
+        kind,
         location,
         is_dir,
         is_symlink,
@@ -322,7 +333,7 @@ mod tests {
         let info = collect(&link).unwrap();
         assert!(info.is_symlink);
         assert!(!info.is_dir);
-        assert_eq!(info.kind, "acceso directo");
+        assert_eq!(info.kind, format!("enlace a {}", target.display()));
         assert_eq!(info.link_target.as_deref(), Some(target.as_path()));
         assert!(info.link_valid);
         assert!(!info.link_target_is_dir);
@@ -338,7 +349,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("no-existe"), &broken).unwrap();
         let broken_info = collect(&broken).unwrap();
         assert!(broken_info.is_symlink);
-        assert_eq!(broken_info.kind, "acceso directo");
+        assert_eq!(broken_info.kind, "enlace roto");
         assert!(!broken_info.link_valid);
         assert!(broken_info.link_target.is_some());
         assert!(set_mode(&broken, 0o777).is_err());
@@ -350,7 +361,7 @@ mod tests {
         let folder_info = collect(&folder_link).unwrap();
         assert!(folder_info.is_symlink);
         assert!(!folder_info.is_dir);
-        assert_eq!(folder_info.kind, "acceso directo");
+        assert_eq!(folder_info.kind, format!("enlace a {}", folder.display()));
         assert!(folder_info.link_target_is_dir);
         assert!(folder_info.link_valid);
         let _ = stdfs::remove_dir_all(&dir);

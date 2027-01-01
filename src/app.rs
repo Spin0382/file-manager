@@ -1,6 +1,7 @@
 use crate::archive::{self, ArchiveFormat};
 use crate::bulk_rename;
 use crate::defaults;
+use crate::file_kind;
 use crate::fs::{self, Entry, SortKey};
 use crate::openwith::{self, AppEntry};
 use crate::ops;
@@ -137,6 +138,8 @@ pub struct Settings {
     pub show_hidden: bool,
     pub show_extensions: bool,
     pub folders_first: bool,
+    pub sort_key: SortKey,
+    pub sort_asc: bool,
     pub default_view: ViewMode,
     pub previews: bool,
     pub sidebar_width: f32,
@@ -156,6 +159,8 @@ impl Default for Settings {
             show_hidden: false,
             show_extensions: true,
             folders_first: true,
+            sort_key: SortKey::Name,
+            sort_asc: true,
             default_view: ViewMode::Details,
             previews: true,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -1676,7 +1681,7 @@ impl PathEdit {
 pub struct PropertiesState {
     pub path: PathBuf,
     pub name: String,
-    pub kind: &'static str,
+    pub kind: String,
     pub location: String,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
@@ -1808,6 +1813,8 @@ pub struct StatusSummary {
     pub selected: usize,
     pub selected_count: usize,
     pub selected_bytes: u64,
+    pub selected_folders: usize,
+    pub selected_files: usize,
     pub selected_name: Option<String>,
     pub selected_size: Option<u64>,
     pub selected_kind: Option<String>,
@@ -1825,6 +1832,8 @@ struct StatusCounts {
     total_bytes: u64,
     selected_count: usize,
     selected_bytes: u64,
+    selected_folders: usize,
+    selected_files: usize,
     selected_name: Option<String>,
     selected_size: Option<u64>,
     selected_kind: Option<String>,
@@ -1849,12 +1858,15 @@ fn compute_status_counts(
         }
         if selected.contains(&entry.path) {
             counts.selected_count += 1;
-            if !entry.is_dir() {
+            if entry.is_dir() {
+                counts.selected_folders += 1;
+            } else {
+                counts.selected_files += 1;
                 counts.selected_bytes = counts.selected_bytes.saturating_add(entry.size);
             }
             if counts.selected_count == 1 {
                 counts.selected_name = Some(entry.name.clone());
-                counts.selected_kind = Some(fs::type_label(entry).to_string());
+                counts.selected_kind = Some(file_kind::describe_entry(entry));
                 counts.selected_is_dir = entry.is_dir();
                 counts.selected_size = if entry.is_dir() {
                     None
@@ -2525,8 +2537,9 @@ pub struct FileManagerApp {
     undo_stack: Vec<UndoAction>,
     redo_stack: Vec<UndoAction>,
     closed_tabs: Vec<PathBuf>,
-    type_ahead: String,
+    pub(crate) type_ahead: String,
     type_ahead_at: Option<std::time::Instant>,
+    type_ahead_serial: u64,
     path_edit_fresh: bool,
     pending_dir_refresh: bool,
     next_request: u64,
@@ -2697,6 +2710,35 @@ fn view_mode_key(mode: ViewMode) -> &'static str {
     }
 }
 
+fn parse_sort_key(value: &str) -> Option<SortKey> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "name" | "nombre" => Some(SortKey::Name),
+        "modified"
+        | "modificacion"
+        | "modificación"
+        | "fecha_modificacion"
+        | "fecha_modificación" => Some(SortKey::Modified),
+        "created" | "creacion" | "creación" | "fecha_creacion" | "fecha_creación" => {
+            Some(SortKey::Created)
+        }
+        "accessed" | "acceso" | "fecha_acceso" => Some(SortKey::Accessed),
+        "type" | "tipo" => Some(SortKey::Type),
+        "size" | "tamano" | "tamaño" => Some(SortKey::Size),
+        _ => None,
+    }
+}
+
+fn sort_key_key(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "name",
+        SortKey::Modified => "modified",
+        SortKey::Created => "created",
+        SortKey::Accessed => "accessed",
+        SortKey::Type => "type",
+        SortKey::Size => "size",
+    }
+}
+
 fn clamp_sidebar_width(width: f32) -> f32 {
     if width.is_finite() {
         width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
@@ -2824,6 +2866,16 @@ fn parse_settings(content: &str) -> Settings {
                     settings.folders_first = value;
                 }
             }
+            "sort_key" => {
+                if let Some(key) = parse_sort_key(value) {
+                    settings.sort_key = key;
+                }
+            }
+            "sort_asc" => {
+                if let Some(value) = parse_bool(value) {
+                    settings.sort_asc = value;
+                }
+            }
             "default_view" => {
                 if let Some(mode) = parse_view_mode(value) {
                     settings.default_view = mode;
@@ -2880,11 +2932,13 @@ fn parse_settings(content: &str) -> Settings {
 
 fn serialize_settings(settings: &Settings) -> String {
     format!(
-        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\ndetails_pane={}\npreview_pane={}\nsearch_scope={}\n",
+        "theme={}\nshow_hidden={}\nshow_extensions={}\nfolders_first={}\nsort_key={}\nsort_asc={}\ndefault_view={}\npreviews={}\nsidebar_width={}\nsidebar_collapsed={}\nicon_size={}\ndefault_explorer={}\nprevious_explorer={}\ndetails_pane={}\npreview_pane={}\nsearch_scope={}\n",
         settings.theme.as_str(),
         settings.show_hidden,
         settings.show_extensions,
         settings.folders_first,
+        sort_key_key(settings.sort_key),
+        settings.sort_asc,
         view_mode_key(settings.default_view),
         settings.previews,
         settings.sidebar_width,
@@ -3343,6 +3397,8 @@ impl FileManagerApp {
         tab.show_hidden = settings.show_hidden;
         tab.show_extensions = settings.show_extensions;
         tab.folders_first = settings.folders_first;
+        tab.sort_key = settings.sort_key;
+        tab.sort_asc = settings.sort_asc;
         tab.view_mode = settings.default_view;
         tab.search_scope = settings.search_scope;
         let details_pane = settings.details_pane;
@@ -3401,6 +3457,7 @@ impl FileManagerApp {
             closed_tabs: Vec::new(),
             type_ahead: String::new(),
             type_ahead_at: None,
+            type_ahead_serial: 0,
             path_edit_fresh: false,
             pending_dir_refresh: false,
             next_request: 0,
@@ -4161,6 +4218,7 @@ impl FileManagerApp {
 
     pub(crate) fn begin_search(&mut self, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_type_ahead();
         if !self.search_active {
             self.search_cursor = self.tab().filter.len();
             self.search_selection = None;
@@ -4179,6 +4237,7 @@ impl FileManagerApp {
 
     fn begin_path_edit_with(&mut self, text: String, fresh: bool, cx: &mut Context<Self>) {
         self.finish_rename(cx);
+        self.reset_type_ahead();
         self.path_edit = Some(PathEdit::new_with_selection(text, fresh));
         self.path_edit_fresh = fresh;
         self.search_active = false;
@@ -5507,7 +5566,7 @@ impl FileManagerApp {
                 self.properties = Some(PropertiesState {
                     path: PathBuf::new(),
                     name: format!("{} elementos seleccionados", paths.len()),
-                    kind: "Varios tipos",
+                    kind: "Varios tipos".to_string(),
                     location,
                     size: Some(total),
                     modified,
@@ -6768,6 +6827,9 @@ impl FileManagerApp {
         }
         let (sort_key, sort_asc, folders_first) = (tab.sort_key, tab.sort_asc, tab.folders_first);
         fs::sort_entries_with(&mut tab.entries, sort_key, sort_asc, folders_first);
+        self.settings.sort_key = sort_key;
+        self.settings.sort_asc = sort_asc;
+        save_settings(&self.settings);
         self.reset_type_ahead();
         let active = self.active;
         self.rebuild_visible(active);
@@ -6788,6 +6850,9 @@ impl FileManagerApp {
         tab.sort_asc = asc;
         let folders_first = tab.folders_first;
         fs::sort_entries_with(&mut tab.entries, key, asc, folders_first);
+        self.settings.sort_key = key;
+        self.settings.sort_asc = asc;
+        save_settings(&self.settings);
         self.reset_type_ahead();
         let active = self.active;
         self.rebuild_visible(active);
@@ -7030,6 +7095,8 @@ impl FileManagerApp {
         tab.show_hidden = self.settings.show_hidden;
         tab.show_extensions = self.settings.show_extensions;
         tab.folders_first = self.settings.folders_first;
+        tab.sort_key = self.settings.sort_key;
+        tab.sort_asc = self.settings.sort_asc;
         tab.view_mode = self.settings.default_view;
         tab.search_scope = self.settings.search_scope;
     }
@@ -7760,6 +7827,27 @@ impl FileManagerApp {
     fn reset_type_ahead(&mut self) {
         self.type_ahead.clear();
         self.type_ahead_at = None;
+        self.type_ahead_serial = self.type_ahead_serial.wrapping_add(1);
+    }
+
+    fn schedule_type_ahead_timeout(&mut self, cx: &mut Context<Self>) {
+        self.type_ahead_serial = self.type_ahead_serial.wrapping_add(1);
+        let serial = self.type_ahead_serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2600))
+                .await;
+            this.update(cx, |app, cx| {
+                if app.type_ahead_serial == serial && !app.type_ahead.is_empty() {
+                    app.type_ahead.clear();
+                    app.type_ahead_at = None;
+                    app.type_ahead_serial = app.type_ahead_serial.wrapping_add(1);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn dismiss_transient_modes(&mut self, cx: &mut Context<Self>) {
@@ -7786,19 +7874,19 @@ impl FileManagerApp {
             self.type_ahead.clear();
         }
         self.type_ahead_at = Some(now);
-        self.type_ahead.push_str(&ch.to_lowercase());
-        let needle = self.type_ahead.clone();
+        self.type_ahead.push_str(ch);
+        let needle = fs::fold_text(&self.type_ahead);
         let tab = self.tab();
         let n = tab.visible.len();
-        if n == 0 {
-            return;
-        }
         let matches = |ix: usize| -> bool {
-            let entry = &tab.entries[tab.visible[ix]];
-            entry.name.to_lowercase().starts_with(&needle)
+            tab.entries
+                .get(tab.visible[ix])
+                .is_some_and(|entry| fs::fold_text(&entry.name).starts_with(&needle))
         };
         let focus = tab.focus;
-        let found = if focus.is_some_and(matches) {
+        let found = if n == 0 {
+            None
+        } else if focus.is_some_and(matches) {
             focus
         } else {
             let start = focus.map(|f| f + 1).unwrap_or(0);
@@ -7815,35 +7903,37 @@ impl FileManagerApp {
             tab.focus = Some(ix);
             scroll_to_index(tab, ix);
             self.menus.clear();
-            cx.notify();
         }
+        self.schedule_type_ahead_timeout(cx);
+        cx.notify();
     }
 
     fn type_ahead_backspace(&mut self, cx: &mut Context<Self>) -> bool {
-        let recent = self
-            .type_ahead_at
-            .is_some_and(|at| at.elapsed() <= Duration::from_millis(1200));
-        if !recent || self.type_ahead.is_empty() {
+        if self.type_ahead.is_empty() {
             return false;
         }
         self.type_ahead.pop();
         self.type_ahead_at = Some(std::time::Instant::now());
         if self.type_ahead.is_empty() {
+            self.type_ahead_serial = self.type_ahead_serial.wrapping_add(1);
             cx.notify();
             return true;
         }
-        let needle = self.type_ahead.clone();
+        let needle = fs::fold_text(&self.type_ahead);
         let tab = self.tab();
         let n = tab.visible.len();
         let focus = tab.focus;
-        let found = (0..n)
-            .map(|offset| (focus.unwrap_or(0) + offset) % n)
-            .find(|&ix| {
-                tab.entries[tab.visible[ix]]
-                    .name
-                    .to_lowercase()
-                    .starts_with(&needle)
-            });
+        let found = if n == 0 {
+            None
+        } else {
+            (0..n)
+                .map(|offset| (focus.unwrap_or(0) + offset) % n)
+                .find(|&ix| {
+                    tab.entries
+                        .get(tab.visible[ix])
+                        .is_some_and(|entry| fs::fold_text(&entry.name).starts_with(&needle))
+                })
+        };
         if let Some(ix) = found {
             let tab = self.tab_mut();
             let path = tab.entries[tab.visible[ix]].path.clone();
@@ -7853,6 +7943,7 @@ impl FileManagerApp {
             tab.focus = Some(ix);
             scroll_to_index(tab, ix);
         }
+        self.schedule_type_ahead_timeout(cx);
         cx.notify();
         true
     }
@@ -10445,20 +10536,19 @@ impl FileManagerApp {
         let total = tab.visible.len();
         let selected = counts.selected_count;
         let selected_bytes = counts.selected_bytes;
-        let mut text = if tab.searching || !tab.filter.trim().is_empty() {
+        let text = if tab.searching || !tab.filter.trim().is_empty() {
             if tab.search_loading {
                 "Buscando…".to_string()
             } else if tab.search_truncated {
-                format!("{total} resultados (búsqueda truncada)")
+                if total == 1 {
+                    "1 archivo encontrado (búsqueda truncada)".to_string()
+                } else {
+                    format!("{total} archivos encontrados (búsqueda truncada)")
+                }
+            } else if total == 1 {
+                "1 archivo encontrado".to_string()
             } else {
-                format!(
-                    "{total} {}",
-                    if total == 1 {
-                        "resultado"
-                    } else {
-                        "resultados"
-                    }
-                )
+                format!("{total} archivos encontrados")
             }
         } else if selected == 0 {
             format!(
@@ -10470,13 +10560,6 @@ impl FileManagerApp {
         } else {
             format!("{selected} elementos seleccionados")
         };
-        if tab.searching || !tab.filter.trim().is_empty() {
-            text.push_str("  ·  ");
-            text.push_str(tab.search_scope.label());
-        }
-        if selected > 0 && selected_bytes > 0 {
-            text.push_str(&format!("  {} ", fs::format_size(selected_bytes)));
-        }
         StatusSummary {
             total,
             folders: counts.folders,
@@ -10486,6 +10569,8 @@ impl FileManagerApp {
             selected,
             selected_count: selected,
             selected_bytes,
+            selected_folders: counts.selected_folders,
+            selected_files: counts.selected_files,
             selected_name: counts.selected_name,
             selected_size: counts.selected_size,
             selected_kind: counts.selected_kind,
@@ -11456,7 +11541,10 @@ impl FileManagerApp {
             }
             "home" => self.select_edge(true, mods.shift, cx),
             "end" => self.select_edge(false, mods.shift, cx),
-            "enter" => self.open_selected(cx),
+            "enter" => {
+                self.reset_type_ahead();
+                self.open_selected(cx);
+            }
             "backspace" => {
                 if !self.type_ahead_backspace(cx) {
                     self.go_back(cx);
@@ -11480,9 +11568,13 @@ impl FileManagerApp {
                 }
             }
             "escape" => {
-                self.type_ahead.clear();
-                self.type_ahead_at = None;
+                let had_type_ahead = !self.type_ahead.is_empty();
+                self.reset_type_ahead();
                 self.reset_pointer_state();
+                if had_type_ahead {
+                    cx.notify();
+                    return;
+                }
                 if !self.menus.is_empty() {
                     self.menus.clear();
                 } else if !self.tab().filter.is_empty() {
@@ -11493,6 +11585,9 @@ impl FileManagerApp {
                     tab.anchor = None;
                     tab.focus = None;
                 }
+            }
+            "space" if !self.type_ahead.is_empty() => {
+                self.type_ahead_select(" ", cx);
             }
             _ => {
                 if !mods.function
@@ -12244,6 +12339,8 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(defaults.theme, ThemeChoice::System);
         assert_eq!(defaults.default_view, ViewMode::Details);
+        assert_eq!(defaults.sort_key, SortKey::Name);
+        assert!(defaults.sort_asc);
         assert_eq!(defaults.sidebar_width, 240.0);
         assert_eq!(defaults.icon_size, 96.0);
         assert!(defaults.show_extensions);
@@ -12262,6 +12359,8 @@ mod tests {
             show_hidden: true,
             show_extensions: false,
             folders_first: false,
+            sort_key: SortKey::Modified,
+            sort_asc: false,
             default_view: ViewMode::LargeIcons,
             previews: false,
             sidebar_width: 300.0,
@@ -12279,11 +12378,15 @@ mod tests {
         assert!(serialized.contains("details_pane=true\n"));
         assert!(serialized.contains("preview_pane=true\n"));
         assert!(serialized.contains("search_scope=all\n"));
+        assert!(serialized.contains("sort_key=modified\n"));
+        assert!(serialized.contains("sort_asc=false\n"));
         let parsed = parse_settings(&serialized);
         assert_eq!(parsed.theme, ThemeChoice::Dark);
         assert!(parsed.show_hidden);
         assert!(!parsed.show_extensions);
         assert!(!parsed.folders_first);
+        assert_eq!(parsed.sort_key, SortKey::Modified);
+        assert!(!parsed.sort_asc);
         assert_eq!(parsed.default_view, ViewMode::LargeIcons);
         assert!(!parsed.previews);
         assert_eq!(parsed.sidebar_width, 300.0);
@@ -12308,6 +12411,16 @@ mod tests {
             SearchScope::CurrentFolder
         );
         assert_eq!(parse_settings("").search_scope, SearchScope::CurrentFolder);
+        assert_eq!(
+            parse_settings("sort_key=tamaño\nsort_asc=no\n").sort_key,
+            SortKey::Size
+        );
+        assert!(!parse_settings("sort_asc=false\n").sort_asc);
+        assert_eq!(
+            parse_settings("sort_key=invalido\nsort_asc=quizas\n").sort_key,
+            SortKey::Name
+        );
+        assert!(parse_settings("sort_asc=quizas\n").sort_asc);
 
         let parsed = parse_settings(
             "theme=light\nshow_hidden=1\nsidebar_width=999\nunknown=x\ndefault_view=lista\nicon_size=999\n",
