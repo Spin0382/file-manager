@@ -494,7 +494,23 @@ def main():
         directory.mkdir()
         tab_dirs.append(directory)
 
+    settings_dir = home / ".config" / "file-manager"
+    settings_dir.mkdir(parents=True)
+    (settings_dir / "settings.txt").write_text(
+        "default_explorer=true\nprevious_explorer=\n"
+    )
     env = make_env(home, runtime)
+    bus_proc = subprocess.Popen(
+        ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    bus_address = bus_proc.stdout.readline().strip()
+    if not bus_address:
+        bus_proc.terminate()
+        raise RuntimeError("dbus-daemon did not print a session address")
+    env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
     log_path = ART / "app.log"
     log_file = open(log_path, "w")
     proc = subprocess.Popen(
@@ -926,6 +942,69 @@ def main():
             raise AssertionError("external drag removed the source file")
         print("external drag OK")
 
+        # Default explorer registration and live FileManager1 D-Bus service.
+        desktop_entry = home / ".local/share/applications/file-manager.desktop"
+        xfce_helper = home / ".local/share/xfce4/helpers/file-manager.desktop"
+        helpers_rc = home / ".config/xfce4/helpers.rc"
+        fdo_service = home / ".local/share/dbus-1/services/org.freedesktop.FileManager1.service"
+        xfce_service = home / ".local/share/dbus-1/services/org.xfce.FileManager.service"
+        for path in (desktop_entry, xfce_helper, helpers_rc, fdo_service, xfce_service):
+            if not path.exists():
+                raise AssertionError(f"default explorer did not create {path}")
+        if "FileManager=file-manager" not in helpers_rc.read_text():
+            raise AssertionError("helpers.rc did not select file-manager")
+        query = run(["xdg-mime", "query", "default", "inode/directory"], env=env)
+        if query.stdout.strip() != "file-manager.desktop":
+            raise AssertionError(
+                f"xdg-mime query returned {query.stdout!r} ({query.stderr!r})"
+            )
+        helper_query = run(["xfce4-mime-helper", "--query", "FileManager"], env=env)
+        if helper_query.stdout.strip() != "file-manager":
+            raise AssertionError(
+                f"xfce4-mime-helper query returned {helper_query.stdout!r} "
+                f"({helper_query.stderr!r})"
+            )
+        owner = run(
+            [
+                "dbus-send",
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.freedesktop.FileManager1",
+            ],
+            env=env,
+        )
+        if "boolean true" not in owner.stdout:
+            raise AssertionError(
+                f"FileManager1 not owned: {owner.stdout!r} {owner.stderr!r}"
+            )
+        dbus_folder = home / "DesdeDbus"
+        dbus_folder.mkdir()
+        show = run(
+            [
+                "dbus-send",
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowFolders",
+                f"array:string:{dbus_folder.as_uri()}",
+                "string:",
+            ],
+            env=env,
+            timeout=10,
+        )
+        if show.returncode != 0:
+            raise AssertionError(
+                f"ShowFolders failed: {show.stdout!r} {show.stderr!r}"
+            )
+        time.sleep(0.8)
+        focus_window(wid)
+        copy_path_and_check(str(dbus_folder), "D-Bus ShowFolders")
+        print("default explorer and D-Bus OK")
+
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")
         print("GUI TESTS PASSED")
@@ -954,6 +1033,14 @@ def main():
                     os.killpg(proc.pid, signal.SIGKILL)
         except Exception:
             pass
+        try:
+            bus_proc.terminate()
+            bus_proc.wait(timeout=3)
+        except Exception:
+            try:
+                bus_proc.kill()
+            except Exception:
+                pass
         log_file.close()
         shutil.rmtree(home, ignore_errors=True)
 
