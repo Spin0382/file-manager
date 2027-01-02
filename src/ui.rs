@@ -6,6 +6,7 @@ use crate::app::{
     ThumbState, ViewMode, clamp_column_width, drop_target_allows, is_quick_action, tab_drop_target,
     tab_panel_list_height, tab_panel_max_scroll, tab_strip_layout, tab_title,
 };
+use crate::dbus::PickerKind;
 use crate::file_kind;
 use crate::fs::{self, Entry, SortKey};
 use crate::ops::{self, ConflictPolicy};
@@ -3892,6 +3893,47 @@ impl FileManagerApp {
     fn render_titlebar(&self, window: &mut Window, cx: &AppCx) -> Div {
         let p = self.palette;
         let maximized = window.is_maximized();
+        if let Some(picker) = self.picker.as_ref() {
+            let title = picker.title();
+            let title_area = div()
+                .id("picker-titlebar")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl(px(12.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, event: &MouseDownEvent, window, _| {
+                        if event.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }),
+                )
+                .child(icon("folder", 16., p.icon))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                );
+            return div()
+                .flex()
+                .items_center()
+                .h(px(TITLEBAR_H))
+                .flex_none()
+                .bg(rgb(p.bg))
+                .border_b_1()
+                .border_color(rgb(p.bottom_border_line))
+                .child(title_area)
+                .child(self.render_window_controls(maximized, cx));
+        }
         let win_w = f32::from(window.viewport_size().width);
         let strip_w = (win_w - CAPTION_W * 3.0 - TAB_SEARCH_W - TAB_SEARCH_MARGIN - 2.0).max(0.0);
         let n = self.tabs.len();
@@ -4223,8 +4265,11 @@ impl FileManagerApp {
                 "dismiss",
                 "Cerrar",
                 true,
-                cx.listener(|_, _, window, cx| {
+                cx.listener(|app, _, window, cx| {
                     cx.stop_propagation();
+                    if app.picker.is_some() {
+                        app.cancel_picker_on_close(cx);
+                    }
                     window.remove_window();
                 }),
             ))
@@ -5443,6 +5488,160 @@ impl FileManagerApp {
             .border_l_1()
             .border_color(rgb(p.separator))
             .children(children)
+    }
+
+    fn render_picker_bar(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let Some(picker) = self.picker.as_ref() else {
+            return div();
+        };
+        let request = &picker.request;
+        let mut left = div().flex().items_center().gap(px(8.)).flex_1().min_w_0();
+        if request.kind == PickerKind::SaveFile {
+            left = left.child(div().flex_none().text_sm().child("Nombre:"));
+            let filename = picker.filename.as_str();
+            let cursor = picker.filename_cursor.min(filename.len());
+            let selection = picker.filename_selection;
+            let (visible, cursor, selection) = text_window(filename, cursor, selection, 64);
+            let bounds = picker.filename_bounds.clone();
+            left = left.child(
+                div()
+                    .id("picker-filename")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(p.bg_input))
+                    .border_1()
+                    .border_color(rgb(p.accent))
+                    .cursor_text()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.picker_filename_mouse_down(event, cx);
+                        }),
+                    )
+                    .child(bounds_probe(bounds))
+                    .when(filename.is_empty(), |el| {
+                        el.child(cursor_div(p)).child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(p.text_tertiary))
+                                .child("Escribe un nombre de archivo"),
+                        )
+                    })
+                    .when(!filename.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_sm()
+                                .children(text_with_cursor(&visible, cursor, selection, p)),
+                        )
+                    }),
+            );
+        } else if request.kind == PickerKind::SaveFiles {
+            let names = if request.files.is_empty() {
+                request.current_name.clone().unwrap_or_default()
+            } else {
+                request.files.join(", ")
+            };
+            let count = if request.files.is_empty() {
+                usize::from(request.current_name.is_some())
+            } else {
+                request.files.len()
+            };
+            left = left.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(p.text_secondary))
+                    .child(format!(
+                        "Se guardarán {count} archivos en la carpeta actual: {names}"
+                    )),
+            );
+        } else if request.directory {
+            left = left.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(p.text_secondary))
+                    .child("Selecciona una carpeta o usa la carpeta actual."),
+            );
+        } else {
+            left = left.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(p.text_secondary))
+                    .child(if request.multiple {
+                        "Selecciona uno o varios archivos."
+                    } else {
+                        "Selecciona un archivo."
+                    }),
+            );
+        }
+        let accept_label = picker.accept_label();
+        let error = picker.error.clone();
+        let content = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(52.))
+            .px(px(12.))
+            .child(left)
+            .child(dialog_button(
+                p,
+                "picker-cancel",
+                "Cancelar",
+                DialogButtonKind::Secondary,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cancel_picker(cx);
+                }),
+            ))
+            .child(dialog_button(
+                p,
+                "picker-accept",
+                accept_label,
+                DialogButtonKind::Primary,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.accept_picker(cx);
+                }),
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .bg(rgb(p.bg_address_row))
+            .border_t_1()
+            .border_color(rgb(p.separator))
+            .child(content)
+            .when_some(error, |el, message| {
+                el.child(
+                    div()
+                        .id("picker-error")
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .text_xs()
+                        .text_color(rgb(p.danger))
+                        .child(message),
+                )
+            })
     }
 
     fn render_statusbar(&self, cx: &AppCx) -> Div {
@@ -8185,6 +8384,9 @@ impl Render for FileManagerApp {
                     .child(sidebar_view)
                     .child(self.render_content(window, cx)),
             )
+            .when_some(self.picker.as_ref(), |el, _| {
+                el.child(self.render_picker_bar(cx))
+            })
             .child(statusbar_view)
             .when(!self.type_ahead.is_empty(), |el| {
                 el.child(self.render_quick_search())

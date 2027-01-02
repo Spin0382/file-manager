@@ -1197,6 +1197,20 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
+pub fn path_to_file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte == b'/' || byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+        {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 /// Parses clipboard text made of plain paths or file:// URIs, including the
 /// GNOME `x-special/gnome-copied-files` text form ("copy"/"cut" + URIs).
 /// Returns existing, deduplicated paths and whether the operation is a cut.
@@ -1758,6 +1772,14 @@ mod tests {
         assert_eq!(file_uri_to_path("file://remote/tmp/x.txt"), None);
         assert_eq!(file_uri_to_path("http://example.com/x"), None);
         assert_eq!(file_uri_to_path("file://"), None);
+        assert_eq!(
+            path_to_file_uri(Path::new("/tmp/a b/ñ.txt")),
+            "file:///tmp/a%20b/%C3%B1.txt"
+        );
+        assert_eq!(
+            file_uri_to_path(&path_to_file_uri(Path::new("/tmp/a b/ñ.txt"))),
+            Some(PathBuf::from("/tmp/a b/ñ.txt"))
+        );
 
         let dir = temp_dir("clip");
         let con_espacio = dir.join("con espacio.txt");

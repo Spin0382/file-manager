@@ -138,10 +138,9 @@ fn run_loop<C: Connection>(
     paths: &[PathBuf],
 ) -> Result<(), Box<dyn Error>> {
     let mut target: Option<(u32, u32)> = None;
-    let mut accepted = false;
+    let mut feedback = DragFeedback::default();
     let mut last_position: Option<(u32, i16, i16)> = None;
     let mut drop_sent_at: Option<Instant> = None;
-    let mut finished_at: Option<Instant> = None;
     let started = Instant::now();
     loop {
         while let Some(event) = conn.poll_for_event()? {
@@ -152,12 +151,13 @@ fn run_loop<C: Connection>(
                 target.map(|(window, _)| window),
                 paths,
                 event,
-                &mut accepted,
-                &mut finished_at,
+                &mut feedback,
             )?;
         }
         if let Some(drop_at) = drop_sent_at {
-            if finished_at.is_some_and(|at| at.elapsed() > Duration::from_millis(250))
+            if feedback
+                .finished_at
+                .is_some_and(|at| at.elapsed() > Duration::from_millis(250))
                 || drop_at.elapsed() > Duration::from_secs(3)
             {
                 break;
@@ -179,12 +179,11 @@ fn run_loop<C: Connection>(
                     target.map(|(window, _)| window),
                     paths,
                     event,
-                    &mut accepted,
-                    &mut finished_at,
+                    &mut feedback,
                 )?;
             }
             if let Some((current, _)) = target {
-                if accepted {
+                if feedback.accepted {
                     send_xdnd_drop(conn, &atoms, source, current)?;
                     conn.flush()?;
                     drop_sent_at = Some(Instant::now());
@@ -206,7 +205,7 @@ fn run_loop<C: Connection>(
                 send_xdnd_leave(conn, &atoms, source, old)?;
             }
             target = new_target;
-            accepted = false;
+            feedback.accepted = false;
             last_position = None;
             if target.is_some() {
                 EXTERNAL_DRAG_ACTIVE.store(true, Ordering::Relaxed);
@@ -239,6 +238,12 @@ fn run_loop<C: Connection>(
     Ok(())
 }
 
+#[derive(Default)]
+struct DragFeedback {
+    accepted: bool,
+    finished_at: Option<Instant>,
+}
+
 fn process_event<C: Connection>(
     conn: &C,
     atoms: &Atoms,
@@ -246,8 +251,7 @@ fn process_event<C: Connection>(
     target: Option<u32>,
     paths: &[PathBuf],
     event: Event,
-    accepted: &mut bool,
-    finished_at: &mut Option<Instant>,
+    feedback: &mut DragFeedback,
 ) -> Result<(), Box<dyn Error>> {
     match event {
         Event::ClientMessage(event) => {
@@ -259,9 +263,9 @@ fn process_event<C: Connection>(
                 return Ok(());
             }
             if event.type_ == atoms.xdnd_status {
-                *accepted = data[1] & 1 != 0;
+                feedback.accepted = data[1] & 1 != 0;
             } else if event.type_ == atoms.xdnd_finished {
-                *finished_at = Some(Instant::now());
+                feedback.finished_at = Some(Instant::now());
             }
         }
         Event::SelectionRequest(event) if event.selection == atoms.xdnd_selection => {

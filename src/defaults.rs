@@ -1,6 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const APP_DESKTOP: &str = "file-manager.desktop";
 pub const DIRECTORY_MIME: &str = "inode/directory";
@@ -11,6 +11,11 @@ const XFCE_HELPER_DESKTOP: &str = "file-manager.desktop";
 const XFCE_HELPER_BACKUP: &str = "xfce-helper";
 const FDO_SERVICE: &str = "org.freedesktop.FileManager1.service";
 const XFCE_SERVICE: &str = "org.xfce.FileManager.service";
+const PORTAL_BACKEND_NAME: &str = "org.freedesktop.impl.portal.desktop.filemanager";
+const PORTAL_SERVICE: &str = "org.freedesktop.impl.portal.desktop.filemanager.service";
+const PORTAL_FILE: &str = "filemanager.portal";
+const PORTALS_CONF: &str = "portals.conf";
+const PORTAL_FILE_CHOOSER_KEY: &str = "org.freedesktop.impl.portal.FileChooser";
 
 pub trait Runner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, String>;
@@ -41,6 +46,8 @@ impl Runner for SystemRunner {
 pub struct XdgEnv {
     pub config_home: PathBuf,
     pub data_home: PathBuf,
+    pub config_dirs: Vec<PathBuf>,
+    pub data_dirs: Vec<PathBuf>,
 }
 
 impl XdgEnv {
@@ -48,6 +55,8 @@ impl XdgEnv {
         Self {
             config_home: xdg_home("XDG_CONFIG_HOME", ".config"),
             data_home: xdg_home("XDG_DATA_HOME", ".local/share"),
+            config_dirs: xdg_dirs("XDG_CONFIG_DIRS", "/etc/xdg"),
+            data_dirs: xdg_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
         }
     }
 
@@ -79,6 +88,45 @@ impl XdgEnv {
             .join("file-manager")
             .join("defaults-backup")
     }
+
+    pub fn portal_service_path(&self) -> PathBuf {
+        self.dbus_services_dir().join(PORTAL_SERVICE)
+    }
+
+    pub fn portal_file_path(&self) -> PathBuf {
+        self.data_home
+            .join("xdg-desktop-portal")
+            .join("portals")
+            .join(PORTAL_FILE)
+    }
+
+    pub fn portals_conf_path(&self) -> PathBuf {
+        self.config_home
+            .join("xdg-desktop-portal")
+            .join(PORTALS_CONF)
+    }
+
+    fn portal_base_content(&self) -> Option<String> {
+        for dir in &self.config_dirs {
+            for name in ["xfce-portals.conf", "portals.conf"] {
+                if let Ok(content) =
+                    std::fs::read_to_string(dir.join("xdg-desktop-portal").join(name))
+                {
+                    return Some(content);
+                }
+            }
+        }
+        for dir in &self.data_dirs {
+            for name in ["xfce-portals.conf", "portals.conf"] {
+                if let Ok(content) =
+                    std::fs::read_to_string(dir.join("xdg-desktop-portal").join(name))
+                {
+                    return Some(content);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn xdg_home(variable: &str, fallback: &str) -> PathBuf {
@@ -86,6 +134,14 @@ fn xdg_home(variable: &str, fallback: &str) -> PathBuf {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| crate::places::home_dir().join(fallback))
+}
+
+fn xdg_dirs(variable: &str, fallback: &str) -> Vec<PathBuf> {
+    let raw = std::env::var(variable).unwrap_or_else(|_| fallback.to_string());
+    raw.split(':')
+        .filter(|entry| entry.starts_with('/'))
+        .map(PathBuf::from)
+        .collect()
 }
 
 pub fn desktop_entry(exe: &Path) -> String {
@@ -107,6 +163,119 @@ pub fn dbus_service_entry(name: &str, exe: &Path) -> String {
         "[D-BUS Service]\nName={name}\nExec={}\n",
         quote_exec_arg(&exe.to_string_lossy())
     )
+}
+
+pub fn portal_file_entry() -> String {
+    format!(
+        "[portal]\nDBusName={PORTAL_BACKEND_NAME}\nInterfaces=org.freedesktop.impl.portal.FileChooser\n"
+    )
+}
+
+pub fn update_portals_conf(content: Option<&str>) -> String {
+    let base = content.unwrap_or("[preferred]\ndefault=gtk;\n");
+    let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
+    let mut preferred_start = None;
+    let mut preferred_end = lines.len();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if preferred_start.is_some() {
+                preferred_end = index;
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("[preferred]") {
+                preferred_start = Some(index);
+            }
+        }
+    }
+    match preferred_start {
+        None => {
+            if !lines.is_empty() && !lines.last().is_some_and(|line| line.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push("[preferred]".into());
+            lines.push(format!("{PORTAL_FILE_CHOOSER_KEY}=filemanager;gtk;"));
+        }
+        Some(start) => {
+            let existing = (start + 1..preferred_end).find_map(|index| {
+                lines[index]
+                    .split_once('=')
+                    .filter(|(key, _)| key.trim() == PORTAL_FILE_CHOOSER_KEY)
+                    .map(|(_, value)| (index, value.trim().to_string()))
+            });
+            if let Some((index, value)) = existing {
+                let mut entries: Vec<&str> = value
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .collect();
+                if !entries.contains(&"filemanager") {
+                    entries.insert(0, "filemanager");
+                }
+                if entries.len() == 1 && !entries.contains(&"gtk") {
+                    entries.push("gtk");
+                }
+                lines[index] = format!("{PORTAL_FILE_CHOOSER_KEY}={};", entries.join(";"));
+            } else {
+                lines.insert(
+                    preferred_end,
+                    format!("{PORTAL_FILE_CHOOSER_KEY}=filemanager;gtk;"),
+                );
+            }
+        }
+    }
+    let mut result = lines.join("\n");
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+fn portal_conf_has_filemanager(content: &str) -> bool {
+    let mut in_preferred = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_preferred = trimmed.eq_ignore_ascii_case("[preferred]");
+            continue;
+        }
+        if !in_preferred {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim() == PORTAL_FILE_CHOOSER_KEY
+        {
+            return value
+                .split(';')
+                .map(str::trim)
+                .next()
+                .is_some_and(|entry| entry == "filemanager");
+        }
+    }
+    false
+}
+
+pub fn portal_registration_current(env: &XdgEnv, exe: &Path) -> bool {
+    let service_ok = std::fs::read_to_string(env.portal_service_path())
+        .ok()
+        .as_deref()
+        == Some(dbus_service_entry(PORTAL_BACKEND_NAME, exe).as_str());
+    let portal_ok = std::fs::read_to_string(env.portal_file_path())
+        .ok()
+        .as_deref()
+        == Some(portal_file_entry().as_str());
+    let conf_ok = std::fs::read_to_string(env.portals_conf_path())
+        .ok()
+        .is_some_and(|content| portal_conf_has_filemanager(&content));
+    service_ok && portal_ok && conf_ok
+}
+
+pub fn reload_desktop_portal() {
+    let _ = Command::new("systemctl")
+        .args(["--user", "restart", "xdg-desktop-portal.service"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 pub fn helpers_file_manager(content: &str) -> Option<String> {
@@ -254,7 +423,10 @@ pub fn enable(
         current
     };
     write_desktop_entry(env, exe)?;
-    if let Err(error) = write_xfce_defaults(env, exe).and_then(|()| write_dbus_services(env, exe)) {
+    if let Err(error) = write_xfce_defaults(env, exe)
+        .and_then(|()| write_dbus_services(env, exe))
+        .and_then(|()| write_portal_registration(env, exe))
+    {
         rollback(runner, env, &new_previous);
         return Err(error);
     }
@@ -288,6 +460,7 @@ pub fn disable(runner: &dyn Runner, env: &XdgEnv, previous: &str) -> Result<(), 
         if actual == previous {
             restore_xfce_defaults(env)?;
             restore_dbus_services(env)?;
+            restore_portal_registration(env)?;
             Ok(())
         } else if actual.is_empty() {
             Err(format!("xdg-mime no restauró {previous}"))
@@ -304,6 +477,7 @@ pub fn disable(runner: &dyn Runner, env: &XdgEnv, previous: &str) -> Result<(), 
         } else {
             restore_xfce_defaults(env)?;
             restore_dbus_services(env)?;
+            restore_portal_registration(env)?;
             Ok(())
         }
     }
@@ -329,6 +503,7 @@ fn rollback(runner: &dyn Runner, env: &XdgEnv, previous: &str) {
     }
     let _ = restore_xfce_defaults(env);
     let _ = restore_dbus_services(env);
+    let _ = restore_portal_registration(env);
 }
 
 fn write_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
@@ -494,6 +669,33 @@ fn restore_dbus_services(env: &XdgEnv) -> Result<(), String> {
     Ok(())
 }
 
+fn write_portal_registration(env: &XdgEnv, exe: &Path) -> Result<(), String> {
+    let service_path = env.portal_service_path();
+    let portal_path = env.portal_file_path();
+    let conf_path = env.portals_conf_path();
+    backup_file(env, PORTAL_SERVICE, &service_path)?;
+    backup_file(env, PORTAL_FILE, &portal_path)?;
+    backup_file(env, PORTALS_CONF, &conf_path)?;
+    write_file(
+        &service_path,
+        &dbus_service_entry(PORTAL_BACKEND_NAME, exe),
+        0o644,
+    )?;
+    write_file(&portal_path, &portal_file_entry(), 0o644)?;
+    let current = std::fs::read_to_string(&conf_path)
+        .ok()
+        .or_else(|| env.portal_base_content());
+    write_file(&conf_path, &update_portals_conf(current.as_deref()), 0o644)?;
+    Ok(())
+}
+
+fn restore_portal_registration(env: &XdgEnv) -> Result<(), String> {
+    restore_file(env, PORTAL_SERVICE, &env.portal_service_path())?;
+    restore_file(env, PORTAL_FILE, &env.portal_file_path())?;
+    restore_file(env, PORTALS_CONF, &env.portals_conf_path())?;
+    Ok(())
+}
+
 fn write_desktop_entry(env: &XdgEnv, exe: &Path) -> Result<(), String> {
     let path = env.desktop_entry_path();
     if let Some(parent) = path.parent() {
@@ -583,6 +785,8 @@ mod tests {
         XdgEnv {
             config_home: base.join("config"),
             data_home: base.join("data"),
+            config_dirs: Vec::new(),
+            data_dirs: Vec::new(),
         }
     }
 
@@ -934,6 +1138,111 @@ inode/directory=file-manager.desktop\n";
             "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=maia --fm1\n"
         );
         assert!(!env.dbus_services_dir().join(XFCE_SERVICE).exists());
+        cleanup(&env);
+    }
+
+    #[test]
+    fn update_portals_conf_adds_filemanager_and_keeps_other_preferences() {
+        assert_eq!(
+            update_portals_conf(None),
+            "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"
+        );
+        assert_eq!(
+            update_portals_conf(Some(
+                "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=gtk;\n"
+            )),
+            "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"
+        );
+        let already =
+            "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n";
+        assert_eq!(update_portals_conf(Some(already)), already);
+        assert_eq!(
+            update_portals_conf(Some("[preferred]\ndefault=gtk;\n[other]\nfoo=bar\n")),
+            "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n[other]\nfoo=bar\n"
+        );
+        assert_eq!(
+            update_portals_conf(Some("default=gtk;\nSettings=xapp;gtk;\n")),
+            "default=gtk;\nSettings=xapp;gtk;\n\n[preferred]\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"
+        );
+    }
+
+    #[test]
+    fn enable_registers_portal_and_restores_existing_files() {
+        let env = temp_env("portal-restore");
+        let exe = Path::new("/opt/My Apps/file-manager");
+        let original_conf = "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.Settings=xapp;gtk;\norg.freedesktop.impl.portal.FileChooser=gtk;\n";
+        std::fs::create_dir_all(env.portals_conf_path().parent().unwrap()).unwrap();
+        std::fs::write(env.portals_conf_path(), original_conf).unwrap();
+        std::fs::create_dir_all(env.portal_file_path().parent().unwrap()).unwrap();
+        std::fs::write(env.portal_file_path(), "[portal]\nDBusName=old\n").unwrap();
+        let runner = FakeRunner::new(&[
+            Ok("dummy.desktop"),
+            Ok(""),
+            Ok("file-manager.desktop"),
+            Ok(""),
+            Ok("dummy.desktop"),
+        ]);
+        let previous = enable(&runner, &env, exe, "").unwrap();
+        assert_eq!(previous, "dummy.desktop");
+        assert_eq!(
+            std::fs::read_to_string(env.portal_service_path()).unwrap(),
+            dbus_service_entry(PORTAL_BACKEND_NAME, exe)
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.portal_file_path()).unwrap(),
+            portal_file_entry()
+        );
+        let conf = std::fs::read_to_string(env.portals_conf_path()).unwrap();
+        assert!(conf.contains("default=gtk;\n"));
+        assert!(conf.contains("org.freedesktop.impl.portal.Settings=xapp;gtk;\n"));
+        assert!(conf.contains("org.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"));
+        let mode = std::fs::metadata(env.portals_conf_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+
+        disable(&runner, &env, &previous).unwrap();
+        assert!(!env.portal_service_path().exists());
+        assert_eq!(
+            std::fs::read_to_string(env.portal_file_path()).unwrap(),
+            "[portal]\nDBusName=old\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.portals_conf_path()).unwrap(),
+            original_conf
+        );
+        cleanup(&env);
+    }
+
+    #[test]
+    fn enable_builds_portals_conf_from_system_xfce_portals_conf() {
+        let mut env = temp_env("portal-system");
+        let base = env.config_home.parent().unwrap().to_path_buf();
+        let sys = base.join("sysdata");
+        std::fs::create_dir_all(sys.join("xdg-desktop-portal")).unwrap();
+        std::fs::write(
+            sys.join("xdg-desktop-portal").join("xfce-portals.conf"),
+            "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.Settings=xapp;gtk;\n",
+        )
+        .unwrap();
+        env.data_dirs = vec![sys];
+        let exe = Path::new("/home/spin/.local/bin/file-manager");
+        let runner = FakeRunner::new(&[
+            Ok("thunar.desktop"),
+            Ok(""),
+            Ok("file-manager.desktop"),
+            Ok(""),
+            Ok("thunar.desktop"),
+        ]);
+        let previous = enable(&runner, &env, exe, "").unwrap();
+        let conf = std::fs::read_to_string(env.portals_conf_path()).unwrap();
+        assert!(conf.contains("default=gtk;\n"));
+        assert!(conf.contains("org.freedesktop.impl.portal.Settings=xapp;gtk;\n"));
+        assert!(conf.contains("org.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"));
+        disable(&runner, &env, &previous).unwrap();
+        assert!(!env.portals_conf_path().exists());
         cleanup(&env);
     }
 }
