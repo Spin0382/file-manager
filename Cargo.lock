@@ -1274,6 +1274,7 @@ dependencies = [
  "gpui-fast-platform",
  "image",
  "libc",
+ "raw-window-handle",
  "x11rb",
 ]
 
