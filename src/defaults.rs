@@ -212,11 +212,9 @@ pub fn update_portals_conf(content: Option<&str>) -> String {
                 let mut entries: Vec<&str> = value
                     .split(';')
                     .map(str::trim)
-                    .filter(|entry| !entry.is_empty())
+                    .filter(|entry| !entry.is_empty() && *entry != "filemanager")
                     .collect();
-                if !entries.contains(&"filemanager") {
-                    entries.insert(0, "filemanager");
-                }
+                entries.insert(0, "filemanager");
                 if entries.len() == 1 && !entries.contains(&"gtk") {
                     entries.push("gtk");
                 }
@@ -1155,6 +1153,12 @@ inode/directory=file-manager.desktop\n";
         assert_eq!(
             update_portals_conf(Some(
                 "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=gtk;\n"
+            )),
+            "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"
+        );
+        assert_eq!(
+            update_portals_conf(Some(
+                "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=gtk;filemanager;\n"
             )),
             "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.FileChooser=filemanager;gtk;\n"
         );
