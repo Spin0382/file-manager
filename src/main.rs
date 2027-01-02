@@ -38,19 +38,25 @@ fn main() {
         );
         return;
     }
-    let initial = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(|arg| resolve_cli_path(arg));
+    let portal_backend = args.iter().any(|arg| arg == "--portal-backend");
+    let initial = if portal_backend {
+        None
+    } else {
+        args.iter()
+            .find(|arg| !arg.starts_with('-'))
+            .map(|arg| resolve_cli_path(arg))
+    };
     let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(path) = socket_path() {
         if let Ok(mut stream) = UnixStream::connect(&path) {
-            let line = initial
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
-            let _ = writeln!(stream, "{line}");
-            let _ = stream.flush();
+            if !portal_backend {
+                let line = initial
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let _ = writeln!(stream, "{line}");
+                let _ = stream.flush();
+            }
             return;
         }
         let _ = std::fs::remove_file(&path);
@@ -62,31 +68,51 @@ fn main() {
                 for stream in listener.incoming().flatten() {
                     let mut reader = BufReader::new(stream);
                     let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok() {
-                        let text = line.trim();
-                        let path = if text.is_empty() {
-                            places::home_dir()
-                        } else {
-                            PathBuf::from(text)
-                        };
-                        if let Ok(mut guard) = pending_bg.lock() {
-                            guard.push(path);
-                        }
+                    let read = reader.read_line(&mut line);
+                    if let Some(path) = pending_path_from_read(read, &line)
+                        && let Ok(mut guard) = pending_bg.lock()
+                    {
+                        guard.push(path);
                     }
                 }
             });
         }
     }
     tune_memory();
-    application()
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
+    let app_builder = application().with_assets(assets::Assets);
+    let app_builder = if portal_backend {
+        app_builder.with_quit_mode(gpui::QuitMode::Explicit)
+    } else {
+        app_builder
+    };
+    app_builder.run(move |cx: &mut App| {
+        if portal_backend {
+            app::init_portal_service(cx, Some(pending.clone()));
+        } else {
             app::init_with_path_and_pending(cx, initial.clone(), Some(pending.clone()));
-            schedule_heap_trim(cx);
-        });
+        }
+        schedule_heap_trim(cx);
+    });
+}
+
+fn pending_path_from_read(read: std::io::Result<usize>, line: &str) -> Option<PathBuf> {
+    match read {
+        Ok(n) if n > 0 => {
+            let text = line.trim();
+            Some(if text.is_empty() {
+                places::home_dir()
+            } else {
+                PathBuf::from(text)
+            })
+        }
+        _ => None,
+    }
 }
 
 fn resolve_cli_path(arg: &str) -> PathBuf {
+    if let Some(path) = ops::file_uri_to_path(arg.trim().trim_matches('"')) {
+        return std::fs::canonicalize(&path).unwrap_or(path);
+    }
     let home = places::home_dir();
     let expanded = if arg == "~" {
         home
@@ -244,4 +270,42 @@ fn boot_gpu_vendor() -> Option<String> {
         fallback.get_or_insert(vendor);
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_path_decodes_file_uris() {
+        assert_eq!(
+            resolve_cli_path("file:///tmp/carpeta%20con%20espacios/archivo.txt"),
+            PathBuf::from("/tmp/carpeta con espacios/archivo.txt")
+        );
+        assert_eq!(
+            resolve_cli_path("file://localhost/tmp/otro%20archivo"),
+            PathBuf::from("/tmp/otro archivo")
+        );
+        assert_eq!(
+            resolve_cli_path("\"file:///tmp/%C3%B1.txt\""),
+            PathBuf::from("/tmp/ñ.txt")
+        );
+    }
+
+    #[test]
+    fn socket_reads_ignore_probe_disconnects() {
+        assert_eq!(pending_path_from_read(Ok(0), ""), None);
+        assert_eq!(
+            pending_path_from_read(Err(std::io::Error::other("probe")), ""),
+            None
+        );
+        assert_eq!(
+            pending_path_from_read(Ok(1), "\n"),
+            Some(places::home_dir())
+        );
+        assert_eq!(
+            pending_path_from_read(Ok(8), "/tmp/dir\n"),
+            Some(PathBuf::from("/tmp/dir"))
+        );
+    }
 }

@@ -1,5 +1,6 @@
 use crate::archive::{self, ArchiveFormat};
 use crate::bulk_rename;
+use crate::dbus::{PickerKind, PickerRequest, PickerResult};
 use crate::defaults;
 use crate::file_kind;
 use crate::fs::{self, Entry, SortKey};
@@ -23,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1772,6 +1773,63 @@ pub struct BulkRenameDialog {
     pub error: Option<String>,
 }
 
+pub struct PickerState {
+    pub request: PickerRequest,
+    pub filename: String,
+    pub filename_cursor: usize,
+    pub filename_selection: Option<(usize, usize)>,
+    pub error: Option<String>,
+    pub(crate) filename_bounds: Rc<Cell<Bounds<Pixels>>>,
+    window_handle: Option<AnyWindowHandle>,
+}
+
+impl PickerState {
+    fn new(request: PickerRequest) -> Self {
+        let filename = match request.kind {
+            PickerKind::SaveFile => request.current_name.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let len = filename.len();
+        Self {
+            request,
+            filename,
+            filename_cursor: len,
+            filename_selection: None,
+            error: None,
+            filename_bounds: Rc::new(Cell::new(Bounds::default())),
+            window_handle: None,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        let custom = self.request.title.trim();
+        if !custom.is_empty() {
+            return custom.to_string();
+        }
+        match self.request.kind {
+            PickerKind::OpenFile if self.request.directory => "Seleccionar carpeta",
+            PickerKind::OpenFile => "Abrir archivo",
+            PickerKind::SaveFile | PickerKind::SaveFiles => "Guardar archivo",
+        }
+        .to_string()
+    }
+
+    pub fn accept_label(&self) -> String {
+        if let Some(label) = self.request.accept_label.as_deref() {
+            let clean = label.replace('_', "");
+            if !clean.trim().is_empty() {
+                return clean.trim().to_string();
+            }
+        }
+        match self.request.kind {
+            PickerKind::OpenFile if self.request.directory => "Seleccionar carpeta",
+            PickerKind::OpenFile => "Abrir",
+            PickerKind::SaveFile | PickerKind::SaveFiles => "Guardar",
+        }
+        .to_string()
+    }
+}
+
 impl BulkRenameDialog {
     fn new(items: Vec<bulk_rename::RenameItem>) -> Self {
         let template = bulk_rename::DEFAULT_TEMPLATE.to_string();
@@ -2522,6 +2580,7 @@ pub struct FileManagerApp {
     pub confirm: Option<ConfirmDialog>,
     pub pattern_dialog: Option<PatternDialog>,
     pub bulk_rename: Option<BulkRenameDialog>,
+    pub picker: Option<PickerState>,
     pub pinned: Vec<PathBuf>,
     pub favorites: Vec<PathBuf>,
     pub address_anchor: Option<MenuAnchor>,
@@ -2598,22 +2657,33 @@ fn window_options(bounds: Bounds<Pixels>, composited: bool) -> WindowOptions {
     }
 }
 
-pub fn init_with_path_and_pending(
+fn install_fonts(cx: &mut App) {
+    static FONTS: Once = Once::new();
+    FONTS.call_once(|| {
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawk.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawksb.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawkb.ttf")),
+        ];
+        if let Err(error) = cx.text_system().add_fonts(fonts) {
+            eprintln!("no se pudieron cargar las fuentes: {error}");
+        }
+    });
+}
+
+type MainWindowSlot = Rc<RefCell<Option<(WeakEntity<FileManagerApp>, AnyWindowHandle)>>>;
+
+fn open_main_window(
     cx: &mut App,
-    path: Option<PathBuf>,
-    pending: Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>,
+    initial: Option<PathBuf>,
+    extra_paths: Vec<PathBuf>,
+    extra_requests: Vec<crate::dbus::Request>,
+    main_window: MainWindowSlot,
 ) {
-    let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawk.ttf")),
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawksb.ttf")),
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawkb.ttf")),
-    ];
-    if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("no se pudieron cargar las fuentes: {error}");
-    }
+    install_fonts(cx);
     let composited = compositor_running();
     let bounds = Bounds::centered(None, size(px(1200.), px(720.)), cx);
-    let (dir, select) = match path {
+    let (dir, select) = match initial {
         Some(path) if path.is_dir() => (path, None),
         Some(path) => {
             let parent = path
@@ -2630,47 +2700,77 @@ pub fn init_with_path_and_pending(
         let handle = app.read(cx).focus_handle.clone();
         window.focus(&handle, cx);
         let window_handle = window.window_handle();
-        let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
-        if app.read(cx).settings.default_explorer {
-            app.update(cx, |app, cx| app.ensure_default_explorer(cx));
+        if let Ok(mut guard) = main_window.try_borrow_mut() {
+            *guard = Some((app.downgrade(), window_handle));
         }
-        let dbus_enabled = app.read(cx).settings.default_explorer;
-        crate::dbus::start(dbus_requests.clone(), dbus_enabled);
+        if !extra_paths.is_empty() || !extra_requests.is_empty() {
+            app.update(cx, |app, cx| {
+                for path in extra_paths {
+                    app.open_in_new_tab(path, cx);
+                }
+                for request in extra_requests {
+                    app.handle_dbus_request(request, cx);
+                }
+            });
+        }
+        app
+    })
+    .detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+pub(crate) fn open_picker_window(
+    cx: &mut App,
+    request: PickerRequest,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
+) {
+    install_fonts(cx);
+    let composited = compositor_running();
+    let bounds = Bounds::centered(None, size(px(920.), px(640.)), cx);
+    let title = PickerState::new(request.clone()).title();
+    let id = request.id.clone();
+    cx.open_window(window_options(bounds, composited), move |window, cx| {
+        window.set_window_title(&title);
+        let app = cx.new(|cx| FileManagerApp::new_picker(request.clone(), cx));
+        let window_handle = window.window_handle();
+        app.update(cx, |app, _| {
+            if let Some(picker) = app.picker.as_mut() {
+                picker.window_handle = Some(window_handle);
+            }
+        });
+        let close_weak = app.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = close_weak.update(cx, |app, cx| app.cancel_picker_on_close(cx));
+            true
+        });
+        let handle = app.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        window.activate_window();
         let weak = app.downgrade();
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(150))
                     .await;
-                let paths = pending
-                    .as_ref()
-                    .map(|pending| {
-                        let mut guard = pending.lock().unwrap_or_else(|error| error.into_inner());
-                        std::mem::take(&mut *guard)
-                    })
-                    .unwrap_or_default();
-                let requests = dbus_requests
-                    .lock()
-                    .map(|mut guard| std::mem::take(&mut *guard))
-                    .unwrap_or_default();
-                if paths.is_empty() && requests.is_empty() {
-                    continue;
-                }
-                let result = cx.update(|cx| {
-                    weak.update(cx, |app, cx| {
-                        for path in paths {
-                            app.open_in_new_tab(path, cx);
-                        }
-                        for request in requests {
-                            app.handle_dbus_request(request, cx);
-                        }
-                    })
-                });
-                if result.is_err() {
+                if weak.upgrade().is_none() {
                     break;
                 }
-                let _ = cx
-                    .update(|cx| window_handle.update(cx, |_, window, _| window.activate_window()));
+                let cancelled = portal_cancels
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        guard
+                            .iter()
+                            .position(|candidate| candidate == &id)
+                            .map(|position| {
+                                guard.remove(position);
+                            })
+                    })
+                    .is_some();
+                if cancelled {
+                    let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+                    break;
+                }
             }
         })
         .detach();
@@ -2678,6 +2778,179 @@ pub fn init_with_path_and_pending(
     })
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+fn spawn_runtime_poller(
+    cx: &mut App,
+    pending: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>>,
+    portal_requests: Arc<Mutex<Vec<PickerRequest>>>,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
+    main_window: MainWindowSlot,
+    idle_quit: bool,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut idle_ticks = 0u32;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let paths = pending
+                .as_ref()
+                .map(|pending| {
+                    let mut guard = pending.lock().unwrap_or_else(|error| error.into_inner());
+                    std::mem::take(&mut *guard)
+                })
+                .unwrap_or_default();
+            let requests = dbus_requests
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            let picker_requests = portal_requests
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            if paths.is_empty() && requests.is_empty() && picker_requests.is_empty() {
+                if idle_quit {
+                    let no_windows = cx.update(|cx| cx.windows().is_empty());
+                    if no_windows {
+                        idle_ticks += 1;
+                        if idle_ticks >= 12 {
+                            cx.update(|cx| cx.quit());
+                            break;
+                        }
+                    } else {
+                        idle_ticks = 0;
+                    }
+                }
+                continue;
+            }
+            idle_ticks = 0;
+            let cancels = portal_cancels.clone();
+            let main_window = main_window.clone();
+            cx.update(move |cx| {
+                for request in picker_requests {
+                    open_picker_window(cx, request, cancels.clone());
+                }
+                if paths.is_empty() && requests.is_empty() {
+                    return;
+                }
+                let current = main_window
+                    .borrow()
+                    .as_ref()
+                    .map(|(weak, handle)| (weak.clone(), *handle));
+                if let Some((weak, handle)) = current {
+                    let paths_for_app = paths.clone();
+                    let requests_for_app = requests.clone();
+                    let updated = weak
+                        .update(cx, |app, cx| {
+                            for path in paths_for_app {
+                                app.open_in_new_tab(path, cx);
+                            }
+                            for request in requests_for_app {
+                                app.handle_dbus_request(request, cx);
+                            }
+                        })
+                        .is_ok();
+                    if updated {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        return;
+                    }
+                }
+                if let Ok(mut guard) = main_window.try_borrow_mut() {
+                    *guard = None;
+                }
+                let mut paths_iter = paths.into_iter();
+                let initial = paths_iter.next();
+                open_main_window(cx, initial, paths_iter.collect(), requests, main_window);
+            });
+        }
+    })
+    .detach();
+}
+
+fn reload_portal_when_ready() {
+    let _ = std::thread::Builder::new()
+        .name("portal-reload".into())
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            crate::dbus::wait_ready(Duration::from_secs(2));
+            defaults::reload_desktop_portal();
+        });
+}
+
+fn ensure_default_explorer_startup() {
+    let mut settings = load_settings();
+    if !settings.default_explorer {
+        return;
+    }
+    let runner = defaults::SystemRunner;
+    let env = defaults::XdgEnv::from_env();
+    let previous = settings.previous_explorer.clone();
+    let outcome = defaults::current_exe_path().and_then(|exe| {
+        let portal_changed = !defaults::portal_registration_current(&env, &exe);
+        defaults::enable(&runner, &env, &exe, &previous).map(|updated| (updated, portal_changed))
+    });
+    match outcome {
+        Ok((updated, portal_changed)) => {
+            if updated != settings.previous_explorer {
+                settings.previous_explorer = updated;
+                save_settings(&settings);
+            }
+            if portal_changed {
+                reload_portal_when_ready();
+            }
+        }
+        Err(error) => {
+            eprintln!("no se pudo establecer como explorador predeterminado: {error}");
+        }
+    }
+}
+
+fn init_runtime(
+    cx: &mut App,
+    initial: Option<PathBuf>,
+    pending: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    open_initial_window: bool,
+) {
+    let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
+    let portal_requests: Arc<Mutex<Vec<PickerRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let portal_cancels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let dbus_enabled = !open_initial_window || load_settings().default_explorer;
+    crate::dbus::start(
+        dbus_requests.clone(),
+        portal_requests.clone(),
+        portal_cancels.clone(),
+        dbus_enabled,
+    );
+    if open_initial_window && dbus_enabled {
+        ensure_default_explorer_startup();
+    }
+    let main_window: MainWindowSlot = Rc::new(RefCell::new(None));
+    spawn_runtime_poller(
+        cx,
+        pending,
+        dbus_requests,
+        portal_requests,
+        portal_cancels,
+        main_window.clone(),
+        !open_initial_window,
+    );
+    if open_initial_window {
+        open_main_window(cx, initial, Vec::new(), Vec::new(), main_window);
+    }
+}
+
+pub fn init_with_path_and_pending(
+    cx: &mut App,
+    path: Option<PathBuf>,
+    pending: Option<Arc<Mutex<Vec<PathBuf>>>>,
+) {
+    init_runtime(cx, path, pending, true);
+}
+
+pub fn init_portal_service(cx: &mut App, pending: Option<Arc<Mutex<Vec<PathBuf>>>>) {
+    init_runtime(cx, None, pending, false);
 }
 
 fn config_dir() -> PathBuf {
@@ -3412,6 +3685,33 @@ fn history_step_state(
 
 impl FileManagerApp {
     pub fn new_at(path: PathBuf, select: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(path, select, None, cx)
+    }
+
+    pub fn new_picker(request: PickerRequest, cx: &mut Context<Self>) -> Self {
+        let start = request
+            .current_folder
+            .clone()
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(places::home_dir);
+        let select = match request.kind {
+            PickerKind::SaveFile => request
+                .current_name
+                .as_ref()
+                .map(|name| start.join(name))
+                .filter(|path| path.is_file()),
+            _ => None,
+        };
+        let picker = PickerState::new(request);
+        Self::new_inner(start, select, Some(picker), cx)
+    }
+
+    fn new_inner(
+        path: PathBuf,
+        select: Option<PathBuf>,
+        picker: Option<PickerState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = load_settings();
         let palette = palette_for(settings.theme);
         let focus_handle = cx.focus_handle();
@@ -3463,6 +3763,7 @@ impl FileManagerApp {
             confirm: None,
             pattern_dialog: None,
             bulk_rename: None,
+            picker,
             pinned,
             favorites,
             address_anchor: None,
@@ -4796,7 +5097,11 @@ impl FileManagerApp {
             let _ = std::fs::create_dir_all(&path);
         }
         if path.is_file() {
-            self.open_file_path(&path, cx);
+            if self.picker.is_some() {
+                self.open_picker_path(&path, cx);
+            } else {
+                self.open_file_path(&path, cx);
+            }
             return;
         }
         if !path.is_dir() {
@@ -4981,6 +5286,10 @@ impl FileManagerApp {
         if path.starts_with(places::trash_dir()) && path != places::trash_dir() {
             return;
         }
+        if self.picker.is_some() {
+            self.open_picker_path(path, cx);
+            return;
+        }
         if path.is_dir() {
             self.navigate_to(path.to_path_buf(), cx);
         } else {
@@ -5073,6 +5382,38 @@ impl FileManagerApp {
             return;
         }
         let paths = self.selected_paths();
+        if let Some((kind, directory)) = self
+            .picker
+            .as_ref()
+            .map(|picker| (picker.request.kind, picker.request.directory))
+        {
+            match kind {
+                PickerKind::SaveFile | PickerKind::SaveFiles => {
+                    self.accept_picker(cx);
+                    return;
+                }
+                PickerKind::OpenFile => {
+                    if directory {
+                        let dirs: Vec<PathBuf> =
+                            paths.iter().filter(|path| path.is_dir()).cloned().collect();
+                        if dirs.len() == 1 {
+                            self.navigate_to(dirs[0].clone(), cx);
+                        } else {
+                            self.accept_picker(cx);
+                        }
+                        return;
+                    }
+                    if paths.len() == 1 && paths[0].is_dir() {
+                        self.navigate_to(paths[0].clone(), cx);
+                        return;
+                    }
+                    if !paths.is_empty() {
+                        self.accept_picker(cx);
+                    }
+                    return;
+                }
+            }
+        }
         match paths.len() {
             0 => {}
             1 => self.open_path(&paths[0], cx),
@@ -7055,28 +7396,6 @@ impl FileManagerApp {
         }
     }
 
-    fn ensure_default_explorer(&mut self, cx: &mut Context<Self>) {
-        let runner = defaults::SystemRunner;
-        let env = defaults::XdgEnv::from_env();
-        let previous = self.settings.previous_explorer.clone();
-        match defaults::current_exe_path()
-            .and_then(|exe| defaults::enable(&runner, &env, &exe, &previous))
-        {
-            Ok(updated) => {
-                if updated != self.settings.previous_explorer {
-                    self.settings.previous_explorer = updated;
-                    save_settings(&self.settings);
-                }
-            }
-            Err(error) => {
-                self.default_explorer_error = Some(format!(
-                    "No se pudo establecer como predeterminado: {error}"
-                ));
-            }
-        }
-        cx.notify();
-    }
-
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
         cx.notify();
@@ -7101,6 +7420,7 @@ impl FileManagerApp {
                     self.settings.default_explorer = true;
                     save_settings(&self.settings);
                     crate::dbus::set_enabled(true);
+                    reload_portal_when_ready();
                 }
                 Err(error) => {
                     self.default_explorer_error = Some(format!(
@@ -7115,6 +7435,7 @@ impl FileManagerApp {
                     self.settings.default_explorer = false;
                     save_settings(&self.settings);
                     crate::dbus::set_enabled(false);
+                    reload_portal_when_ready();
                 }
                 Err(error) => {
                     self.default_explorer_error =
@@ -7488,6 +7809,405 @@ impl FileManagerApp {
         }
     }
 
+    fn finish_picker_result(
+        &mut self,
+        response: u32,
+        uris: Vec<String>,
+        close_window: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        crate::dbus::complete_picker(PickerResult {
+            id: picker.request.id,
+            response,
+            uris,
+        });
+        if close_window && let Some(handle) = picker.window_handle {
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_picker(&mut self, cx: &mut Context<Self>) {
+        self.finish_picker_result(1, Vec::new(), true, cx);
+    }
+
+    pub(crate) fn cancel_picker_on_close(&mut self, cx: &mut Context<Self>) {
+        self.finish_picker_result(1, Vec::new(), false, cx);
+    }
+
+    pub(crate) fn accept_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        let request = picker.request.clone();
+        let filename = picker.filename.trim().to_string();
+        let current_dir = self.tab().path.clone();
+        let selected = self.selected_paths();
+        let mut error: Option<String> = None;
+        let mut uris: Vec<String> = Vec::new();
+        match request.kind {
+            PickerKind::OpenFile => {
+                if request.directory {
+                    let dirs: Vec<PathBuf> =
+                        selected.into_iter().filter(|path| path.is_dir()).collect();
+                    let targets = if dirs.is_empty() {
+                        if current_dir.is_dir() {
+                            vec![current_dir.clone()]
+                        } else {
+                            Vec::new()
+                        }
+                    } else if request.multiple {
+                        dirs
+                    } else {
+                        dirs.into_iter().take(1).collect()
+                    };
+                    if targets.is_empty() {
+                        error = Some("Selecciona una carpeta.".into());
+                    } else {
+                        uris = targets
+                            .iter()
+                            .map(|path| ops::path_to_file_uri(path))
+                            .collect();
+                    }
+                } else {
+                    let files: Vec<PathBuf> =
+                        selected.into_iter().filter(|path| path.is_file()).collect();
+                    let targets = if request.multiple {
+                        files
+                    } else {
+                        files.into_iter().take(1).collect()
+                    };
+                    if targets.is_empty() {
+                        error = Some("Selecciona un archivo.".into());
+                    } else {
+                        uris = targets
+                            .iter()
+                            .map(|path| ops::path_to_file_uri(path))
+                            .collect();
+                    }
+                }
+            }
+            PickerKind::SaveFile => {
+                if filename.is_empty() {
+                    error = Some("Escribe un nombre de archivo.".into());
+                } else if filename == "."
+                    || filename == ".."
+                    || filename.ends_with('/')
+                    || filename.contains('\0')
+                {
+                    error = Some("Nombre de archivo no válido.".into());
+                } else {
+                    let target = if Path::new(&filename).is_absolute() {
+                        PathBuf::from(&filename)
+                    } else {
+                        current_dir.join(&filename)
+                    };
+                    if target.is_dir() {
+                        error = Some("El nombre coincide con una carpeta.".into());
+                    } else if target.file_name().is_none() {
+                        error = Some("Nombre de archivo no válido.".into());
+                    } else if !target.parent().is_some_and(Path::is_dir) {
+                        error = Some("La carpeta de destino no existe.".into());
+                    } else {
+                        uris.push(ops::path_to_file_uri(&target));
+                    }
+                }
+            }
+            PickerKind::SaveFiles => {
+                let names: Vec<String> = if request.files.is_empty() {
+                    request
+                        .current_name
+                        .as_ref()
+                        .filter(|name| !name.trim().is_empty())
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                } else {
+                    request.files.clone()
+                };
+                if names.is_empty() {
+                    error = Some("No hay nombres de archivo para guardar.".into());
+                } else {
+                    let mut invalid = false;
+                    let mut targets = Vec::new();
+                    for raw in names {
+                        let name = raw.trim();
+                        if name.is_empty()
+                            || name == "."
+                            || name == ".."
+                            || name.contains('/')
+                            || name.contains('\0')
+                        {
+                            invalid = true;
+                            break;
+                        }
+                        let final_name = if current_dir.join(name).exists() {
+                            ops::unique_file_name(&current_dir, name, false)
+                        } else {
+                            name.to_string()
+                        };
+                        targets.push(current_dir.join(final_name));
+                    }
+                    if invalid {
+                        error = Some("Nombre de archivo no válido.".into());
+                    } else {
+                        uris = targets
+                            .iter()
+                            .map(|path| ops::path_to_file_uri(path))
+                            .collect();
+                    }
+                }
+            }
+        }
+        if let Some(message) = error {
+            if let Some(picker) = self.picker.as_mut() {
+                picker.error = Some(message);
+            }
+            cx.notify();
+            return;
+        }
+        self.finish_picker_result(0, uris, true, cx);
+    }
+
+    fn open_picker_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some((kind, directory)) = self
+            .picker
+            .as_ref()
+            .map(|picker| (picker.request.kind, picker.request.directory))
+        else {
+            return;
+        };
+        if path.is_dir() {
+            self.navigate_to(path.to_path_buf(), cx);
+            return;
+        }
+        match kind {
+            PickerKind::OpenFile => {
+                if directory {
+                    if let Some(picker) = self.picker.as_mut() {
+                        picker.error = Some("Selecciona una carpeta.".into());
+                    }
+                    cx.notify();
+                } else {
+                    self.finish_picker_result(0, vec![ops::path_to_file_uri(path)], true, cx);
+                }
+            }
+            PickerKind::SaveFile => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.filename = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    picker.filename_cursor = picker.filename.len();
+                    picker.filename_selection = None;
+                    picker.error = None;
+                }
+                cx.notify();
+            }
+            PickerKind::SaveFiles => {}
+        }
+    }
+
+    fn edit_picker_filename(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut String, &mut usize, &mut Option<(usize, usize)>),
+    ) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        edit(
+            &mut picker.filename,
+            &mut picker.filename_cursor,
+            &mut picker.filename_selection,
+        );
+        picker.filename_cursor = picker.filename_cursor.min(picker.filename.len());
+        while !picker.filename.is_char_boundary(picker.filename_cursor) {
+            picker.filename_cursor -= 1;
+        }
+        picker.error = None;
+        cx.notify();
+    }
+
+    fn handle_picker_filename_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self
+            .picker
+            .as_ref()
+            .is_none_or(|picker| picker.request.kind != PickerKind::SaveFile)
+        {
+            return false;
+        }
+        let key = ks.key.as_str();
+        let mods = ks.modifiers;
+        if mods.control {
+            match key {
+                "a" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    *selection = if field.is_empty() {
+                        None
+                    } else {
+                        Some((0, field.len()))
+                    };
+                    *cursor = field.len();
+                }),
+                "c" | "x" => {
+                    let selected = self.picker.as_ref().and_then(|picker| {
+                        text_selected_range(&picker.filename, picker.filename_selection)
+                            .map(|(start, end)| picker.filename[start..end].to_string())
+                            .or_else(|| Some(picker.filename.clone()))
+                    });
+                    if let Some(text) = selected {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if key == "x" {
+                            self.edit_picker_filename(cx, |field, cursor, selection| {
+                                text_delete_selection(field, cursor, selection);
+                            });
+                        }
+                    }
+                }
+                "v" => {
+                    if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let pasted = pasted.replace(['\n', '\r'], " ");
+                        self.edit_picker_filename(cx, |field, cursor, selection| {
+                            text_insert(field, cursor, selection, &pasted);
+                        });
+                    }
+                }
+                "backspace" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_delete_word_back(field, cursor, selection);
+                }),
+                "delete" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_delete_word_forward(field, cursor, selection);
+                }),
+                "left" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_word(field, cursor, selection, true, mods.shift);
+                }),
+                "right" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_word(field, cursor, selection, false, mods.shift);
+                }),
+                "home" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_home(field, cursor, selection, mods.shift);
+                }),
+                "end" => self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_end(field, cursor, selection, mods.shift);
+                }),
+                _ => return false,
+            }
+            return true;
+        }
+        if mods.alt {
+            return false;
+        }
+        match key {
+            "enter" => {
+                self.accept_picker(cx);
+                true
+            }
+            "escape" => {
+                self.cancel_picker(cx);
+                true
+            }
+            "backspace" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_backspace(field, cursor, selection);
+                });
+                true
+            }
+            "delete" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_delete_forward(field, cursor, selection);
+                });
+                true
+            }
+            "left" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_left(field, cursor, selection, mods.shift);
+                });
+                true
+            }
+            "right" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_right(field, cursor, selection, mods.shift);
+                });
+                true
+            }
+            "home" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_home(field, cursor, selection, mods.shift);
+                });
+                true
+            }
+            "end" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_move_end(field, cursor, selection, mods.shift);
+                });
+                true
+            }
+            "space" => {
+                self.edit_picker_filename(cx, |field, cursor, selection| {
+                    text_insert(field, cursor, selection, " ");
+                });
+                true
+            }
+            "tab" => true,
+            "up" | "down" | "pageup" | "pagedown" | "f2" | "f3" | "f5" | "f9" => false,
+            _ => {
+                if let Some(ch) = Self::text_char(ks) {
+                    self.edit_picker_filename(cx, |field, cursor, selection| {
+                        text_insert(field, cursor, selection, ch);
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub(crate) fn picker_filename_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        if picker.request.kind != PickerKind::SaveFile {
+            return;
+        }
+        let bounds = picker.filename_bounds.get();
+        let x = f32::from(event.position.x) - f32::from(bounds.origin.x);
+        let click_count = event.click_count;
+        self.edit_picker_filename(cx, |field, cursor, selection| {
+            let byte = crate::ui::rename_byte_at_x(field, 0, field.len(), x);
+            if click_count >= 3 {
+                *selection = if field.is_empty() {
+                    None
+                } else {
+                    Some((0, field.len()))
+                };
+                *cursor = field.len();
+            } else if click_count == 2 {
+                let (start, end) = rename_word_range(field, byte);
+                *selection = if start < end {
+                    Some((start, end))
+                } else {
+                    None
+                };
+                *cursor = end;
+            } else {
+                *cursor = byte;
+                *selection = None;
+            }
+        });
+    }
+
     pub(crate) fn open_in_new_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         self.reset_pointer_state();
@@ -7628,6 +8348,11 @@ impl FileManagerApp {
     pub(crate) fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_rename(cx);
         self.reset_pointer_state();
+        if self.picker.is_some() {
+            self.finish_picker_result(1, Vec::new(), false, cx);
+            window.remove_window();
+            return;
+        }
         if self.tabs.len() <= 1 {
             window.remove_window();
             return;
@@ -11386,6 +12111,15 @@ impl FileManagerApp {
             return;
         }
 
+        if self.rename.is_none()
+            && self.path_edit.is_none()
+            && !self.search_active
+            && self.tab_panel.is_none()
+            && self.handle_picker_filename_key(ks, cx)
+        {
+            return;
+        }
+
         let text_mode = self.rename.is_some() || self.path_edit.is_some() || self.search_active;
         let panel_mode = self.tab_panel.is_some();
         if mods.control && !mods.alt && (text_mode || panel_mode) {
@@ -11649,6 +12383,8 @@ impl FileManagerApp {
                     self.menus.clear();
                 } else if !self.tab().filter.is_empty() {
                     self.clear_search(cx);
+                } else if self.picker.is_some() {
+                    self.cancel_picker(cx);
                 } else {
                     let tab = self.tab_mut();
                     tab.selected.clear();

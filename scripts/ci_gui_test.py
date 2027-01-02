@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Headless GUI regression test for the file manager, meant to run in CI under Xvfb."""
 import ctypes
+import json
 import os
 import shutil
 import signal
@@ -346,6 +347,223 @@ class XdndTarget:
 
 def run(cmd, **kwargs):
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+GTK_DROP_SCRIPT = r"""
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+result_path = sys.argv[1]
+window = Gtk.Window(title="XDND GTK Target")
+window.set_default_size(200, 200)
+window.move(1000, 300)
+window.drag_dest_set(
+    Gtk.DestDefaults.ALL,
+    [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+    Gdk.DragAction.COPY,
+)
+
+def on_received(_widget, context, _x, _y, selection, _info, time):
+    uris = selection.get_uris() or []
+    with open(result_path, "w", encoding="utf-8") as output:
+        output.write("\n".join(uris))
+    Gtk.drag_finish(context, True, False, time)
+    GLib.timeout_add(100, Gtk.main_quit)
+
+window.connect("drag-data-received", on_received)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+window.present()
+with open(result_path + ".ready", "w", encoding="utf-8") as output:
+    output.write("1")
+Gtk.main()
+"""
+
+
+class GtkDropTarget:
+    """Real GTK3 drag destination, similar to LocalSend and browser drop zones."""
+
+    def __init__(self, width=200, height=200):
+        self.x = 1000
+        self.y = 300
+        self.width = width
+        self.height = height
+        self.dir = tempfile.mkdtemp(prefix="fm-gtk-dnd-")
+        self.result_path = Path(self.dir) / "uris.txt"
+        self.proc = None
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", GTK_DROP_SCRIPT, str(self.result_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 8.0
+        ready = Path(str(self.result_path) + ".ready")
+        while time.time() < deadline:
+            if ready.exists():
+                time.sleep(0.35)
+                return
+            if self.proc.poll() is not None:
+                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                raise RuntimeError(f"GTK drop target exited early: {stderr}")
+            time.sleep(0.05)
+        raise RuntimeError("GTK drop target did not become ready")
+
+    def wait(self, timeout=8.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.result_path.exists():
+                content = self.result_path.read_text(encoding="utf-8").strip()
+                if content:
+                    return content.splitlines()
+            if self.proc.poll() is not None:
+                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                raise AssertionError(f"GTK drop target exited without data: {stderr}")
+            time.sleep(0.05)
+        raise AssertionError("GTK drop target timed out without receiving a drop")
+
+    def close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+
+PORTAL_CALL_SCRIPT = r"""
+import json
+import sys
+import gi
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+result_path, method, handle, app_id, title, current_folder, current_name, mode = sys.argv[1:9]
+options = {}
+if mode == "open-multi":
+    options["multiple"] = GLib.Variant("b", True)
+if mode == "open-dir":
+    options["directory"] = GLib.Variant("b", True)
+if method == "OpenFile":
+    options["accept_label"] = GLib.Variant("s", "Abrir")
+if current_folder:
+    options["current_folder"] = GLib.Variant("ay", current_folder.encode("utf-8") + b"\0")
+if current_name:
+    options["current_name"] = GLib.Variant("s", current_name)
+if mode == "save-multi":
+    options["files"] = GLib.Variant("aay", [b"uno.txt\0", b"dos.txt\0"])
+try:
+    connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    params = GLib.Variant("(osssa{sv})", (handle, app_id, "", title, options))
+    reply = connection.call_sync(
+        "org.freedesktop.impl.portal.desktop.filemanager",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.impl.portal.FileChooser",
+        method,
+        params,
+        GLib.VariantType.new("(ua{sv})"),
+        Gio.DBusCallFlags.NONE,
+        20000,
+        None,
+    )
+    response, results = reply.unpack()
+    uris = results.get("uris", []) if isinstance(results, dict) else []
+    payload = {"response": int(response), "uris": list(uris)}
+except Exception as error:
+    payload = {"error": str(error)}
+with open(result_path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+"""
+
+
+class PortalCall:
+    """Calls our xdg-desktop-portal FileChooser backend directly and collects its reply."""
+
+    def __init__(
+        self,
+        env,
+        method,
+        handle,
+        app_id,
+        title,
+        current_folder="",
+        current_name="",
+        mode="open",
+    ):
+        self.dir = tempfile.mkdtemp(prefix="fm-portal-")
+        self.result_path = Path(self.dir) / "result.json"
+        self.proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                PORTAL_CALL_SCRIPT,
+                str(self.result_path),
+                method,
+                handle,
+                app_id,
+                title,
+                current_folder,
+                current_name,
+                mode,
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def wait(self, timeout=15.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.result_path.exists():
+                try:
+                    data = json.loads(self.result_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    time.sleep(0.05)
+                    continue
+                if "error" in data:
+                    raise AssertionError(f"portal call failed: {data['error']}")
+                return data
+            if self.proc.poll() is not None:
+                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                raise AssertionError(f"portal helper exited without result: {stderr}")
+            time.sleep(0.05)
+        raise AssertionError("portal helper timed out")
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def find_window_named(name, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = run(["xdotool", "search", "--onlyvisible", "--name", name])
+        ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if ids:
+            return ids[-1]
+        time.sleep(0.2)
+    return None
+
+
+def wait_window_gone(name, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = run(["xdotool", "search", "--onlyvisible", "--name", name])
+        if not result.stdout.strip():
+            return True
+        time.sleep(0.15)
+    return False
 
 
 def focus_window(wid):
@@ -917,7 +1135,7 @@ def main():
         cell_w = viewport_w / cols
         list_top = wy + TITLEBAR_H + ADDRESSBAR_H
         drag_start = (wx + SIDEBAR_W + cell_w * 0.5, list_top + 70)
-        target = XdndTarget(1000, 300, 200, 200)
+        target = GtkDropTarget(200, 200)
         target.start()
         try:
             target_center = (target.x + target.width / 2, target.y + target.height / 2)
@@ -930,7 +1148,7 @@ def main():
                 hold_after=0.8,
                 step_delay=0.05,
             )
-            received = target.wait(6.0)
+            received = target.wait(8.0)
         finally:
             target.close()
         expected_uri = drag_file.as_uri()
@@ -948,9 +1166,32 @@ def main():
         helpers_rc = home / ".config/xfce4/helpers.rc"
         fdo_service = home / ".local/share/dbus-1/services/org.freedesktop.FileManager1.service"
         xfce_service = home / ".local/share/dbus-1/services/org.xfce.FileManager.service"
-        for path in (desktop_entry, xfce_helper, helpers_rc, fdo_service, xfce_service):
+        portal_service = (
+            home
+            / ".local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.filemanager.service"
+        )
+        portal_file = home / ".local/share/xdg-desktop-portal/portals/filemanager.portal"
+        portals_conf = home / ".config/xdg-desktop-portal/portals.conf"
+        for path in (
+            desktop_entry,
+            xfce_helper,
+            helpers_rc,
+            fdo_service,
+            xfce_service,
+            portal_service,
+            portal_file,
+            portals_conf,
+        ):
             if not path.exists():
                 raise AssertionError(f"default explorer did not create {path}")
+        if "org.freedesktop.impl.portal.FileChooser=filemanager;gtk;" not in portals_conf.read_text():
+            raise AssertionError(
+                f"portals.conf did not select filemanager: {portals_conf.read_text()!r}"
+            )
+        if "--portal-backend" not in portal_service.read_text():
+            raise AssertionError(
+                f"portal service entry did not use --portal-backend: {portal_service.read_text()!r}"
+            )
         if "FileManager=file-manager" not in helpers_rc.read_text():
             raise AssertionError("helpers.rc did not select file-manager")
         query = run(["xdg-mime", "query", "default", "inode/directory"], env=env)
@@ -980,6 +1221,22 @@ def main():
             raise AssertionError(
                 f"FileManager1 not owned: {owner.stdout!r} {owner.stderr!r}"
             )
+        portal_owner = run(
+            [
+                "dbus-send",
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.freedesktop.impl.portal.desktop.filemanager",
+            ],
+            env=env,
+        )
+        if "boolean true" not in portal_owner.stdout:
+            raise AssertionError(
+                f"portal backend not owned: {portal_owner.stdout!r} {portal_owner.stderr!r}"
+            )
         dbus_folder = home / "DesdeDbus"
         dbus_folder.mkdir()
         show = run(
@@ -1004,6 +1261,269 @@ def main():
         focus_window(wid)
         copy_path_and_check(str(dbus_folder), "D-Bus ShowFolders")
         print("default explorer and D-Bus OK")
+
+        # Portal FileChooser backend: OpenFile picker, SaveFile picker, cancel and Request.Close.
+        portal_dir = home / "Portal"
+        portal_dir.mkdir()
+        portal_file_selected = portal_dir / "seleccion portal.txt"
+        portal_file_selected.write_text("contenido portal\n")
+        portal_calls = []
+        try:
+            open_title = "Portal Open File Test"
+            open_call = PortalCall(
+                env,
+                "OpenFile",
+                "/org/freedesktop/portal/desktop/request/1_100/portalopen",
+                "org.localsend.localsend_app",
+                open_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            portal_calls.append(open_call)
+            picker_wid = find_window_named(open_title)
+            if not picker_wid:
+                raise AssertionError("portal OpenFile picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("ctrl+a")
+            time.sleep(0.25)
+            key("Return")
+            open_result = open_call.wait()
+            if open_result["response"] != 0 or open_result["uris"] != [portal_file_selected.as_uri()]:
+                raise AssertionError(f"portal OpenFile result mismatch: {open_result!r}")
+            if not wait_window_gone(open_title):
+                raise AssertionError("portal OpenFile picker window did not close")
+            print("portal OpenFile picker OK")
+
+            save_title = "Portal Save File Test"
+            save_call = PortalCall(
+                env,
+                "SaveFile",
+                "/org/freedesktop/portal/desktop/request/1_101/portalsave",
+                "org.chromium.Thorium",
+                save_title,
+                str(portal_dir),
+                "guardado final.txt",
+                "save",
+            )
+            portal_calls.append(save_call)
+            picker_wid = find_window_named(save_title)
+            if not picker_wid:
+                raise AssertionError("portal SaveFile picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("Return")
+            save_result = save_call.wait()
+            expected_save = portal_dir / "guardado final.txt"
+            if save_result["response"] != 0 or save_result["uris"] != [expected_save.as_uri()]:
+                raise AssertionError(f"portal SaveFile result mismatch: {save_result!r}")
+            if not wait_window_gone(save_title):
+                raise AssertionError("portal SaveFile picker window did not close")
+            print("portal SaveFile picker OK")
+
+            cancel_title = "Portal Cancel Test"
+            cancel_call = PortalCall(
+                env,
+                "OpenFile",
+                "/org/freedesktop/portal/desktop/request/1_102/portalcancel",
+                "org.localsend.localsend_app",
+                cancel_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            portal_calls.append(cancel_call)
+            picker_wid = find_window_named(cancel_title)
+            if not picker_wid:
+                raise AssertionError("portal cancel picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("Escape")
+            cancel_result = cancel_call.wait()
+            if cancel_result["response"] != 1 or cancel_result["uris"]:
+                raise AssertionError(f"portal cancel result mismatch: {cancel_result!r}")
+            if not wait_window_gone(cancel_title):
+                raise AssertionError("portal cancel picker window did not close")
+            print("portal cancel picker OK")
+
+            close_title = "Portal Close Test"
+            close_handle = "/org/freedesktop/portal/desktop/request/1_103/portalclose"
+            close_call = PortalCall(
+                env,
+                "OpenFile",
+                close_handle,
+                "org.localsend.localsend_app",
+                close_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            portal_calls.append(close_call)
+            if not find_window_named(close_title):
+                raise AssertionError("portal close picker window did not appear")
+            close_reply = run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply",
+                    f"--dest=org.freedesktop.impl.portal.desktop.filemanager",
+                    close_handle,
+                    "org.freedesktop.impl.portal.Request.Close",
+                ],
+                env=env,
+                timeout=10,
+            )
+            if close_reply.returncode != 0:
+                raise AssertionError(
+                    f"portal Request.Close failed: {close_reply.stdout!r} {close_reply.stderr!r}"
+                )
+            close_result = close_call.wait()
+            if close_result["response"] != 1 or close_result["uris"]:
+                raise AssertionError(f"portal Request.Close result mismatch: {close_result!r}")
+            if not wait_window_gone(close_title):
+                raise AssertionError("portal Request.Close did not close the picker")
+            print("portal Request.Close OK")
+        finally:
+            for call in portal_calls:
+                call.close()
+
+        # xfce4-mime-helper --launch with a file:// URI opens that folder in the running app.
+        xfce_dir = home / "DesdeXfce"
+        xfce_dir.mkdir()
+        launch = run(
+            ["xfce4-mime-helper", "--launch", "FileManager", xfce_dir.as_uri()],
+            env=env,
+            timeout=10,
+        )
+        if launch.returncode != 0:
+            raise AssertionError(
+                f"xfce4-mime-helper launch failed: {launch.stdout!r} {launch.stderr!r}"
+            )
+        time.sleep(1.2)
+        focus_window(wid)
+        copy_path_and_check(str(xfce_dir), "xfce4-mime-helper file URI")
+        print("xfce4-mime-helper URI launch OK")
+
+        # Portal backend service mode: owns its bus name, shows no main window, serves a picker.
+        svc_home = Path(tempfile.mkdtemp(prefix="fm-portal-service-"))
+        svc_runtime = svc_home / "run"
+        svc_runtime.mkdir(mode=0o700)
+        svc_settings = svc_home / ".config" / "file-manager"
+        svc_settings.mkdir(parents=True)
+        (svc_settings / "settings.txt").write_text("default_explorer=true\nprevious_explorer=\n")
+        svc_env = make_env(svc_home, svc_runtime)
+        svc_bus = subprocess.Popen(
+            ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        svc_bus_address = svc_bus.stdout.readline().strip()
+        if not svc_bus_address:
+            svc_bus.terminate()
+            raise RuntimeError("service dbus-daemon did not print a session address")
+        svc_env["DBUS_SESSION_BUS_ADDRESS"] = svc_bus_address
+        svc_log_file = open(ART / "portal_service.log", "w")
+        svc_proc = subprocess.Popen(
+            [str(BIN), "--portal-backend"],
+            env=svc_env,
+            cwd=str(svc_home),
+            stdout=svc_log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        svc_call = None
+        try:
+            deadline = time.time() + 10.0
+            svc_owned = False
+            while time.time() < deadline:
+                if svc_proc.poll() is not None:
+                    raise AssertionError(
+                        f"portal backend service exited early: {svc_proc.returncode}"
+                    )
+                owned = run(
+                    [
+                        "dbus-send",
+                        "--session",
+                        "--print-reply",
+                        "--dest=org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus.NameHasOwner",
+                        "string:org.freedesktop.impl.portal.desktop.filemanager",
+                    ],
+                    env=svc_env,
+                )
+                if "boolean true" in owned.stdout:
+                    svc_owned = True
+                    break
+                time.sleep(0.2)
+            if not svc_owned:
+                raise AssertionError("portal backend service did not own its bus name")
+            time.sleep(0.4)
+            main_windows = run(
+                ["xdotool", "search", "--onlyvisible", "--name", "Explorador de archivos"]
+            )
+            main_ids = [
+                line.strip() for line in main_windows.stdout.splitlines() if line.strip()
+            ]
+            if len(main_ids) != 1:
+                raise AssertionError(
+                    f"portal backend service opened an unexpected main window: {main_ids}"
+                )
+            svc_title = "Portal Service Picker Test"
+            svc_call = PortalCall(
+                svc_env,
+                "OpenFile",
+                "/org/freedesktop/portal/desktop/request/1_104/portalservice",
+                "org.localsend.localsend_app",
+                svc_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            picker_wid = find_window_named(svc_title)
+            if not picker_wid:
+                raise AssertionError("portal service picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("ctrl+a")
+            time.sleep(0.25)
+            key("Return")
+            svc_result = svc_call.wait()
+            if svc_result["response"] != 0 or svc_result["uris"] != [
+                portal_file_selected.as_uri()
+            ]:
+                raise AssertionError(f"portal service result mismatch: {svc_result!r}")
+            if not wait_window_gone(svc_title):
+                raise AssertionError("portal service picker window did not close")
+            try:
+                svc_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("portal backend service did not exit after picker closed")
+            print("portal backend service mode OK")
+        finally:
+            if svc_call is not None:
+                svc_call.close()
+            if svc_proc.poll() is None:
+                try:
+                    os.killpg(svc_proc.pid, signal.SIGTERM)
+                    svc_proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        os.killpg(svc_proc.pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+            try:
+                svc_bus.terminate()
+                svc_bus.wait(timeout=3)
+            except Exception:
+                try:
+                    svc_bus.kill()
+                except Exception:
+                    pass
+            svc_log_file.close()
+            shutil.rmtree(svc_home, ignore_errors=True)
 
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")

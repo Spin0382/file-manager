@@ -6,6 +6,7 @@ use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +23,9 @@ const FDO_NAME: &str = "org.freedesktop.FileManager1";
 const FDO_PATH: &str = "/org/freedesktop/FileManager1";
 const XFCE_NAME: &str = "org.xfce.FileManager";
 const XFCE_PATH: &str = "/org/xfce/FileManager";
+const PORTAL_NAME: &str = "org.freedesktop.impl.portal.desktop.filemanager";
+const PORTAL_REQUEST_INTERFACE: &str = "org.freedesktop.impl.portal.Request";
+const PORTAL_FILE_CHOOSER_INTERFACE: &str = "org.freedesktop.impl.portal.FileChooser";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
@@ -33,22 +37,63 @@ pub enum Request {
     Open(Vec<PathBuf>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    OpenFile,
+    SaveFile,
+    SaveFiles,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerRequest {
+    pub id: String,
+    pub kind: PickerKind,
+    pub title: String,
+    pub accept_label: Option<String>,
+    pub multiple: bool,
+    pub directory: bool,
+    pub current_folder: Option<PathBuf>,
+    pub current_name: Option<String>,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerResult {
+    pub id: String,
+    pub response: u32,
+    pub uris: Vec<String>,
+}
+
 enum Command {
     SetEnabled(bool),
+    PickerResult(PickerResult),
 }
 
 static SERVICE: OnceLock<Mutex<Option<Sender<Command>>>> = OnceLock::new();
+static READY: AtomicBool = AtomicBool::new(false);
 
-pub fn start(requests: Arc<Mutex<Vec<Request>>>, enabled: bool) {
+pub fn wait_ready(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !READY.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn start(
+    requests: Arc<Mutex<Vec<Request>>>,
+    portal_requests: Arc<Mutex<Vec<PickerRequest>>>,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
+    enabled: bool,
+) {
     let (tx, rx) = mpsc::channel();
     if let Ok(mut guard) = SERVICE.get_or_init(|| Mutex::new(None)).lock() {
         *guard = Some(tx);
     }
     let _ = std::thread::Builder::new()
         .name("dbus-filemanager1".into())
-        .stack_size(256 * 1024)
+        .stack_size(384 * 1024)
         .spawn(move || {
-            let _ = run_service(requests, rx, enabled);
+            let _ = run_service(requests, portal_requests, portal_cancels, rx, enabled);
         });
 }
 
@@ -64,8 +109,22 @@ pub fn set_enabled(enabled: bool) {
     }
 }
 
+pub fn complete_picker(result: PickerResult) {
+    let Some(lock) = SERVICE.get() else {
+        return;
+    };
+    let Ok(guard) = lock.lock() else {
+        return;
+    };
+    if let Some(tx) = guard.as_ref() {
+        let _ = tx.send(Command::PickerResult(result));
+    }
+}
+
 fn run_service(
     requests: Arc<Mutex<Vec<Request>>>,
+    portal_requests: Arc<Mutex<Vec<PickerRequest>>>,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
     rx: Receiver<Command>,
     enabled: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -78,8 +137,12 @@ fn run_service(
         stream,
         serial,
         requests,
+        portal_requests,
+        portal_cancels,
+        portal_pending: Vec::new(),
         owned_fdo: false,
         owned_xfce: false,
+        owned_portal: false,
         pending: Vec::new(),
         enabled,
         terminate_sent: false,
@@ -94,6 +157,7 @@ fn run_service(
         while let Ok(command) = rx.try_recv() {
             match command {
                 Command::SetEnabled(value) => service.set_enabled(value)?,
+                Command::PickerResult(result) => service.finish_picker(result)?,
             }
         }
         service.tick()?;
@@ -121,12 +185,22 @@ fn run_service(
     Ok(())
 }
 
+struct PortalPending {
+    serial: u32,
+    sender: String,
+    handle: String,
+}
+
 struct Service {
     stream: UnixStream,
     serial: u32,
     requests: Arc<Mutex<Vec<Request>>>,
+    portal_requests: Arc<Mutex<Vec<PickerRequest>>>,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
+    portal_pending: Vec<PortalPending>,
     owned_fdo: bool,
     owned_xfce: bool,
+    owned_portal: bool,
     pending: Vec<(u32, &'static str)>,
     enabled: bool,
     terminate_sent: bool,
@@ -141,21 +215,27 @@ impl Service {
         self.terminate_sent = false;
         self.retry_count = 0;
         if enabled {
-            if !(self.owned_fdo && self.owned_xfce) {
+            if !self.owned_portal {
+                READY.store(false, Ordering::Release);
+            }
+            if !(self.owned_fdo && self.owned_xfce && self.owned_portal) {
                 self.request_names()?;
             }
         } else {
             self.release_names()?;
+            self.cancel_portal_pending();
             self.owned_fdo = false;
             self.owned_xfce = false;
+            self.owned_portal = false;
             self.pending.clear();
+            READY.store(false, Ordering::Release);
         }
         Ok(())
     }
 
     fn tick(&mut self) -> Result<(), Box<dyn Error>> {
         if self.enabled
-            && !(self.owned_fdo && self.owned_xfce)
+            && !(self.owned_fdo && self.owned_xfce && self.owned_portal)
             && let Some(at) = self.retry_at
             && Instant::now() >= at
         {
@@ -169,10 +249,11 @@ impl Service {
     }
 
     fn request_names(&mut self) -> Result<(), Box<dyn Error>> {
-        for name in [FDO_NAME, XFCE_NAME] {
+        for name in [FDO_NAME, XFCE_NAME, PORTAL_NAME] {
             let already_owned = match name {
                 FDO_NAME => self.owned_fdo,
-                _ => self.owned_xfce,
+                XFCE_NAME => self.owned_xfce,
+                _ => self.owned_portal,
             };
             if already_owned || self.pending.iter().any(|(_, pending)| *pending == name) {
                 continue;
@@ -195,7 +276,7 @@ impl Service {
     }
 
     fn release_names(&mut self) -> Result<(), Box<dyn Error>> {
-        for name in [FDO_NAME, XFCE_NAME] {
+        for name in [FDO_NAME, XFCE_NAME, PORTAL_NAME] {
             let mut writer = Writer::new();
             writer.write_string(name);
             let fields = Fields {
@@ -260,6 +341,19 @@ impl Service {
         let interface = message.fields.interface.as_deref().unwrap_or("");
         let member = message.fields.member.as_deref().unwrap_or("");
         let signature = message.fields.signature.as_deref().unwrap_or("");
+        if interface == "org.freedesktop.DBus.Properties" {
+            return self.handle_properties(message, member);
+        }
+        if interface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" {
+            let xml = portal_introspection_xml();
+            return self.send_return_with_body(message, Some("s"), string_body(&xml));
+        }
+        if interface == PORTAL_REQUEST_INTERFACE && member == "Close" {
+            return self.handle_request_close(message);
+        }
+        if interface == PORTAL_FILE_CHOOSER_INTERFACE {
+            return self.handle_portal_file_chooser(message, member);
+        }
         match build_request(interface, member, signature, &message.body) {
             Ok(Some(request)) => {
                 if let Ok(mut guard) = self.requests.lock() {
@@ -289,6 +383,10 @@ impl Service {
             match name {
                 FDO_NAME => self.owned_fdo = true,
                 XFCE_NAME => self.owned_xfce = true,
+                PORTAL_NAME => {
+                    self.owned_portal = true;
+                    READY.store(true, Ordering::Release);
+                }
                 _ => {}
             }
         } else if result == 3 && self.enabled {
@@ -304,6 +402,15 @@ impl Service {
     }
 
     fn send_return(&mut self, call: &Message) -> Result<(), Box<dyn Error>> {
+        self.send_return_with_body(call, None, Vec::new())
+    }
+
+    fn send_return_with_body(
+        &mut self,
+        call: &Message,
+        signature: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<(), Box<dyn Error>> {
         if call.flags & FLAG_NO_REPLY_EXPECTED != 0 {
             return Ok(());
         }
@@ -313,9 +420,10 @@ impl Service {
         let fields = Fields {
             reply_serial: Some(call.serial),
             destination: Some(sender),
+            signature: signature.map(str::to_string),
             ..Fields::default()
         };
-        self.send(METHOD_RETURN, 0, fields, Vec::new())?;
+        self.send(METHOD_RETURN, 0, fields, body)?;
         Ok(())
     }
 
@@ -342,6 +450,184 @@ impl Service {
         };
         self.send(ERROR, 0, fields, writer.buf)?;
         Ok(())
+    }
+
+    fn cancel_portal_pending(&mut self) {
+        let pending = std::mem::take(&mut self.portal_pending);
+        for call in pending {
+            let _ = self.send_picker_reply(&call, 1, Vec::new());
+            if let Ok(mut guard) = self.portal_cancels.lock() {
+                guard.push(call.handle);
+            }
+        }
+    }
+
+    fn finish_picker(&mut self, result: PickerResult) -> Result<(), Box<dyn Error>> {
+        let Some(position) = self
+            .portal_pending
+            .iter()
+            .position(|pending| pending.handle == result.id)
+        else {
+            return Ok(());
+        };
+        let call = self.portal_pending.remove(position);
+        self.send_picker_reply(&call, result.response, result.uris)?;
+        Ok(())
+    }
+
+    fn send_picker_reply(
+        &mut self,
+        call: &PortalPending,
+        response: u32,
+        uris: Vec<String>,
+    ) -> Result<(), Box<dyn Error>> {
+        let body = picker_reply_body(response, &uris);
+        let fields = Fields {
+            reply_serial: Some(call.serial),
+            destination: Some(call.sender.clone()),
+            signature: Some("ua{sv}".into()),
+            ..Fields::default()
+        };
+        self.send(METHOD_RETURN, 0, fields, body)?;
+        Ok(())
+    }
+
+    fn handle_portal_file_chooser(
+        &mut self,
+        message: &Message,
+        member: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let kind = match member {
+            "OpenFile" => PickerKind::OpenFile,
+            "SaveFile" => PickerKind::SaveFile,
+            "SaveFiles" => PickerKind::SaveFiles,
+            _ => {
+                self.send_error(
+                    message,
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    &format!("método de portal no soportado: {member}"),
+                )?;
+                return Ok(());
+            }
+        };
+        match decode_portal_call(&message.body) {
+            Ok((handle, _app_id, _parent_window, title, options)) => {
+                let request = PickerRequest {
+                    id: handle.clone(),
+                    kind,
+                    title,
+                    accept_label: options.accept_label,
+                    multiple: options.multiple,
+                    directory: options.directory,
+                    current_folder: options.current_folder,
+                    current_name: options.current_name,
+                    files: options.files,
+                };
+                if let Some(sender) = message.fields.sender.clone() {
+                    self.portal_pending.push(PortalPending {
+                        serial: message.serial,
+                        sender,
+                        handle,
+                    });
+                    if let Ok(mut guard) = self.portal_requests.lock() {
+                        guard.push(request);
+                    }
+                }
+            }
+            Err(error) => {
+                self.send_error(message, "org.freedesktop.DBus.Error.InvalidArgs", &error)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_request_close(&mut self, message: &Message) -> Result<(), Box<dyn Error>> {
+        let path = message.fields.path.clone().unwrap_or_default();
+        let canceled = self
+            .portal_pending
+            .iter()
+            .position(|pending| pending.handle == path)
+            .map(|position| self.portal_pending.remove(position));
+        self.send_return(message)?;
+        if let Some(call) = canceled {
+            self.send_picker_reply(&call, 1, Vec::new())?;
+            if let Ok(mut guard) = self.portal_cancels.lock() {
+                guard.push(call.handle);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_properties(&mut self, message: &Message, member: &str) -> Result<(), Box<dyn Error>> {
+        let mut reader = Reader::new(&message.body);
+        match member {
+            "Get" => {
+                let interface = match reader.read_string() {
+                    Ok(interface) => interface,
+                    Err(error) => {
+                        self.send_error(
+                            message,
+                            "org.freedesktop.DBus.Error.InvalidArgs",
+                            &error.to_string(),
+                        )?;
+                        return Ok(());
+                    }
+                };
+                let property = match reader.read_string() {
+                    Ok(property) => property,
+                    Err(error) => {
+                        self.send_error(
+                            message,
+                            "org.freedesktop.DBus.Error.InvalidArgs",
+                            &error.to_string(),
+                        )?;
+                        return Ok(());
+                    }
+                };
+                if interface == PORTAL_REQUEST_INTERFACE && property == "version" {
+                    let mut writer = Writer::new();
+                    writer.write_signature("u");
+                    writer.write_u32(2);
+                    self.send_return_with_body(message, Some("v"), writer.buf)?;
+                } else {
+                    self.send_error(
+                        message,
+                        "org.freedesktop.DBus.Error.UnknownProperty",
+                        &format!("propiedad no encontrada: {interface}.{property}"),
+                    )?;
+                }
+                Ok(())
+            }
+            "GetAll" => {
+                let interface = match reader.read_string() {
+                    Ok(interface) => interface,
+                    Err(error) => {
+                        self.send_error(
+                            message,
+                            "org.freedesktop.DBus.Error.InvalidArgs",
+                            &error.to_string(),
+                        )?;
+                        return Ok(());
+                    }
+                };
+                let mut writer = Writer::new();
+                if interface == PORTAL_REQUEST_INTERFACE {
+                    write_vardict_u32(&mut writer, "version", 2);
+                } else {
+                    write_empty_vardict(&mut writer);
+                }
+                self.send_return_with_body(message, Some("a{sv}"), writer.buf)?;
+                Ok(())
+            }
+            _ => {
+                self.send_error(
+                    message,
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    &format!("método de propiedades no soportado: {member}"),
+                )?;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -429,6 +715,247 @@ fn arg_strings(args: &[Value], index: usize) -> Result<&[String], String> {
 
 fn decode_u32_body(body: &[u8]) -> Result<u32, Box<dyn Error>> {
     Reader::new(body).read_u32()
+}
+
+#[derive(Debug, Default)]
+struct PortalOptions {
+    accept_label: Option<String>,
+    multiple: bool,
+    directory: bool,
+    current_folder: Option<PathBuf>,
+    current_name: Option<String>,
+    files: Vec<String>,
+}
+
+fn string_body(text: &str) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_string(text);
+    writer.buf
+}
+
+fn portal_introspection_xml() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<node>
+  <interface name="org.freedesktop.impl.portal.FileChooser">
+    <method name="OpenFile">
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="s" name="title" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+    <method name="SaveFile">
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="s" name="title" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+    <method name="SaveFiles">
+      <arg type="o" name="handle" direction="in"/>
+      <arg type="s" name="app_id" direction="in"/>
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="s" name="title" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="u" name="response" direction="out"/>
+      <arg type="a{sv}" name="results" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.impl.portal.Request">
+    <method name="Close"/>
+    <property name="version" type="u" access="read"/>
+  </interface>
+</node>
+"#
+    .to_string()
+}
+
+fn decode_portal_call(
+    body: &[u8],
+) -> Result<(String, String, String, String, PortalOptions), String> {
+    let mut reader = Reader::new(body);
+    let handle = reader.read_string().map_err(|error| error.to_string())?;
+    let app_id = reader.read_string().map_err(|error| error.to_string())?;
+    let parent_window = reader.read_string().map_err(|error| error.to_string())?;
+    let title = reader.read_string().map_err(|error| error.to_string())?;
+    let options = read_portal_options(&mut reader)?;
+    Ok((handle, app_id, parent_window, title, options))
+}
+
+fn read_portal_options(reader: &mut Reader) -> Result<PortalOptions, String> {
+    reader.align(4);
+    let len = reader.read_u32().map_err(|error| error.to_string())? as usize;
+    let end = reader
+        .pos
+        .checked_add(len)
+        .ok_or_else(|| "opciones D-Bus demasiado grandes".to_string())?;
+    if end > reader.buf.len() {
+        return Err("opciones D-Bus truncadas".into());
+    }
+    let mut options = PortalOptions::default();
+    while reader.pos < end {
+        reader.align(8);
+        if reader.pos >= end {
+            break;
+        }
+        let key = reader.read_string().map_err(|error| error.to_string())?;
+        let signature = reader.read_signature().map_err(|error| error.to_string())?;
+        let (_, tail) = split_one_type(&signature)?;
+        if !tail.is_empty() {
+            return Err(format!("firma de opción D-Bus no soportada: {signature}"));
+        }
+        match (key.as_str(), signature.as_str()) {
+            ("accept_label", "s") => {
+                options.accept_label =
+                    Some(reader.read_string().map_err(|error| error.to_string())?);
+            }
+            ("multiple", "b") => {
+                options.multiple = reader.read_u32().map_err(|error| error.to_string())? != 0;
+            }
+            ("directory", "b") => {
+                options.directory = reader.read_u32().map_err(|error| error.to_string())? != 0;
+            }
+            ("current_folder", "ay") => {
+                let bytes = reader
+                    .read_byte_array()
+                    .map_err(|error| error.to_string())?;
+                options.current_folder = Some(bytes_to_path(bytes));
+            }
+            ("current_name", "s") => {
+                options.current_name =
+                    Some(reader.read_string().map_err(|error| error.to_string())?);
+            }
+            ("current_file", "ay") => {
+                let bytes = reader
+                    .read_byte_array()
+                    .map_err(|error| error.to_string())?;
+                let path = bytes_to_path(bytes);
+                if options.current_folder.is_none() {
+                    options.current_folder = path.parent().map(|parent| parent.to_path_buf());
+                }
+                if options.current_name.is_none() {
+                    options.current_name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string);
+                }
+            }
+            ("files", "aay") => {
+                let files = reader
+                    .read_byte_arrays()
+                    .map_err(|error| error.to_string())?;
+                options.files = files.into_iter().map(bytes_to_string).collect();
+            }
+            _ => reader.skip_type(&signature)?,
+        }
+    }
+    reader.pos = end;
+    Ok(options)
+}
+
+fn bytes_to_path(mut bytes: Vec<u8>) -> PathBuf {
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+fn bytes_to_string(mut bytes: Vec<u8>) -> String {
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn one_type_len(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.is_empty() {
+        return Err("firma D-Bus vacía".into());
+    }
+    match bytes[0] {
+        b'a' => Ok(1 + one_type_len(&bytes[1..])?),
+        b'(' | b'{' => {
+            let open = bytes[0];
+            let close = if open == b'(' { b')' } else { b'}' };
+            let mut depth = 0usize;
+            for (index, &byte) in bytes.iter().enumerate() {
+                if byte == open {
+                    depth += 1;
+                } else if byte == close {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Ok(index + 1);
+                    }
+                }
+            }
+            Err("firma D-Bus sin cierre".into())
+        }
+        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b's' | b'o' | b'g'
+        | b'h' | b'v' => Ok(1),
+        other => Err(format!("tipo D-Bus no soportado: {}", other as char)),
+    }
+}
+
+fn split_one_type(signature: &str) -> Result<(&str, &str), String> {
+    let len = one_type_len(signature.as_bytes())?;
+    Ok((&signature[..len], &signature[len..]))
+}
+
+fn write_string_array(writer: &mut Writer, values: &[String]) {
+    let mut data = Writer::new();
+    for value in values {
+        data.write_string(value);
+    }
+    writer.align(4);
+    writer.write_u32(data.buf.len() as u32);
+    writer.buf.extend_from_slice(&data.buf);
+}
+
+fn write_empty_vardict(writer: &mut Writer) {
+    writer.align(4);
+    writer.write_u32(0);
+}
+
+fn write_vardict_u32(writer: &mut Writer, key: &str, value: u32) {
+    writer.align(4);
+    let length_pos = writer.buf.len();
+    writer.buf.extend_from_slice(&0u32.to_le_bytes());
+    let data_start = writer.buf.len();
+    writer.align(8);
+    writer.write_string(key);
+    writer.write_signature("u");
+    writer.align(4);
+    writer.write_u32(value);
+    let len = (writer.buf.len() - data_start) as u32;
+    writer.buf[length_pos..length_pos + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+fn write_vardict_uris(writer: &mut Writer, uris: &[String]) {
+    writer.align(4);
+    let length_pos = writer.buf.len();
+    writer.buf.extend_from_slice(&0u32.to_le_bytes());
+    let data_start = writer.buf.len();
+    writer.align(8);
+    writer.write_string("uris");
+    writer.write_signature("as");
+    writer.align(4);
+    write_string_array(writer, uris);
+    let len = (writer.buf.len() - data_start) as u32;
+    writer.buf[length_pos..length_pos + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+fn picker_reply_body(response: u32, uris: &[String]) -> Vec<u8> {
+    let mut writer = Writer::new();
+    writer.write_u32(response);
+    if response == 0 {
+        write_vardict_uris(&mut writer, uris);
+    } else {
+        write_empty_vardict(&mut writer);
+    }
+    writer.buf
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -721,6 +1248,128 @@ impl<'a> Reader<'a> {
         }
         self.pos = end;
         Ok(values)
+    }
+
+    fn read_byte_array(&mut self) -> Result<Vec<u8>, Box<dyn Error>> {
+        self.align(4);
+        let len = self.read_u32()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or("lista de bytes D-Bus demasiado grande")?;
+        let bytes = self
+            .buf
+            .get(self.pos..end)
+            .ok_or("lista de bytes D-Bus truncada")?
+            .to_vec();
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn read_byte_arrays(&mut self) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
+        self.align(4);
+        let len = self.read_u32()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or("lista D-Bus demasiado grande")?;
+        if end > self.buf.len() {
+            return Err("lista D-Bus truncada".into());
+        }
+        let mut values = Vec::new();
+        while self.pos < end {
+            self.align(4);
+            if self.pos >= end {
+                break;
+            }
+            values.push(self.read_byte_array()?);
+        }
+        self.pos = end;
+        Ok(values)
+    }
+
+    fn skip_type(&mut self, signature: &str) -> Result<(), String> {
+        let (first, rest) = split_one_type(signature)?;
+        if !rest.is_empty() {
+            return Err(format!("firma D-Bus no soportada: {signature}"));
+        }
+        self.skip_one_type(first)
+    }
+
+    fn skip_one_type(&mut self, ty: &str) -> Result<(), String> {
+        let bytes = ty.as_bytes();
+        if bytes.is_empty() {
+            return Err("firma D-Bus vacía".into());
+        }
+        match bytes[0] {
+            b'y' => {
+                self.ensure(1)?;
+                self.pos += 1;
+            }
+            b'n' | b'q' => {
+                self.align(2);
+                self.ensure(2)?;
+                self.pos += 2;
+            }
+            b'b' | b'i' | b'u' | b'h' => {
+                self.read_u32().map_err(|error| error.to_string())?;
+            }
+            b'x' | b't' | b'd' => {
+                self.align(8);
+                self.ensure(8)?;
+                self.pos += 8;
+            }
+            b's' | b'o' => {
+                self.read_string().map_err(|error| error.to_string())?;
+            }
+            b'g' => {
+                self.read_signature().map_err(|error| error.to_string())?;
+            }
+            b'v' => {
+                let signature = self.read_signature().map_err(|error| error.to_string())?;
+                self.skip_type(&signature)?;
+            }
+            b'a' => {
+                let element = &ty[1..];
+                self.align(4);
+                let len = self.read_u32().map_err(|error| error.to_string())? as usize;
+                let end = self
+                    .pos
+                    .checked_add(len)
+                    .ok_or_else(|| "lista D-Bus demasiado grande".to_string())?;
+                if end > self.buf.len() {
+                    return Err("lista D-Bus truncada".into());
+                }
+                while self.pos < end {
+                    self.skip_one_type(element)?;
+                }
+                self.pos = end;
+            }
+            b'(' | b'{' => {
+                let inner = &ty[1..ty.len() - 1];
+                self.align(8);
+                let mut rest = inner;
+                while !rest.is_empty() {
+                    let (first, tail) = split_one_type(rest)?;
+                    self.skip_one_type(first)?;
+                    rest = tail;
+                }
+            }
+            other => return Err(format!("tipo D-Bus no soportado: {}", other as char)),
+        }
+        Ok(())
+    }
+
+    fn ensure(&self, len: usize) -> Result<(), String> {
+        if self
+            .pos
+            .checked_add(len)
+            .is_some_and(|end| end <= self.buf.len())
+        {
+            Ok(())
+        } else {
+            Err("mensaje D-Bus truncado".into())
+        }
     }
 }
 
@@ -1020,5 +1669,69 @@ mod tests {
         );
         assert_eq!(uri_to_path("https://example.com/a"), None);
         assert_eq!(uri_to_path("file://remoto/tmp/a"), None);
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        let hex = hex.trim();
+        assert!(hex.len().is_multiple_of(2));
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn decodes_portal_open_file_call_and_skips_filters() {
+        let body = hex_bytes(
+            "320000002f6f72672f667265656465736b746f702f706f7274616c2f6465736b746f702f726571756573742f315f34322f746f6b656e00001b0000006f72672e6c6f63616c73656e642e6c6f63616c73656e645f617070000000000000000000090000004f70656e2046696c65000000eb000000000000000c0000006163636570745f6c6162656c00017300040000004f70656e00000000080000006d756c7469706c65000162000100000000000000090000006469726563746f727900016200000000000000000e00000063757272656e745f666f6c6465720002617900000b0000002f686f6d652f7370696e00000c00000063757272656e745f6e616d650001730005000000612e7478740000000700000066696c746572730009612873612875732929000033000000000000000400000054657874000000002300000000000000050000002a2e747874000000010000000a000000746578742f706c61696e00",
+        );
+        let (handle, app_id, parent, title, options) = decode_portal_call(&body).unwrap();
+        assert_eq!(handle, "/org/freedesktop/portal/desktop/request/1_42/token");
+        assert_eq!(app_id, "org.localsend.localsend_app");
+        assert_eq!(parent, "");
+        assert_eq!(title, "Open File");
+        assert_eq!(options.accept_label.as_deref(), Some("Open"));
+        assert!(options.multiple);
+        assert!(!options.directory);
+        assert_eq!(options.current_folder, Some(PathBuf::from("/home/spin")));
+        assert_eq!(options.current_name.as_deref(), Some("a.txt"));
+        assert!(options.files.is_empty());
+    }
+
+    #[test]
+    fn decodes_portal_save_file_call_with_files() {
+        let body = hex_bytes(
+            "310000002f6f72672f667265656465736b746f702f706f7274616c2f6465736b746f702f726571756573742f315f34332f746f6b32000000140000006f72672e6368726f6d69756d2e54686f7269756d00000000070000007831313a3132330009000000536176652046696c65000000b4000000000000000c0000006163636570745f6c6162656c000173000700000047756172646172000e00000063757272656e745f666f6c646572000261790000150000002f686f6d652f7370696e2f44657363617267617300000000000000000c00000063757272656e745f6e616d650001730011000000696e666f726d652066696e616c2e706466000000000000000500000066696c65730003616179000018000000080000006f6e652e7478740008000000646f732e74787400",
+        );
+        let (handle, app_id, parent, title, options) = decode_portal_call(&body).unwrap();
+        assert_eq!(handle, "/org/freedesktop/portal/desktop/request/1_43/tok2");
+        assert_eq!(app_id, "org.chromium.Thorium");
+        assert_eq!(parent, "x11:123");
+        assert_eq!(title, "Save File");
+        assert_eq!(options.accept_label.as_deref(), Some("Guardar"));
+        assert_eq!(
+            options.current_folder,
+            Some(PathBuf::from("/home/spin/Descargas"))
+        );
+        assert_eq!(options.current_name.as_deref(), Some("informe final.pdf"));
+        assert_eq!(
+            options.files,
+            vec!["one.txt".to_string(), "dos.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn encodes_portal_picker_reply_like_jeepney() {
+        let body = picker_reply_body(
+            0,
+            &["file:///tmp/a b".to_string(), "file:///tmp/c".to_string()],
+        );
+        assert_eq!(
+            body,
+            hex_bytes(
+                "000000003a00000004000000757269730002617300000000260000000f00000066696c653a2f2f2f746d702f612062000d00000066696c653a2f2f2f746d702f6300"
+            )
+        );
+        assert_eq!(picker_reply_body(1, &[]), hex_bytes("0100000000000000"));
     }
 }

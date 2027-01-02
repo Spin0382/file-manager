@@ -90,6 +90,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xvfb xauth x11-utils xdotool xclip imagemagick python3-pil \
             dbus dbus-bin dbus-daemon xdg-utils xfce4-settings \
+            python3-gi gir1.2-gtk-3.0 \
             libx11-6 libx11-xcb1 libxcb1 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0 \
             libxtst6 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri libegl1 libgbm1 \
             libfontconfig1 libfreetype6
