@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -33,6 +34,7 @@ class XTest:
     def __init__(self):
         self.x11 = ctypes.CDLL("libX11.so.6")
         self.xtst = ctypes.CDLL("libXtst.so.6")
+        self.x11.XInitThreads()
         self.x11.XOpenDisplay.restype = ctypes.c_void_p
         self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         self.x11.XStringToKeysym.restype = ctypes.c_ulong
@@ -111,6 +113,235 @@ class XTest:
             time.sleep(hold_after)
         self.button(1, False)
         time.sleep(0.08)
+
+
+class XdndTarget:
+    """Minimal XDND drop target used to verify outbound file drags."""
+
+    def __init__(self, x, y, width=200, height=200):
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.received = None
+        self.error = None
+        self.ready = threading.Event()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        if not self.ready.wait(5):
+            raise RuntimeError("XDND target did not become ready")
+        time.sleep(0.25)
+
+    def wait(self, timeout=6.0):
+        if not self.done.wait(timeout):
+            raise AssertionError(f"XDND target timed out: {self.error}")
+        if self.error:
+            raise AssertionError(self.error)
+        return self.received
+
+    def close(self):
+        self.thread.join(timeout=2)
+
+    def _run(self):
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XInitThreads()
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+        x11.XCreateSimpleWindow.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        x11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        x11.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        x11.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        x11.XPending.argtypes = [ctypes.c_void_p]
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        x11.XConvertSelection.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_long,
+            ctypes.c_long,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        display = None
+        window = None
+        try:
+            display = x11.XOpenDisplay(None)
+            if not display:
+                raise RuntimeError("XDND target cannot open display")
+            root = x11.XDefaultRootWindow(display)
+            window = x11.XCreateSimpleWindow(
+                display, root, self.x, self.y, self.width, self.height, 0, 0, 0xFFFFFF
+            )
+            x11.XSelectInput(display, window, (1 << 22) | (1 << 17))
+            atom_atom = x11.XInternAtom(display, b"ATOM", 0)
+            xdnd_aware = x11.XInternAtom(display, b"XdndAware", 0)
+            xdnd_enter = x11.XInternAtom(display, b"XdndEnter", 0)
+            xdnd_position = x11.XInternAtom(display, b"XdndPosition", 0)
+            xdnd_status = x11.XInternAtom(display, b"XdndStatus", 0)
+            xdnd_drop = x11.XInternAtom(display, b"XdndDrop", 0)
+            xdnd_finished = x11.XInternAtom(display, b"XdndFinished", 0)
+            xdnd_selection = x11.XInternAtom(display, b"XdndSelection", 0)
+            xdnd_action_copy = x11.XInternAtom(display, b"XdndActionCopy", 0)
+            text_uri_list = x11.XInternAtom(display, b"text/uri-list", 0)
+            prop = x11.XInternAtom(display, b"XDND_TEST_DATA", 0)
+            version = ctypes.c_ulong(5)
+            x11.XChangeProperty(
+                display,
+                window,
+                xdnd_aware,
+                atom_atom,
+                32,
+                0,
+                ctypes.byref(version),
+                1,
+            )
+            x11.XMapWindow(display, window)
+            x11.XRaiseWindow(display, window)
+            x11.XSync(display, 0)
+            self.ready.set()
+            deadline = time.time() + 20.0
+            drop_source = None
+            while time.time() < deadline:
+                while x11.XPending(display):
+                    event = (ctypes.c_long * 24)()
+                    x11.XNextEvent(display, ctypes.byref(event))
+                    event_type = event[0] & 0xFF
+                    if event_type == 33:
+                        message_type = event[5] & 0xFFFFFFFF
+                        data = [event[7 + i] & 0xFFFFFFFF for i in range(5)]
+                        source = data[0]
+                        if message_type == xdnd_enter:
+                            continue
+                        if message_type == xdnd_position:
+                            reply = (ctypes.c_long * 24)()
+                            reply[0] = 33
+                            reply[4] = source
+                            reply[5] = xdnd_status
+                            reply[6] = 32
+                            reply[7] = window
+                            reply[8] = 1
+                            reply[9] = 0
+                            reply[10] = 0
+                            reply[11] = xdnd_action_copy
+                            x11.XSendEvent(display, source, 0, 0, ctypes.byref(reply))
+                            x11.XFlush(display)
+                        elif message_type == xdnd_drop:
+                            drop_source = source
+                            x11.XConvertSelection(
+                                display, xdnd_selection, text_uri_list, prop, window, 0
+                            )
+                            x11.XFlush(display)
+                    elif event_type == 31:
+                        if drop_source is None:
+                            continue
+                        actual_type = ctypes.c_ulong()
+                        actual_format = ctypes.c_int()
+                        nitems = ctypes.c_ulong()
+                        bytes_after = ctypes.c_ulong()
+                        prop_ptr = ctypes.c_void_p()
+                        status = x11.XGetWindowProperty(
+                            display,
+                            window,
+                            prop,
+                            0,
+                            4096,
+                            0,
+                            0,
+                            ctypes.byref(actual_type),
+                            ctypes.byref(actual_format),
+                            ctypes.byref(nitems),
+                            ctypes.byref(bytes_after),
+                            ctypes.byref(prop_ptr),
+                        )
+                        raw = b""
+                        if status == 0 and prop_ptr.value:
+                            size = nitems.value * (actual_format.value // 8)
+                            raw = ctypes.string_at(prop_ptr, size)
+                            x11.XFree(prop_ptr)
+                        text = raw.decode("utf-8", errors="replace").strip("\x00")
+                        self.received = [
+                            line for line in text.splitlines() if line and not line.startswith("#")
+                        ]
+                        reply = (ctypes.c_long * 24)()
+                        reply[0] = 33
+                        reply[4] = drop_source
+                        reply[5] = xdnd_finished
+                        reply[6] = 32
+                        reply[7] = window
+                        reply[8] = 1
+                        reply[9] = xdnd_action_copy
+                        reply[10] = 0
+                        reply[11] = 0
+                        x11.XSendEvent(display, drop_source, 0, 0, ctypes.byref(reply))
+                        x11.XFlush(display)
+                        self.done.set()
+                        return
+                time.sleep(0.01)
+            if not self.done.is_set():
+                self.error = "XDND target did not receive a drop"
+                self.done.set()
+        except Exception as error:
+            self.error = f"XDND target failed: {error}"
+            self.done.set()
+        finally:
+            if window and display:
+                x11.XDestroyWindow(display, window)
+            if display:
+                x11.XCloseDisplay(display)
 
 
 def run(cmd, **kwargs):
@@ -650,6 +881,50 @@ def main():
         time.sleep(0.2)
         copy_path_and_check("/", "held backspace keeps going up to root")
         print("quick search backspace-up OK")
+
+        # Dragging a file out of the window offers text/uri-list to an external XDND target.
+        arrastre = home / "Arrastre"
+        arrastre.mkdir()
+        drag_file = arrastre / "informe final.txt"
+        drag_file.write_text("hola\n")
+        key("ctrl+l")
+        time.sleep(0.3)
+        type_text(str(arrastre))
+        time.sleep(0.3)
+        key("Return")
+        time.sleep(0.6)
+        copy_path_and_check(str(arrastre), "navigate to drag test folder")
+        key("ctrl+shift+1")
+        time.sleep(0.6)
+        viewport_w = ww - SIDEBAR_W - SCROLLBAR_GUTTER
+        cols = max(1, int(viewport_w // CELL_W))
+        cell_w = viewport_w / cols
+        list_top = wy + TITLEBAR_H + ADDRESSBAR_H
+        drag_start = (wx + SIDEBAR_W + cell_w * 0.5, list_top + 70)
+        target = XdndTarget(1000, 300, 200, 200)
+        target.start()
+        try:
+            target_center = (target.x + target.width / 2, target.y + target.height / 2)
+            xtest.drag(
+                [
+                    drag_start,
+                    (drag_start[0] + 80, drag_start[1] + 10),
+                    target_center,
+                ],
+                hold_after=0.8,
+                step_delay=0.05,
+            )
+            received = target.wait(6.0)
+        finally:
+            target.close()
+        expected_uri = drag_file.as_uri()
+        if expected_uri not in received:
+            raise AssertionError(
+                f"external drag did not deliver {expected_uri!r}: got {received!r}"
+            )
+        if not drag_file.exists():
+            raise AssertionError("external drag removed the source file")
+        print("external drag OK")
 
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")

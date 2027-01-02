@@ -18,6 +18,7 @@ mod thumbs;
 mod uca;
 mod ui;
 mod watch;
+mod xdnd;
 mod zoom;
 
 use gpui::App;

@@ -229,15 +229,35 @@ impl Render for TabDragPreviewView {
     }
 }
 
+fn x11_window_id(window: &Window) -> Option<u32> {
+    let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        raw_window_handle::RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        _ => None,
+    }
+}
+
 fn attach_drag_source(el: Stateful<Div>, entry: &Entry, cx: &AppCx) -> Stateful<Div> {
     let drag = FileDrag::new(entry.path.clone(), cx.app.clone());
-    el.on_drag(drag, |drag: &FileDrag, offset, _window, cx| {
-        let (info, palette) = match drag.app.upgrade() {
+    el.on_drag(drag, |drag: &FileDrag, offset, window, cx| {
+        let (info, palette, paths) = match drag.app.upgrade() {
             Some(entity) => entity.read_with(&*cx, |app, _| {
-                (Some(app.drag_preview_info(&drag.pressed)), app.palette)
+                (
+                    Some(app.drag_preview_info(&drag.pressed)),
+                    app.palette,
+                    app.drag_paths(&drag.pressed),
+                )
             }),
-            None => (None, Palette::for_mode(ThemeMode::Light)),
+            None => (
+                None,
+                Palette::for_mode(ThemeMode::Light),
+                vec![drag.pressed.clone()],
+            ),
         };
+        if let Some(window_id) = x11_window_id(window) {
+            crate::xdnd::start_drag(window_id, paths);
+        }
         cx.new(|_| DragPreviewView {
             info,
             offset,
@@ -250,6 +270,9 @@ fn attach_drop_target(el: Stateful<Div>, p: Palette, target: DropTarget) -> Stat
     let target_pred = target.clone();
     let target_drop = target;
     el.can_drop(move |value, window, cx| {
+        if crate::xdnd::external_drag_active() {
+            return false;
+        }
         let Some(drag) = value.downcast_ref::<FileDrag>() else {
             return false;
         };
@@ -274,6 +297,9 @@ fn attach_drop_target(el: Stateful<Div>, p: Palette, target: DropTarget) -> Stat
             .border_color(rgb(p.accent))
     })
     .on_drop(move |drag: &FileDrag, window, cx| {
+        if crate::xdnd::external_drag_active() {
+            return;
+        }
         let target = target_drop.clone();
         let _ = drag
             .app
