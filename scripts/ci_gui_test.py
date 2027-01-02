@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Headless GUI regression test for the file manager, meant to run in CI under Xvfb."""
 import ctypes
+import json
 import os
 import shutil
 import signal
@@ -433,6 +434,136 @@ class GtkDropTarget:
                 self.proc.kill()
         shutil.rmtree(self.dir, ignore_errors=True)
 
+
+
+PORTAL_CALL_SCRIPT = r"""
+import json
+import sys
+import gi
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+result_path, method, handle, app_id, title, current_folder, current_name, mode = sys.argv[1:9]
+options = {}
+if mode == "open-multi":
+    options["multiple"] = GLib.Variant("b", True)
+if mode == "open-dir":
+    options["directory"] = GLib.Variant("b", True)
+if method == "OpenFile":
+    options["accept_label"] = GLib.Variant("s", "Abrir")
+if current_folder:
+    options["current_folder"] = GLib.Variant("ay", current_folder.encode("utf-8") + b"\0")
+if current_name:
+    options["current_name"] = GLib.Variant("s", current_name)
+if mode == "save-multi":
+    options["files"] = GLib.Variant("aay", [b"uno.txt\0", b"dos.txt\0"])
+try:
+    connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    params = GLib.Variant("(osssa{sv})", (handle, app_id, "", title, options))
+    reply = connection.call_sync(
+        "org.freedesktop.impl.portal.desktop.filemanager",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.impl.portal.FileChooser",
+        method,
+        params,
+        GLib.VariantType.new("(ua{sv})"),
+        Gio.DBusCallFlags.NONE,
+        20000,
+        None,
+    )
+    response, results = reply.unpack()
+    uris = results.get("uris", []) if isinstance(results, dict) else []
+    payload = {"response": int(response), "uris": list(uris)}
+except Exception as error:
+    payload = {"error": str(error)}
+with open(result_path, "w", encoding="utf-8") as output:
+    json.dump(payload, output)
+"""
+
+
+class PortalCall:
+    """Calls our xdg-desktop-portal FileChooser backend directly and collects its reply."""
+
+    def __init__(
+        self,
+        env,
+        method,
+        handle,
+        app_id,
+        title,
+        current_folder="",
+        current_name="",
+        mode="open",
+    ):
+        self.dir = tempfile.mkdtemp(prefix="fm-portal-")
+        self.result_path = Path(self.dir) / "result.json"
+        self.proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                PORTAL_CALL_SCRIPT,
+                str(self.result_path),
+                method,
+                handle,
+                app_id,
+                title,
+                current_folder,
+                current_name,
+                mode,
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def wait(self, timeout=15.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.result_path.exists():
+                try:
+                    data = json.loads(self.result_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    time.sleep(0.05)
+                    continue
+                if "error" in data:
+                    raise AssertionError(f"portal call failed: {data['error']}")
+                return data
+            if self.proc.poll() is not None:
+                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                raise AssertionError(f"portal helper exited without result: {stderr}")
+            time.sleep(0.05)
+        raise AssertionError("portal helper timed out")
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def find_window_named(name, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = run(["xdotool", "search", "--onlyvisible", "--name", name])
+        ids = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if ids:
+            return ids[-1]
+        time.sleep(0.2)
+    return None
+
+
+def wait_window_gone(name, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        result = run(["xdotool", "search", "--onlyvisible", "--name", name])
+        if not result.stdout.strip():
+            return True
+        time.sleep(0.15)
+    return False
 
 
 def focus_window(wid):
@@ -1035,9 +1166,28 @@ def main():
         helpers_rc = home / ".config/xfce4/helpers.rc"
         fdo_service = home / ".local/share/dbus-1/services/org.freedesktop.FileManager1.service"
         xfce_service = home / ".local/share/dbus-1/services/org.xfce.FileManager.service"
-        for path in (desktop_entry, xfce_helper, helpers_rc, fdo_service, xfce_service):
+        portal_service = (
+            home
+            / ".local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.filemanager.service"
+        )
+        portal_file = home / ".local/share/xdg-desktop-portal/portals/filemanager.portal"
+        portals_conf = home / ".config/xdg-desktop-portal/portals.conf"
+        for path in (
+            desktop_entry,
+            xfce_helper,
+            helpers_rc,
+            fdo_service,
+            xfce_service,
+            portal_service,
+            portal_file,
+            portals_conf,
+        ):
             if not path.exists():
                 raise AssertionError(f"default explorer did not create {path}")
+        if "org.freedesktop.impl.portal.FileChooser=filemanager;gtk;" not in portals_conf.read_text():
+            raise AssertionError(
+                f"portals.conf did not select filemanager: {portals_conf.read_text()!r}"
+            )
         if "FileManager=file-manager" not in helpers_rc.read_text():
             raise AssertionError("helpers.rc did not select file-manager")
         query = run(["xdg-mime", "query", "default", "inode/directory"], env=env)
@@ -1067,6 +1217,22 @@ def main():
             raise AssertionError(
                 f"FileManager1 not owned: {owner.stdout!r} {owner.stderr!r}"
             )
+        portal_owner = run(
+            [
+                "dbus-send",
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.freedesktop.impl.portal.desktop.filemanager",
+            ],
+            env=env,
+        )
+        if "boolean true" not in portal_owner.stdout:
+            raise AssertionError(
+                f"portal backend not owned: {portal_owner.stdout!r} {portal_owner.stderr!r}"
+            )
         dbus_folder = home / "DesdeDbus"
         dbus_folder.mkdir()
         show = run(
@@ -1091,6 +1257,149 @@ def main():
         focus_window(wid)
         copy_path_and_check(str(dbus_folder), "D-Bus ShowFolders")
         print("default explorer and D-Bus OK")
+
+        # Portal FileChooser backend: OpenFile picker, SaveFile picker, cancel and Request.Close.
+        portal_dir = home / "Portal"
+        portal_dir.mkdir()
+        portal_file_selected = portal_dir / "seleccion portal.txt"
+        portal_file_selected.write_text("contenido portal\n")
+        portal_calls = []
+        try:
+            open_title = "Portal Open File Test"
+            open_call = PortalCall(
+                env,
+                "OpenFile",
+                "/org/freedesktop/portal/desktop/request/1_100/portalopen",
+                "org.localsend.localsend_app",
+                open_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            portal_calls.append(open_call)
+            picker_wid = find_window_named(open_title)
+            if not picker_wid:
+                raise AssertionError("portal OpenFile picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("ctrl+a")
+            time.sleep(0.25)
+            key("Return")
+            open_result = open_call.wait()
+            if open_result["response"] != 0 or open_result["uris"] != [portal_file_selected.as_uri()]:
+                raise AssertionError(f"portal OpenFile result mismatch: {open_result!r}")
+            if not wait_window_gone(open_title):
+                raise AssertionError("portal OpenFile picker window did not close")
+            print("portal OpenFile picker OK")
+
+            save_title = "Portal Save File Test"
+            save_call = PortalCall(
+                env,
+                "SaveFile",
+                "/org/freedesktop/portal/desktop/request/1_101/portalsave",
+                "org.chromium.Thorium",
+                save_title,
+                str(portal_dir),
+                "guardado final.txt",
+                "save",
+            )
+            portal_calls.append(save_call)
+            picker_wid = find_window_named(save_title)
+            if not picker_wid:
+                raise AssertionError("portal SaveFile picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("Return")
+            save_result = save_call.wait()
+            expected_save = portal_dir / "guardado final.txt"
+            if save_result["response"] != 0 or save_result["uris"] != [expected_save.as_uri()]:
+                raise AssertionError(f"portal SaveFile result mismatch: {save_result!r}")
+            if not wait_window_gone(save_title):
+                raise AssertionError("portal SaveFile picker window did not close")
+            print("portal SaveFile picker OK")
+
+            cancel_title = "Portal Cancel Test"
+            cancel_call = PortalCall(
+                env,
+                "OpenFile",
+                "/org/freedesktop/portal/desktop/request/1_102/portalcancel",
+                "org.localsend.localsend_app",
+                cancel_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            portal_calls.append(cancel_call)
+            picker_wid = find_window_named(cancel_title)
+            if not picker_wid:
+                raise AssertionError("portal cancel picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("Escape")
+            cancel_result = cancel_call.wait()
+            if cancel_result["response"] != 1 or cancel_result["uris"]:
+                raise AssertionError(f"portal cancel result mismatch: {cancel_result!r}")
+            if not wait_window_gone(cancel_title):
+                raise AssertionError("portal cancel picker window did not close")
+            print("portal cancel picker OK")
+
+            close_title = "Portal Close Test"
+            close_handle = "/org/freedesktop/portal/desktop/request/1_103/portalclose"
+            close_call = PortalCall(
+                env,
+                "OpenFile",
+                close_handle,
+                "org.localsend.localsend_app",
+                close_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            portal_calls.append(close_call)
+            if not find_window_named(close_title):
+                raise AssertionError("portal close picker window did not appear")
+            close_reply = run(
+                [
+                    "dbus-send",
+                    "--session",
+                    "--print-reply",
+                    f"--dest=org.freedesktop.impl.portal.desktop.filemanager",
+                    close_handle,
+                    "org.freedesktop.impl.portal.Request.Close",
+                ],
+                env=env,
+                timeout=10,
+            )
+            if close_reply.returncode != 0:
+                raise AssertionError(
+                    f"portal Request.Close failed: {close_reply.stdout!r} {close_reply.stderr!r}"
+                )
+            close_result = close_call.wait()
+            if close_result["response"] != 1 or close_result["uris"]:
+                raise AssertionError(f"portal Request.Close result mismatch: {close_result!r}")
+            if not wait_window_gone(close_title):
+                raise AssertionError("portal Request.Close did not close the picker")
+            print("portal Request.Close OK")
+        finally:
+            for call in portal_calls:
+                call.close()
+
+        # xfce4-mime-helper --launch with a file:// URI opens that folder in the running app.
+        xfce_dir = home / "DesdeXfce"
+        xfce_dir.mkdir()
+        launch = run(
+            ["xfce4-mime-helper", "--launch", "FileManager", xfce_dir.as_uri()],
+            env=env,
+            timeout=10,
+        )
+        if launch.returncode != 0:
+            raise AssertionError(
+                f"xfce4-mime-helper launch failed: {launch.stdout!r} {launch.stderr!r}"
+            )
+        time.sleep(1.2)
+        focus_window(wid)
+        copy_path_and_check(str(xfce_dir), "xfce4-mime-helper file URI")
+        print("xfce4-mime-helper URI launch OK")
 
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")

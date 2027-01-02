@@ -7837,7 +7837,12 @@ impl FileManagerApp {
                             invalid = true;
                             break;
                         }
-                        targets.push(current_dir.join(name));
+                        let final_name = if current_dir.join(name).exists() {
+                            ops::unique_file_name(&current_dir, name, false)
+                        } else {
+                            name.to_string()
+                        };
+                        targets.push(current_dir.join(final_name));
                     }
                     if invalid {
                         error = Some("Nombre de archivo no válido.".into());

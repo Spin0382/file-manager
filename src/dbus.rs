@@ -813,6 +813,21 @@ fn read_portal_options(reader: &mut Reader) -> Result<PortalOptions, String> {
                 options.current_name =
                     Some(reader.read_string().map_err(|error| error.to_string())?);
             }
+            ("current_file", "ay") => {
+                let bytes = reader
+                    .read_byte_array()
+                    .map_err(|error| error.to_string())?;
+                let path = bytes_to_path(bytes);
+                if options.current_folder.is_none() {
+                    options.current_folder = path.parent().map(|parent| parent.to_path_buf());
+                }
+                if options.current_name.is_none() {
+                    options.current_name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string);
+                }
+            }
             ("files", "aay") => {
                 let files = reader
                     .read_byte_arrays()
