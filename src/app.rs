@@ -2727,8 +2727,9 @@ pub fn init_with_path_and_pending(
                     continue;
                 }
                 let cancels = portal_cancels.clone();
+                let weak_for_update = weak.clone();
                 let result = cx.update(move |cx| {
-                    weak.update(cx, |app, cx| {
+                    weak_for_update.update(cx, |app, cx| {
                         for path in paths {
                             app.open_in_new_tab(path, cx);
                         }
