@@ -18,6 +18,7 @@ const FLAG_NO_AUTO_START: u8 = 0x2;
 const NAME_FLAG_REPLACE_EXISTING: u32 = 0x2;
 const NAME_FLAG_DO_NOT_QUEUE: u32 = 0x4;
 const FDO_NAME: &str = "org.freedesktop.FileManager1";
+#[cfg(test)]
 const FDO_PATH: &str = "/org/freedesktop/FileManager1";
 const XFCE_NAME: &str = "org.xfce.FileManager";
 const XFCE_PATH: &str = "/org/xfce/FileManager";
@@ -213,7 +214,7 @@ impl Service {
     fn send_terminate(&mut self) -> Result<(), Box<dyn Error>> {
         let fields = Fields {
             destination: Some("org.xfce.Thunar".into()),
-            path: Some("/org/xfce/FileManager".into()),
+            path: Some(XFCE_PATH.into()),
             interface: Some("org.xfce.Thunar".into()),
             member: Some("Terminate".into()),
             ..Fields::default()
@@ -412,14 +413,14 @@ fn paths_from_uris(uris: &[String]) -> Vec<PathBuf> {
     uris.iter().filter_map(|uri| uri_to_path(uri)).collect()
 }
 
-fn arg_string<'a>(args: &'a [Value], index: usize) -> Result<&'a str, String> {
+fn arg_string(args: &[Value], index: usize) -> Result<&str, String> {
     match args.get(index) {
         Some(Value::String(value)) => Ok(value),
         _ => Err(format!("argumento {index} debe ser texto")),
     }
 }
 
-fn arg_strings<'a>(args: &'a [Value], index: usize) -> Result<&'a [String], String> {
+fn arg_strings(args: &[Value], index: usize) -> Result<&[String], String> {
     match args.get(index) {
         Some(Value::Strings(values)) => Ok(values),
         _ => Err(format!("argumento {index} debe ser lista de textos")),
@@ -427,8 +428,7 @@ fn arg_strings<'a>(args: &'a [Value], index: usize) -> Result<&'a [String], Stri
 }
 
 fn decode_u32_body(body: &[u8]) -> Result<u32, Box<dyn Error>> {
-    let mut reader = Reader::new(body);
-    Ok(reader.read_u32()?)
+    Reader::new(body).read_u32()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -456,7 +456,6 @@ struct Message {
 enum Value {
     String(String),
     Strings(Vec<String>),
-    U32(u32),
 }
 
 struct Writer {
@@ -469,7 +468,7 @@ impl Writer {
     }
 
     fn align(&mut self, step: usize) {
-        while self.buf.len() % step != 0 {
+        while !self.buf.len().is_multiple_of(step) {
             self.buf.push(0);
         }
     }
@@ -743,9 +742,6 @@ fn decode_body(signature: &str, body: &[u8]) -> Result<Vec<Value>, String> {
         match ch {
             's' => values.push(Value::String(
                 reader.read_string().map_err(|error| error.to_string())?,
-            )),
-            'u' => values.push(Value::U32(
-                reader.read_u32().map_err(|error| error.to_string())?,
             )),
             'a' => {
                 if chars.peek() != Some(&'s') {

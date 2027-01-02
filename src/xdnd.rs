@@ -256,10 +256,8 @@ fn process_event<C: Connection>(
                 *finished = true;
             }
         }
-        Event::SelectionRequest(event) => {
-            if event.selection == atoms.xdnd_selection {
-                send_selection(conn, atoms, paths, event)?;
-            }
+        Event::SelectionRequest(event) if event.selection == atoms.xdnd_selection => {
+            send_selection(conn, atoms, paths, event)?;
         }
         _ => {}
     }
