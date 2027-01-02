@@ -90,7 +90,7 @@ fn xdg_home(variable: &str, fallback: &str) -> PathBuf {
 
 pub fn desktop_entry(exe: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Explorador de archivos\nComment=Explorador de archivos al estilo de Windows 11\nExec={} %F\nIcon=system-file-manager\nTerminal=false\nCategories=Utility;FileManager;\nMimeType=inode/directory;\nStartupNotify=true\n",
+        "[Desktop Entry]\nType=Application\nName=Explorador de archivos\nComment=Explorador de archivos al estilo de Windows 11\nExec={} %U\nIcon=system-file-manager\nTerminal=false\nCategories=System;Core;GTK;FileTools;FileManager;\nMimeType=inode/directory;\nStartupNotify=true\n",
         quote_exec_arg(&exe.to_string_lossy())
     )
 }
@@ -605,19 +605,19 @@ mod tests {
 Type=Application\n\
 Name=Explorador de archivos\n\
 Comment=Explorador de archivos al estilo de Windows 11\n\
-Exec=/usr/bin/file-manager %F\n\
+Exec=/usr/bin/file-manager %U\n\
 Icon=system-file-manager\n\
 Terminal=false\n\
-Categories=Utility;FileManager;\n\
+Categories=System;Core;GTK;FileTools;FileManager;\n\
 MimeType=inode/directory;\n\
 StartupNotify=true\n";
         assert_eq!(entry, expected);
 
         let spaced = desktop_entry(Path::new("/opt/My Apps/file manager"));
-        assert!(spaced.contains("Exec=\"/opt/My Apps/file manager\" %F\n"));
+        assert!(spaced.contains("Exec=\"/opt/My Apps/file manager\" %U\n"));
 
         let special = desktop_entry(Path::new("/tmp/a\"b\\c$d`e%f"));
-        assert!(special.contains(r#"Exec="/tmp/a\\"b\\\\c\\$d\\`e%%f" %F"#));
+        assert!(special.contains(r#"Exec="/tmp/a\\"b\\\\c\\$d\\`e%%f" %U"#));
     }
 
     #[test]

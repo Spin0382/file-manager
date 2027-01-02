@@ -87,6 +87,9 @@ fn main() {
 }
 
 fn resolve_cli_path(arg: &str) -> PathBuf {
+    if let Some(path) = ops::file_uri_to_path(arg.trim().trim_matches('"')) {
+        return std::fs::canonicalize(&path).unwrap_or(path);
+    }
     let home = places::home_dir();
     let expanded = if arg == "~" {
         home
@@ -244,4 +247,25 @@ fn boot_gpu_vendor() -> Option<String> {
         fallback.get_or_insert(vendor);
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cli_path_decodes_file_uris() {
+        assert_eq!(
+            resolve_cli_path("file:///tmp/carpeta%20con%20espacios/archivo.txt"),
+            PathBuf::from("/tmp/carpeta con espacios/archivo.txt")
+        );
+        assert_eq!(
+            resolve_cli_path("file://localhost/tmp/otro%20archivo"),
+            PathBuf::from("/tmp/otro archivo")
+        );
+        assert_eq!(
+            resolve_cli_path("\"file:///tmp/%C3%B1.txt\""),
+            PathBuf::from("/tmp/ñ.txt")
+        );
+    }
 }

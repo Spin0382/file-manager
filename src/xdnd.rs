@@ -137,11 +137,11 @@ fn run_loop<C: Connection>(
     atoms: Atoms,
     paths: &[PathBuf],
 ) -> Result<(), Box<dyn Error>> {
-    let mut target: Option<u32> = None;
+    let mut target: Option<(u32, u32)> = None;
     let mut accepted = false;
     let mut last_position: Option<(u32, i16, i16)> = None;
     let mut drop_sent_at: Option<Instant> = None;
-    let mut finished = false;
+    let mut finished_at: Option<Instant> = None;
     let started = Instant::now();
     loop {
         while let Some(event) = conn.poll_for_event()? {
@@ -149,14 +149,17 @@ fn run_loop<C: Connection>(
                 conn,
                 &atoms,
                 source,
+                target.map(|(window, _)| window),
                 paths,
                 event,
                 &mut accepted,
-                &mut finished,
+                &mut finished_at,
             )?;
         }
         if let Some(drop_at) = drop_sent_at {
-            if finished || drop_at.elapsed() > Duration::from_secs(3) {
+            if finished_at.is_some_and(|at| at.elapsed() > Duration::from_millis(250))
+                || drop_at.elapsed() > Duration::from_secs(3)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -173,13 +176,14 @@ fn run_loop<C: Connection>(
                     conn,
                     &atoms,
                     source,
+                    target.map(|(window, _)| window),
                     paths,
                     event,
                     &mut accepted,
-                    &mut finished,
+                    &mut finished_at,
                 )?;
             }
-            if let Some(current) = target {
+            if let Some((current, _)) = target {
                 if accepted {
                     send_xdnd_drop(conn, &atoms, source, current)?;
                     conn.flush()?;
@@ -198,7 +202,7 @@ fn run_loop<C: Connection>(
             find_xdnd_target(conn, &atoms, deepest)?
         };
         if new_target != target {
-            if let Some(old) = target {
+            if let Some((old, _)) = target {
                 send_xdnd_leave(conn, &atoms, source, old)?;
             }
             target = new_target;
@@ -209,12 +213,12 @@ fn run_loop<C: Connection>(
             } else {
                 EXTERNAL_DRAG_ACTIVE.store(false, Ordering::Relaxed);
             }
-            if let Some(new) = target {
-                send_xdnd_enter(conn, &atoms, source, new)?;
+            if let Some((new, version)) = target {
+                send_xdnd_enter(conn, &atoms, source, new, version)?;
             }
             conn.flush()?;
         }
-        if let Some(current) = target {
+        if let Some((current, _)) = target {
             let position = (current, pointer.root_x, pointer.root_y);
             if last_position != Some(position) {
                 send_xdnd_position(
@@ -239,10 +243,11 @@ fn process_event<C: Connection>(
     conn: &C,
     atoms: &Atoms,
     source: u32,
+    target: Option<u32>,
     paths: &[PathBuf],
     event: Event,
     accepted: &mut bool,
-    finished: &mut bool,
+    finished_at: &mut Option<Instant>,
 ) -> Result<(), Box<dyn Error>> {
     match event {
         Event::ClientMessage(event) => {
@@ -250,14 +255,17 @@ fn process_event<C: Connection>(
                 return Ok(());
             }
             let data = event.data.as_data32();
+            if target.is_some_and(|current| data[0] != current) {
+                return Ok(());
+            }
             if event.type_ == atoms.xdnd_status {
                 *accepted = data[1] & 1 != 0;
             } else if event.type_ == atoms.xdnd_finished {
-                *finished = true;
+                *finished_at = Some(Instant::now());
             }
         }
         Event::SelectionRequest(event) if event.selection == atoms.xdnd_selection => {
-            send_selection(conn, atoms, paths, event)?;
+            let _ = send_selection(conn, atoms, paths, event);
         }
         _ => {}
     }
@@ -297,11 +305,11 @@ fn find_xdnd_target<C: Connection>(
     conn: &C,
     atoms: &Atoms,
     deepest: u32,
-) -> Result<Option<u32>, Box<dyn Error>> {
+) -> Result<Option<(u32, u32)>, Box<dyn Error>> {
     let mut window = deepest;
     while window != x11rb::NONE {
-        if xdnd_version(conn, atoms, window)?.is_some() {
-            return Ok(Some(window));
+        if let Some(version) = xdnd_version(conn, atoms, window)? {
+            return Ok(Some((window, version)));
         }
         let parent = conn.query_tree(window)?.reply()?.parent;
         if parent == x11rb::NONE || parent == window {
@@ -336,8 +344,7 @@ fn send_message<C: Connection>(
     data: [u32; 5],
 ) -> Result<(), Box<dyn Error>> {
     let event = ClientMessageEvent::new(32, target, message_type, data);
-    conn.send_event(false, target, EventMask::NO_EVENT, event)?
-        .check()?;
+    let _ = conn.send_event(false, target, EventMask::NO_EVENT, event);
     Ok(())
 }
 
@@ -346,13 +353,22 @@ fn send_xdnd_enter<C: Connection>(
     atoms: &Atoms,
     source: u32,
     target: u32,
+    target_version: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let version_type = (XDND_VERSION << 24) | (atoms.xdnd_type_list & 0x00FF_FFFF);
+    let version = XDND_VERSION.min(target_version);
+    let more_than_three = 1u32;
+    let version_type = (version << 24) | more_than_three;
     send_message(
         conn,
         target,
         atoms.xdnd_enter,
-        [source, version_type, 0, 0, 0],
+        [
+            source,
+            version_type,
+            atoms.text_uri_list,
+            atoms.utf8_string,
+            atoms.text_plain_utf8,
+        ],
     )
 }
 
@@ -389,7 +405,7 @@ fn send_xdnd_drop<C: Connection>(
         conn,
         target,
         atoms.xdnd_drop,
-        [source, 0, 0, x11rb::CURRENT_TIME, 0],
+        [source, 0, x11rb::CURRENT_TIME, 0, 0],
     )
 }
 

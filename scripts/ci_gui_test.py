@@ -347,6 +347,93 @@ class XdndTarget:
 def run(cmd, **kwargs):
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
+GTK_DROP_SCRIPT = r"""
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+result_path = sys.argv[1]
+window = Gtk.Window(title="XDND GTK Target")
+window.set_default_size(200, 200)
+window.move(1000, 300)
+window.drag_dest_set(
+    Gtk.DestDefaults.ALL,
+    [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+    Gdk.DragAction.COPY,
+)
+
+def on_received(_widget, context, _x, _y, selection, _info, time):
+    uris = selection.get_uris() or []
+    with open(result_path, "w", encoding="utf-8") as output:
+        output.write("\n".join(uris))
+    Gtk.drag_finish(context, True, False, time)
+    GLib.timeout_add(100, Gtk.main_quit)
+
+window.connect("drag-data-received", on_received)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+window.present()
+with open(result_path + ".ready", "w", encoding="utf-8") as output:
+    output.write("1")
+Gtk.main()
+"""
+
+
+class GtkDropTarget:
+    """Real GTK3 drag destination, similar to LocalSend and browser drop zones."""
+
+    def __init__(self, width=200, height=200):
+        self.x = 1000
+        self.y = 300
+        self.width = width
+        self.height = height
+        self.dir = tempfile.mkdtemp(prefix="fm-gtk-dnd-")
+        self.result_path = Path(self.dir) / "uris.txt"
+        self.proc = None
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", GTK_DROP_SCRIPT, str(self.result_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.time() + 8.0
+        ready = Path(str(self.result_path) + ".ready")
+        while time.time() < deadline:
+            if ready.exists():
+                time.sleep(0.35)
+                return
+            if self.proc.poll() is not None:
+                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                raise RuntimeError(f"GTK drop target exited early: {stderr}")
+            time.sleep(0.05)
+        raise RuntimeError("GTK drop target did not become ready")
+
+    def wait(self, timeout=8.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.result_path.exists():
+                content = self.result_path.read_text(encoding="utf-8").strip()
+                if content:
+                    return content.splitlines()
+            if self.proc.poll() is not None:
+                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                raise AssertionError(f"GTK drop target exited without data: {stderr}")
+            time.sleep(0.05)
+        raise AssertionError("GTK drop target timed out without receiving a drop")
+
+    def close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
 
 def focus_window(wid):
     run(["xdotool", "windowfocus", "--sync", wid])
@@ -917,7 +1004,7 @@ def main():
         cell_w = viewport_w / cols
         list_top = wy + TITLEBAR_H + ADDRESSBAR_H
         drag_start = (wx + SIDEBAR_W + cell_w * 0.5, list_top + 70)
-        target = XdndTarget(1000, 300, 200, 200)
+        target = GtkDropTarget(200, 200)
         target.start()
         try:
             target_center = (target.x + target.width / 2, target.y + target.height / 2)
@@ -930,7 +1017,7 @@ def main():
                 hold_after=0.8,
                 step_delay=0.05,
             )
-            received = target.wait(6.0)
+            received = target.wait(8.0)
         finally:
             target.close()
         expected_uri = drag_file.as_uri()
