@@ -68,16 +68,11 @@ fn main() {
                 for stream in listener.incoming().flatten() {
                     let mut reader = BufReader::new(stream);
                     let mut line = String::new();
-                    if reader.read_line(&mut line).is_ok() {
-                        let text = line.trim();
-                        let path = if text.is_empty() {
-                            places::home_dir()
-                        } else {
-                            PathBuf::from(text)
-                        };
-                        if let Ok(mut guard) = pending_bg.lock() {
-                            guard.push(path);
-                        }
+                    let read = reader.read_line(&mut line);
+                    if let Some(path) = pending_path_from_read(read, &line)
+                        && let Ok(mut guard) = pending_bg.lock()
+                    {
+                        guard.push(path);
                     }
                 }
             });
@@ -98,6 +93,20 @@ fn main() {
         }
         schedule_heap_trim(cx);
     });
+}
+
+fn pending_path_from_read(read: std::io::Result<usize>, line: &str) -> Option<PathBuf> {
+    match read {
+        Ok(n) if n > 0 => {
+            let text = line.trim();
+            Some(if text.is_empty() {
+                places::home_dir()
+            } else {
+                PathBuf::from(text)
+            })
+        }
+        _ => None,
+    }
 }
 
 fn resolve_cli_path(arg: &str) -> PathBuf {
@@ -280,6 +289,23 @@ mod tests {
         assert_eq!(
             resolve_cli_path("\"file:///tmp/%C3%B1.txt\""),
             PathBuf::from("/tmp/ñ.txt")
+        );
+    }
+
+    #[test]
+    fn socket_reads_ignore_probe_disconnects() {
+        assert_eq!(pending_path_from_read(Ok(0), ""), None);
+        assert_eq!(
+            pending_path_from_read(Err(std::io::Error::other("probe")), ""),
+            None
+        );
+        assert_eq!(
+            pending_path_from_read(Ok(1), "\n"),
+            Some(places::home_dir())
+        );
+        assert_eq!(
+            pending_path_from_read(Ok(8), "/tmp/dir\n"),
+            Some(PathBuf::from("/tmp/dir"))
         );
     }
 }

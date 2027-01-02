@@ -2916,7 +2916,7 @@ fn init_runtime(
     let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
     let portal_requests: Arc<Mutex<Vec<PickerRequest>>> = Arc::new(Mutex::new(Vec::new()));
     let portal_cancels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let dbus_enabled = load_settings().default_explorer;
+    let dbus_enabled = !open_initial_window || load_settings().default_explorer;
     crate::dbus::start(
         dbus_requests.clone(),
         portal_requests.clone(),
