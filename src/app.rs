@@ -2631,6 +2631,9 @@ pub fn init_with_path_and_pending(
         window.focus(&handle, cx);
         let window_handle = window.window_handle();
         let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
+        if app.read(cx).settings.default_explorer {
+            app.update(cx, |app, cx| app.ensure_default_explorer(cx));
+        }
         let dbus_enabled = app.read(cx).settings.default_explorer;
         crate::dbus::start(dbus_requests.clone(), dbus_enabled);
         let weak = app.downgrade();
@@ -7050,6 +7053,28 @@ impl FileManagerApp {
             self.settings.default_explorer = actual;
             save_settings(&self.settings);
         }
+    }
+
+    fn ensure_default_explorer(&mut self, cx: &mut Context<Self>) {
+        let runner = defaults::SystemRunner;
+        let env = defaults::XdgEnv::from_env();
+        let previous = self.settings.previous_explorer.clone();
+        match defaults::current_exe_path()
+            .and_then(|exe| defaults::enable(&runner, &env, &exe, &previous))
+        {
+            Ok(updated) => {
+                if updated != self.settings.previous_explorer {
+                    self.settings.previous_explorer = updated;
+                    save_settings(&self.settings);
+                }
+            }
+            Err(error) => {
+                self.default_explorer_error = Some(format!(
+                    "No se pudo establecer como predeterminado: {error}"
+                ));
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
