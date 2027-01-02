@@ -2,6 +2,7 @@ mod app;
 mod archive;
 mod assets;
 mod bulk_rename;
+mod dbus;
 mod defaults;
 mod file_kind;
 mod fs;

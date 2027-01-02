@@ -6,6 +6,11 @@ pub const APP_DESKTOP: &str = "file-manager.desktop";
 pub const DIRECTORY_MIME: &str = "inode/directory";
 const DEFAULT_SECTION: &str = "[Default Applications]";
 const ADDED_SECTION: &str = "[Added Associations]";
+const XFCE_HELPER_NAME: &str = "file-manager";
+const XFCE_HELPER_DESKTOP: &str = "file-manager.desktop";
+const XFCE_HELPER_BACKUP: &str = "xfce-helper";
+const FDO_SERVICE: &str = "org.freedesktop.FileManager1.service";
+const XFCE_SERVICE: &str = "org.xfce.FileManager.service";
 
 pub trait Runner {
     fn run(&self, program: &str, args: &[&str]) -> Result<String, String>;
@@ -53,6 +58,27 @@ impl XdgEnv {
     pub fn mimeapps_path(&self) -> PathBuf {
         self.config_home.join("mimeapps.list")
     }
+
+    pub fn xfce_helper_path(&self) -> PathBuf {
+        self.data_home
+            .join("xfce4")
+            .join("helpers")
+            .join(XFCE_HELPER_DESKTOP)
+    }
+
+    pub fn xfce_helpers_rc_path(&self) -> PathBuf {
+        self.config_home.join("xfce4").join("helpers.rc")
+    }
+
+    pub fn dbus_services_dir(&self) -> PathBuf {
+        self.data_home.join("dbus-1").join("services")
+    }
+
+    pub fn backup_dir(&self) -> PathBuf {
+        self.config_home
+            .join("file-manager")
+            .join("defaults-backup")
+    }
 }
 
 fn xdg_home(variable: &str, fallback: &str) -> PathBuf {
@@ -67,6 +93,47 @@ pub fn desktop_entry(exe: &Path) -> String {
         "[Desktop Entry]\nType=Application\nName=Explorador de archivos\nComment=Explorador de archivos al estilo de Windows 11\nExec={} %F\nIcon=system-file-manager\nTerminal=false\nCategories=Utility;FileManager;\nMimeType=inode/directory;\nStartupNotify=true\n",
         quote_exec_arg(&exe.to_string_lossy())
     )
+}
+
+pub fn xfce_helper_entry(exe: &Path) -> String {
+    let command = quote_exec_arg(&exe.to_string_lossy());
+    format!(
+        "[Desktop Entry]\nVersion=1.0\nIcon=system-file-manager\nType=X-XFCE-Helper\nName=Explorador de archivos\nStartupNotify=true\nX-XFCE-Binaries=file-manager;\nX-XFCE-Category=FileManager\nX-XFCE-Commands={command};\nX-XFCE-CommandsWithParameter={command} \"%s\";\n"
+    )
+}
+
+pub fn dbus_service_entry(name: &str, exe: &Path) -> String {
+    format!(
+        "[D-BUS Service]\nName={name}\nExec={}\n",
+        quote_exec_arg(&exe.to_string_lossy())
+    )
+}
+
+pub fn helpers_file_manager(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "FileManager").then(|| value.trim().to_string())
+    })
+}
+
+pub fn update_helpers_rc(content: &str, file_manager: Option<&str>) -> String {
+    let mut lines: Vec<String> = content
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_none_or(|(key, _)| key.trim() != "FileManager")
+        })
+        .map(str::to_string)
+        .collect();
+    if let Some(value) = file_manager.filter(|value| !value.is_empty()) {
+        lines.push(format!("FileManager={value}"));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut result = lines.join("\n");
+    result.push('\n');
+    result
 }
 
 fn quote_exec_arg(arg: &str) -> String {
@@ -187,7 +254,14 @@ pub fn enable(
         current
     };
     write_desktop_entry(env, exe)?;
-    register(runner, APP_DESKTOP)?;
+    if let Err(error) = write_xfce_defaults(env, exe).and_then(|()| write_dbus_services(env, exe)) {
+        rollback(runner, env, &new_previous);
+        return Err(error);
+    }
+    if let Err(error) = register(runner, APP_DESKTOP) {
+        rollback(runner, env, &new_previous);
+        return Err(error);
+    }
     match query_default(runner) {
         Ok(actual) if actual == APP_DESKTOP => Ok(new_previous),
         Ok(actual) => {
@@ -212,6 +286,8 @@ pub fn disable(runner: &dyn Runner, env: &XdgEnv, previous: &str) -> Result<(), 
         register(runner, previous)?;
         let actual = query_default(runner)?;
         if actual == previous {
+            restore_xfce_defaults(env)?;
+            restore_dbus_services(env)?;
             Ok(())
         } else if actual.is_empty() {
             Err(format!("xdg-mime no restauró {previous}"))
@@ -226,6 +302,8 @@ pub fn disable(runner: &dyn Runner, env: &XdgEnv, previous: &str) -> Result<(), 
         if actual == APP_DESKTOP {
             Err(format!("xdg-mime sigue devolviendo {APP_DESKTOP}"))
         } else {
+            restore_xfce_defaults(env)?;
+            restore_dbus_services(env)?;
             Ok(())
         }
     }
@@ -249,6 +327,171 @@ fn rollback(runner: &dyn Runner, env: &XdgEnv, previous: &str) {
     } else {
         let _ = register(runner, previous);
     }
+    let _ = restore_xfce_defaults(env);
+    let _ = restore_dbus_services(env);
+}
+
+fn write_file(path: &Path, content: &str, mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("no se pudo crear {}: {error}", parent.display()))?;
+    }
+    std::fs::write(path, content)
+        .map_err(|error| format!("no se pudo escribir {}: {error}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+        format!(
+            "no se pudieron ajustar los permisos de {}: {error}",
+            path.display()
+        )
+    })
+}
+
+fn backup_file(env: &XdgEnv, name: &str, source: &Path) -> Result<(), String> {
+    let dir = env.backup_dir();
+    let marker = dir.join(format!("{name}.exists"));
+    if marker.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("no se pudo crear {}: {error}", dir.display()))?;
+    match std::fs::read(source) {
+        Ok(bytes) => {
+            std::fs::write(dir.join(name), bytes)
+                .map_err(|error| format!("no se pudo respaldar {}: {error}", source.display()))?;
+            std::fs::write(&marker, b"1")
+                .map_err(|error| format!("no se pudo escribir {}: {error}", marker.display()))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::write(&marker, b"0")
+                .map_err(|error| format!("no se pudo escribir {}: {error}", marker.display()))?;
+        }
+        Err(error) => {
+            return Err(format!("no se pudo leer {}: {error}", source.display()));
+        }
+    }
+    Ok(())
+}
+
+fn restore_file(env: &XdgEnv, name: &str, target: &Path) -> Result<(), String> {
+    let dir = env.backup_dir();
+    let marker = dir.join(format!("{name}.exists"));
+    let data = dir.join(name);
+    if !marker.exists() {
+        return Ok(());
+    }
+    let existed = std::fs::read_to_string(&marker)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    if existed {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("no se pudo crear {}: {error}", parent.display()))?;
+        }
+        std::fs::copy(&data, target)
+            .map_err(|error| format!("no se pudo restaurar {}: {error}", target.display()))?;
+    } else if let Err(error) = std::fs::remove_file(target)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("no se pudo quitar {}: {error}", target.display()));
+    }
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&data);
+    Ok(())
+}
+
+fn backup_xfce_helper(env: &XdgEnv) -> Result<(), String> {
+    let dir = env.backup_dir();
+    let marker = dir.join(format!("{XFCE_HELPER_BACKUP}.present"));
+    if marker.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("no se pudo crear {}: {error}", dir.display()))?;
+    let rc = std::fs::read_to_string(env.xfce_helpers_rc_path()).unwrap_or_default();
+    match helpers_file_manager(&rc) {
+        Some(value) => {
+            std::fs::write(dir.join(format!("{XFCE_HELPER_BACKUP}.value")), value)
+                .map_err(|error| format!("no se pudo respaldar helpers.rc: {error}"))?;
+            std::fs::write(&marker, b"1")
+                .map_err(|error| format!("no se pudo escribir {}: {error}", marker.display()))?;
+        }
+        None => {
+            std::fs::write(&marker, b"0")
+                .map_err(|error| format!("no se pudo escribir {}: {error}", marker.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_xfce_helper(env: &XdgEnv) -> Result<(), String> {
+    let dir = env.backup_dir();
+    let marker = dir.join(format!("{XFCE_HELPER_BACKUP}.present"));
+    let value_path = dir.join(format!("{XFCE_HELPER_BACKUP}.value"));
+    let rc_path = env.xfce_helpers_rc_path();
+    let current = std::fs::read_to_string(&rc_path).unwrap_or_default();
+    let previous = if marker.exists() {
+        let existed = std::fs::read_to_string(&marker)
+            .map(|value| value.trim() == "1")
+            .unwrap_or(false);
+        existed
+            .then(|| std::fs::read_to_string(&value_path).unwrap_or_default())
+            .map(|value| value.trim().to_string())
+    } else if helpers_file_manager(&current).as_deref() == Some(XFCE_HELPER_NAME) {
+        None
+    } else {
+        return Ok(());
+    };
+    if marker.exists() || helpers_file_manager(&current).as_deref() == Some(XFCE_HELPER_NAME) {
+        let updated = update_helpers_rc(&current, previous.as_deref());
+        if updated != current {
+            if updated.is_empty() {
+                let _ = std::fs::remove_file(&rc_path);
+            } else {
+                write_file(&rc_path, &updated, 0o644)?;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&value_path);
+    Ok(())
+}
+
+fn write_xfce_defaults(env: &XdgEnv, exe: &Path) -> Result<(), String> {
+    backup_xfce_helper(env)?;
+    backup_file(env, "xfce-helper.desktop", &env.xfce_helper_path())?;
+    write_file(&env.xfce_helper_path(), &xfce_helper_entry(exe), 0o644)?;
+    let rc_path = env.xfce_helpers_rc_path();
+    let current = std::fs::read_to_string(&rc_path).unwrap_or_default();
+    let updated = update_helpers_rc(&current, Some(XFCE_HELPER_NAME));
+    write_file(&rc_path, &updated, 0o644)?;
+    Ok(())
+}
+
+fn restore_xfce_defaults(env: &XdgEnv) -> Result<(), String> {
+    restore_xfce_helper(env)?;
+    restore_file(env, "xfce-helper.desktop", &env.xfce_helper_path())?;
+    Ok(())
+}
+
+fn write_dbus_services(env: &XdgEnv, exe: &Path) -> Result<(), String> {
+    let dir = env.dbus_services_dir();
+    for (service, file) in [
+        ("org.freedesktop.FileManager1", FDO_SERVICE),
+        ("org.xfce.FileManager", XFCE_SERVICE),
+    ] {
+        let path = dir.join(file);
+        backup_file(env, file, &path)?;
+        write_file(&path, &dbus_service_entry(service, exe), 0o644)?;
+    }
+    Ok(())
+}
+
+fn restore_dbus_services(env: &XdgEnv) -> Result<(), String> {
+    let dir = env.dbus_services_dir();
+    for name in [FDO_SERVICE, XFCE_SERVICE] {
+        restore_file(env, name, &dir.join(name))?;
+    }
+    Ok(())
 }
 
 fn write_desktop_entry(env: &XdgEnv, exe: &Path) -> Result<(), String> {
@@ -603,5 +846,94 @@ inode/directory=file-manager.desktop\n";
         assert_eq!(is_default(&runner), Some(true));
         assert_eq!(is_default(&runner), Some(false));
         assert_eq!(is_default(&runner), None);
+    }
+
+    #[test]
+    fn xfce_helper_entry_and_helpers_rc_roundtrip() {
+        let entry = xfce_helper_entry(Path::new("/opt/My Apps/file-manager"));
+        assert!(entry.contains("Type=X-XFCE-Helper\n"));
+        assert!(entry.contains("X-XFCE-Category=FileManager\n"));
+        assert!(entry.contains("X-XFCE-Commands=\"/opt/My Apps/file-manager\";\n"));
+        assert!(
+            entry.contains("X-XFCE-CommandsWithParameter=\"/opt/My Apps/file-manager\" \"%s\";\n")
+        );
+
+        let original = "WebBrowser=thorium-browser\nFileManager=thunar\n";
+        assert_eq!(
+            update_helpers_rc(original, Some("file-manager")),
+            "WebBrowser=thorium-browser\nFileManager=file-manager\n"
+        );
+        assert_eq!(
+            update_helpers_rc("WebBrowser=thorium-browser\n", Some("file-manager")),
+            "WebBrowser=thorium-browser\nFileManager=file-manager\n"
+        );
+        assert_eq!(
+            update_helpers_rc(
+                "WebBrowser=thorium-browser\nFileManager=file-manager\n",
+                None
+            ),
+            "WebBrowser=thorium-browser\n"
+        );
+        assert_eq!(
+            helpers_file_manager("WebBrowser=thorium-browser\nFileManager=thunar\n"),
+            Some("thunar".to_string())
+        );
+        assert_eq!(helpers_file_manager("WebBrowser=thorium-browser\n"), None);
+    }
+
+    #[test]
+    fn enable_registers_xfce_helper_and_dbus_services_and_disable_restores_them() {
+        let env = temp_env("xfce-dbus");
+        let exe = Path::new("/home/spin/.local/bin/file-manager");
+        std::fs::create_dir_all(env.config_home.join("xfce4")).unwrap();
+        std::fs::write(
+            env.xfce_helpers_rc_path(),
+            "WebBrowser=thorium-browser\nFileManager=thunar\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(env.dbus_services_dir()).unwrap();
+        std::fs::write(
+            env.dbus_services_dir().join(FDO_SERVICE),
+            "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=maia --fm1\n",
+        )
+        .unwrap();
+        let runner = FakeRunner::new(&[
+            Ok("thunar.desktop"),
+            Ok(""),
+            Ok("file-manager.desktop"),
+            Ok(""),
+            Ok("thunar.desktop"),
+        ]);
+        let previous = enable(&runner, &env, exe, "").unwrap();
+        assert_eq!(previous, "thunar.desktop");
+        assert_eq!(
+            std::fs::read_to_string(env.xfce_helper_path()).unwrap(),
+            xfce_helper_entry(exe)
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.xfce_helpers_rc_path()).unwrap(),
+            "WebBrowser=thorium-browser\nFileManager=file-manager\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.dbus_services_dir().join(FDO_SERVICE)).unwrap(),
+            dbus_service_entry("org.freedesktop.FileManager1", exe)
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.dbus_services_dir().join(XFCE_SERVICE)).unwrap(),
+            dbus_service_entry("org.xfce.FileManager", exe)
+        );
+
+        disable(&runner, &env, &previous).unwrap();
+        assert!(!env.xfce_helper_path().exists());
+        assert_eq!(
+            std::fs::read_to_string(env.xfce_helpers_rc_path()).unwrap(),
+            "WebBrowser=thorium-browser\nFileManager=thunar\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(env.dbus_services_dir().join(FDO_SERVICE)).unwrap(),
+            "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=maia --fm1\n"
+        );
+        assert!(!env.dbus_services_dir().join(XFCE_SERVICE).exists());
+        cleanup(&env);
     }
 }

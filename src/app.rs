@@ -22,8 +22,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2629,34 +2629,48 @@ pub fn init_with_path_and_pending(
         let app = cx.new(|cx| FileManagerApp::new_at(dir.clone(), select.clone(), cx));
         let handle = app.read(cx).focus_handle.clone();
         window.focus(&handle, cx);
-        if let Some(pending) = pending {
-            let weak = app.downgrade();
-            cx.spawn(async move |cx: &mut AsyncApp| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    let paths = {
+        let window_handle = window.window_handle();
+        let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
+        let dbus_enabled = app.read(cx).settings.default_explorer;
+        crate::dbus::start(dbus_requests.clone(), dbus_enabled);
+        let weak = app.downgrade();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let paths = pending
+                    .as_ref()
+                    .map(|pending| {
                         let mut guard = pending.lock().unwrap_or_else(|error| error.into_inner());
                         std::mem::take(&mut *guard)
-                    };
-                    if paths.is_empty() {
-                        continue;
-                    }
-                    let result = cx.update(|cx| {
-                        weak.update(cx, |app, cx| {
-                            for path in paths {
-                                app.open_in_new_tab(path, cx);
-                            }
-                        })
-                    });
-                    if result.is_err() {
-                        break;
-                    }
+                    })
+                    .unwrap_or_default();
+                let requests = dbus_requests
+                    .lock()
+                    .map(|mut guard| std::mem::take(&mut *guard))
+                    .unwrap_or_default();
+                if paths.is_empty() && requests.is_empty() {
+                    continue;
                 }
-            })
-            .detach();
-        }
+                let result = cx.update(|cx| {
+                    weak.update(cx, |app, cx| {
+                        for path in paths {
+                            app.open_in_new_tab(path, cx);
+                        }
+                        for request in requests {
+                            app.handle_dbus_request(request, cx);
+                        }
+                    })
+                });
+                if result.is_err() {
+                    break;
+                }
+                let _ = cx
+                    .update(|cx| window_handle.update(cx, |_, window, _| window.activate_window()));
+            }
+        })
+        .detach();
         app
     })
     .detach_and_log_err(cx);
@@ -7061,6 +7075,7 @@ impl FileManagerApp {
                     self.settings.previous_explorer = previous;
                     self.settings.default_explorer = true;
                     save_settings(&self.settings);
+                    crate::dbus::set_enabled(true);
                 }
                 Err(error) => {
                     self.default_explorer_error = Some(format!(
@@ -7074,6 +7089,7 @@ impl FileManagerApp {
                     self.settings.previous_explorer.clear();
                     self.settings.default_explorer = false;
                     save_settings(&self.settings);
+                    crate::dbus::set_enabled(false);
                 }
                 Err(error) => {
                     self.default_explorer_error =
@@ -7416,6 +7432,35 @@ impl FileManagerApp {
         let active = self.active;
         self.load_tab(active, cx);
         cx.notify();
+    }
+
+    pub(crate) fn handle_dbus_request(
+        &mut self,
+        request: crate::dbus::Request,
+        cx: &mut Context<Self>,
+    ) {
+        match request {
+            crate::dbus::Request::ShowFolders(paths) => {
+                for path in paths.into_iter().filter(|path| path.is_dir()) {
+                    self.open_in_new_tab(path, cx);
+                }
+            }
+            crate::dbus::Request::ShowItems(paths) => {
+                for path in paths {
+                    self.open_in_new_tab(path, cx);
+                }
+            }
+            crate::dbus::Request::ShowProperties(paths) => {
+                if let Some(path) = paths.into_iter().next() {
+                    self.open_properties(path, cx);
+                }
+            }
+            crate::dbus::Request::Open(paths) => {
+                for path in paths {
+                    self.open_path(&path, cx);
+                }
+            }
+        }
     }
 
     pub(crate) fn open_in_new_tab(&mut self, path: PathBuf, cx: &mut Context<Self>) {
