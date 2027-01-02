@@ -38,19 +38,25 @@ fn main() {
         );
         return;
     }
-    let initial = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(|arg| resolve_cli_path(arg));
+    let portal_backend = args.iter().any(|arg| arg == "--portal-backend");
+    let initial = if portal_backend {
+        None
+    } else {
+        args.iter()
+            .find(|arg| !arg.starts_with('-'))
+            .map(|arg| resolve_cli_path(arg))
+    };
     let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(path) = socket_path() {
         if let Ok(mut stream) = UnixStream::connect(&path) {
-            let line = initial
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default();
-            let _ = writeln!(stream, "{line}");
-            let _ = stream.flush();
+            if !portal_backend {
+                let line = initial
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let _ = writeln!(stream, "{line}");
+                let _ = stream.flush();
+            }
             return;
         }
         let _ = std::fs::remove_file(&path);
@@ -81,7 +87,11 @@ fn main() {
     application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
-            app::init_with_path_and_pending(cx, initial.clone(), Some(pending.clone()));
+            if portal_backend {
+                app::init_portal_service(cx, Some(pending.clone()));
+            } else {
+                app::init_with_path_and_pending(cx, initial.clone(), Some(pending.clone()));
+            }
             schedule_heap_trim(cx);
         });
 }

@@ -24,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2657,22 +2657,33 @@ fn window_options(bounds: Bounds<Pixels>, composited: bool) -> WindowOptions {
     }
 }
 
-pub fn init_with_path_and_pending(
+fn install_fonts(cx: &mut App) {
+    static FONTS: Once = Once::new();
+    FONTS.call_once(|| {
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawk.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawksb.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawkb.ttf")),
+        ];
+        if let Err(error) = cx.text_system().add_fonts(fonts) {
+            eprintln!("no se pudieron cargar las fuentes: {error}");
+        }
+    });
+}
+
+type MainWindowSlot = Rc<RefCell<Option<(WeakEntity<FileManagerApp>, AnyWindowHandle)>>>;
+
+fn open_main_window(
     cx: &mut App,
-    path: Option<PathBuf>,
-    pending: Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>,
+    initial: Option<PathBuf>,
+    extra_paths: Vec<PathBuf>,
+    extra_requests: Vec<crate::dbus::Request>,
+    main_window: MainWindowSlot,
 ) {
-    let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawk.ttf")),
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawksb.ttf")),
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/selawkb.ttf")),
-    ];
-    if let Err(error) = cx.text_system().add_fonts(fonts) {
-        eprintln!("no se pudieron cargar las fuentes: {error}");
-    }
+    install_fonts(cx);
     let composited = compositor_running();
     let bounds = Bounds::centered(None, size(px(1200.), px(720.)), cx);
-    let (dir, select) = match path {
+    let (dir, select) = match initial {
         Some(path) if path.is_dir() => (path, None),
         Some(path) => {
             let parent = path
@@ -2689,63 +2700,77 @@ pub fn init_with_path_and_pending(
         let handle = app.read(cx).focus_handle.clone();
         window.focus(&handle, cx);
         let window_handle = window.window_handle();
-        let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
-        let portal_requests: Arc<Mutex<Vec<PickerRequest>>> = Arc::new(Mutex::new(Vec::new()));
-        let portal_cancels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        if app.read(cx).settings.default_explorer {
-            app.update(cx, |app, cx| app.ensure_default_explorer(cx));
+        if let Ok(mut guard) = main_window.try_borrow_mut() {
+            *guard = Some((app.downgrade(), window_handle));
         }
-        let dbus_enabled = app.read(cx).settings.default_explorer;
-        crate::dbus::start(
-            dbus_requests.clone(),
-            portal_requests.clone(),
-            portal_cancels.clone(),
-            dbus_enabled,
-        );
+        if !extra_paths.is_empty() || !extra_requests.is_empty() {
+            app.update(cx, |app, cx| {
+                for path in extra_paths {
+                    app.open_in_new_tab(path, cx);
+                }
+                for request in extra_requests {
+                    app.handle_dbus_request(request, cx);
+                }
+            });
+        }
+        app
+    })
+    .detach_and_log_err(cx);
+    cx.activate(true);
+}
+
+pub(crate) fn open_picker_window(
+    cx: &mut App,
+    request: PickerRequest,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
+) {
+    install_fonts(cx);
+    let composited = compositor_running();
+    let bounds = Bounds::centered(None, size(px(920.), px(640.)), cx);
+    let title = PickerState::new(request.clone()).title();
+    let id = request.id.clone();
+    cx.open_window(window_options(bounds, composited), move |window, cx| {
+        window.set_window_title(&title);
+        let app = cx.new(|cx| FileManagerApp::new_picker(request.clone(), cx));
+        let window_handle = window.window_handle();
+        app.update(cx, |app, _| {
+            if let Some(picker) = app.picker.as_mut() {
+                picker.window_handle = Some(window_handle);
+            }
+        });
+        let close_weak = app.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = close_weak.update(cx, |app, cx| app.cancel_picker_on_close(cx));
+            true
+        });
+        let handle = app.read(cx).focus_handle.clone();
+        window.focus(&handle, cx);
+        window.activate_window();
         let weak = app.downgrade();
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(150))
                     .await;
-                let paths = pending
-                    .as_ref()
-                    .map(|pending| {
-                        let mut guard = pending.lock().unwrap_or_else(|error| error.into_inner());
-                        std::mem::take(&mut *guard)
-                    })
-                    .unwrap_or_default();
-                let requests = dbus_requests
-                    .lock()
-                    .map(|mut guard| std::mem::take(&mut *guard))
-                    .unwrap_or_default();
-                let picker_requests = portal_requests
-                    .lock()
-                    .map(|mut guard| std::mem::take(&mut *guard))
-                    .unwrap_or_default();
-                if paths.is_empty() && requests.is_empty() && picker_requests.is_empty() {
-                    continue;
-                }
-                let cancels = portal_cancels.clone();
-                let weak_for_update = weak.clone();
-                let result = cx.update(move |cx| {
-                    weak_for_update.update(cx, |app, cx| {
-                        for path in paths {
-                            app.open_in_new_tab(path, cx);
-                        }
-                        for request in requests {
-                            app.handle_dbus_request(request, cx);
-                        }
-                        for request in picker_requests {
-                            app.open_picker_window(request, cancels.clone(), cx);
-                        }
-                    })
-                });
-                if result.is_err() {
+                if weak.upgrade().is_none() {
                     break;
                 }
-                let _ = cx
-                    .update(|cx| window_handle.update(cx, |_, window, _| window.activate_window()));
+                let cancelled = portal_cancels
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        guard
+                            .iter()
+                            .position(|candidate| candidate == &id)
+                            .map(|position| {
+                                guard.remove(position);
+                            })
+                    })
+                    .is_some();
+                if cancelled {
+                    let _ = window_handle.update(cx, |_, window, _| window.remove_window());
+                    break;
+                }
             }
         })
         .detach();
@@ -2753,6 +2778,163 @@ pub fn init_with_path_and_pending(
     })
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+fn spawn_runtime_poller(
+    cx: &mut App,
+    pending: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>>,
+    portal_requests: Arc<Mutex<Vec<PickerRequest>>>,
+    portal_cancels: Arc<Mutex<Vec<String>>>,
+    main_window: MainWindowSlot,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let paths = pending
+                .as_ref()
+                .map(|pending| {
+                    let mut guard = pending.lock().unwrap_or_else(|error| error.into_inner());
+                    std::mem::take(&mut *guard)
+                })
+                .unwrap_or_default();
+            let requests = dbus_requests
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            let picker_requests = portal_requests
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            if paths.is_empty() && requests.is_empty() && picker_requests.is_empty() {
+                continue;
+            }
+            let cancels = portal_cancels.clone();
+            let main_window = main_window.clone();
+            cx.update(move |cx| {
+                for request in picker_requests {
+                    open_picker_window(cx, request, cancels.clone());
+                }
+                if paths.is_empty() && requests.is_empty() {
+                    return;
+                }
+                let current = main_window
+                    .borrow()
+                    .as_ref()
+                    .map(|(weak, handle)| (weak.clone(), *handle));
+                if let Some((weak, handle)) = current {
+                    let paths_for_app = paths.clone();
+                    let requests_for_app = requests.clone();
+                    let updated = weak
+                        .update(cx, |app, cx| {
+                            for path in paths_for_app {
+                                app.open_in_new_tab(path, cx);
+                            }
+                            for request in requests_for_app {
+                                app.handle_dbus_request(request, cx);
+                            }
+                        })
+                        .is_ok();
+                    if updated {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        return;
+                    }
+                }
+                if let Ok(mut guard) = main_window.try_borrow_mut() {
+                    *guard = None;
+                }
+                let mut paths_iter = paths.into_iter();
+                let initial = paths_iter.next();
+                open_main_window(cx, initial, paths_iter.collect(), requests, main_window);
+            });
+        }
+    })
+    .detach();
+}
+
+fn reload_portal_when_ready() {
+    let _ = std::thread::Builder::new()
+        .name("portal-reload".into())
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            crate::dbus::wait_ready(Duration::from_secs(2));
+            defaults::reload_desktop_portal();
+        });
+}
+
+fn ensure_default_explorer_startup() {
+    let mut settings = load_settings();
+    if !settings.default_explorer {
+        return;
+    }
+    let runner = defaults::SystemRunner;
+    let env = defaults::XdgEnv::from_env();
+    let previous = settings.previous_explorer.clone();
+    let outcome = defaults::current_exe_path().and_then(|exe| {
+        let portal_changed = !defaults::portal_registration_current(&env, &exe);
+        defaults::enable(&runner, &env, &exe, &previous).map(|updated| (updated, portal_changed))
+    });
+    match outcome {
+        Ok((updated, portal_changed)) => {
+            if updated != settings.previous_explorer {
+                settings.previous_explorer = updated;
+                save_settings(&settings);
+            }
+            if portal_changed {
+                reload_portal_when_ready();
+            }
+        }
+        Err(error) => {
+            eprintln!("no se pudo establecer como explorador predeterminado: {error}");
+        }
+    }
+}
+
+fn init_runtime(
+    cx: &mut App,
+    initial: Option<PathBuf>,
+    pending: Option<Arc<Mutex<Vec<PathBuf>>>>,
+    open_initial_window: bool,
+) {
+    let dbus_requests: Arc<Mutex<Vec<crate::dbus::Request>>> = Arc::new(Mutex::new(Vec::new()));
+    let portal_requests: Arc<Mutex<Vec<PickerRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let portal_cancels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let dbus_enabled = load_settings().default_explorer;
+    crate::dbus::start(
+        dbus_requests.clone(),
+        portal_requests.clone(),
+        portal_cancels.clone(),
+        dbus_enabled,
+    );
+    if open_initial_window && dbus_enabled {
+        ensure_default_explorer_startup();
+    }
+    let main_window: MainWindowSlot = Rc::new(RefCell::new(None));
+    spawn_runtime_poller(
+        cx,
+        pending,
+        dbus_requests,
+        portal_requests,
+        portal_cancels,
+        main_window.clone(),
+    );
+    if open_initial_window {
+        open_main_window(cx, initial, Vec::new(), Vec::new(), main_window);
+    }
+}
+
+pub fn init_with_path_and_pending(
+    cx: &mut App,
+    path: Option<PathBuf>,
+    pending: Option<Arc<Mutex<Vec<PathBuf>>>>,
+) {
+    init_runtime(cx, path, pending, true);
+}
+
+pub fn init_portal_service(cx: &mut App, pending: Option<Arc<Mutex<Vec<PathBuf>>>>) {
+    init_runtime(cx, None, pending, false);
 }
 
 fn config_dir() -> PathBuf {
@@ -7198,34 +7380,6 @@ impl FileManagerApp {
         }
     }
 
-    fn ensure_default_explorer(&mut self, cx: &mut Context<Self>) {
-        let runner = defaults::SystemRunner;
-        let env = defaults::XdgEnv::from_env();
-        let previous = self.settings.previous_explorer.clone();
-        let outcome = defaults::current_exe_path().and_then(|exe| {
-            let portal_changed = !defaults::portal_registration_current(&env, &exe);
-            defaults::enable(&runner, &env, &exe, &previous)
-                .map(|updated| (updated, portal_changed))
-        });
-        match outcome {
-            Ok((updated, portal_changed)) => {
-                if updated != self.settings.previous_explorer {
-                    self.settings.previous_explorer = updated;
-                    save_settings(&self.settings);
-                }
-                if portal_changed {
-                    defaults::reload_desktop_portal();
-                }
-            }
-            Err(error) => {
-                self.default_explorer_error = Some(format!(
-                    "No se pudo establecer como predeterminado: {error}"
-                ));
-            }
-        }
-        cx.notify();
-    }
-
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
         cx.notify();
@@ -7250,7 +7404,7 @@ impl FileManagerApp {
                     self.settings.default_explorer = true;
                     save_settings(&self.settings);
                     crate::dbus::set_enabled(true);
-                    defaults::reload_desktop_portal();
+                    reload_portal_when_ready();
                 }
                 Err(error) => {
                     self.default_explorer_error = Some(format!(
@@ -7265,7 +7419,7 @@ impl FileManagerApp {
                     self.settings.default_explorer = false;
                     save_settings(&self.settings);
                     crate::dbus::set_enabled(false);
-                    defaults::reload_desktop_portal();
+                    reload_portal_when_ready();
                 }
                 Err(error) => {
                     self.default_explorer_error =
@@ -7637,67 +7791,6 @@ impl FileManagerApp {
                 }
             }
         }
-    }
-
-    pub(crate) fn open_picker_window(
-        &mut self,
-        request: PickerRequest,
-        portal_cancels: Arc<Mutex<Vec<String>>>,
-        cx: &mut Context<Self>,
-    ) {
-        let composited = compositor_running();
-        let bounds = Bounds::centered(None, size(px(920.), px(640.)), cx);
-        let title = PickerState::new(request.clone()).title();
-        let id = request.id.clone();
-        cx.open_window(window_options(bounds, composited), move |window, cx| {
-            window.set_window_title(&title);
-            let app = cx.new(|cx| FileManagerApp::new_picker(request.clone(), cx));
-            let window_handle = window.window_handle();
-            app.update(cx, |app, _| {
-                if let Some(picker) = app.picker.as_mut() {
-                    picker.window_handle = Some(window_handle);
-                }
-            });
-            let close_weak = app.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                let _ = close_weak.update(cx, |app, cx| app.cancel_picker_on_close(cx));
-                true
-            });
-            let handle = app.read(cx).focus_handle.clone();
-            window.focus(&handle, cx);
-            window.activate_window();
-            let weak = app.downgrade();
-            cx.spawn(async move |cx: &mut AsyncApp| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(150))
-                        .await;
-                    if weak.upgrade().is_none() {
-                        break;
-                    }
-                    let cancelled = portal_cancels
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| {
-                            guard
-                                .iter()
-                                .position(|candidate| candidate == &id)
-                                .map(|position| {
-                                    guard.remove(position);
-                                })
-                        })
-                        .is_some();
-                    if cancelled {
-                        let _ = window_handle.update(cx, |_, window, _| window.remove_window());
-                        break;
-                    }
-                }
-            })
-            .detach();
-            app
-        })
-        .detach_and_log_err(cx);
-        cx.activate(true);
     }
 
     fn finish_picker_result(

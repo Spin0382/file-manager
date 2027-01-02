@@ -159,8 +159,13 @@ pub fn xfce_helper_entry(exe: &Path) -> String {
 }
 
 pub fn dbus_service_entry(name: &str, exe: &Path) -> String {
+    let args = if name == PORTAL_BACKEND_NAME {
+        " --portal-backend"
+    } else {
+        ""
+    };
     format!(
-        "[D-BUS Service]\nName={name}\nExec={}\n",
+        "[D-BUS Service]\nName={name}\nExec={}{args}\n",
         quote_exec_arg(&exe.to_string_lossy())
     )
 }
@@ -1184,10 +1189,9 @@ inode/directory=file-manager.desktop\n";
         ]);
         let previous = enable(&runner, &env, exe, "").unwrap();
         assert_eq!(previous, "dummy.desktop");
-        assert_eq!(
-            std::fs::read_to_string(env.portal_service_path()).unwrap(),
-            dbus_service_entry(PORTAL_BACKEND_NAME, exe)
-        );
+        let service_entry = std::fs::read_to_string(env.portal_service_path()).unwrap();
+        assert_eq!(service_entry, dbus_service_entry(PORTAL_BACKEND_NAME, exe));
+        assert!(service_entry.ends_with(" --portal-backend\n"));
         assert_eq!(
             std::fs::read_to_string(env.portal_file_path()).unwrap(),
             portal_file_entry()

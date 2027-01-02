@@ -6,6 +6,7 @@ use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,6 +70,14 @@ enum Command {
 }
 
 static SERVICE: OnceLock<Mutex<Option<Sender<Command>>>> = OnceLock::new();
+static READY: AtomicBool = AtomicBool::new(false);
+
+pub fn wait_ready(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !READY.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 pub fn start(
     requests: Arc<Mutex<Vec<Request>>>,
@@ -206,6 +215,9 @@ impl Service {
         self.terminate_sent = false;
         self.retry_count = 0;
         if enabled {
+            if !self.owned_portal {
+                READY.store(false, Ordering::Release);
+            }
             if !(self.owned_fdo && self.owned_xfce && self.owned_portal) {
                 self.request_names()?;
             }
@@ -216,6 +228,7 @@ impl Service {
             self.owned_xfce = false;
             self.owned_portal = false;
             self.pending.clear();
+            READY.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -370,7 +383,10 @@ impl Service {
             match name {
                 FDO_NAME => self.owned_fdo = true,
                 XFCE_NAME => self.owned_xfce = true,
-                PORTAL_NAME => self.owned_portal = true,
+                PORTAL_NAME => {
+                    self.owned_portal = true;
+                    READY.store(true, Ordering::Release);
+                }
                 _ => {}
             }
         } else if result == 3 && self.enabled {
