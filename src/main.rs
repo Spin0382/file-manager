@@ -2,6 +2,7 @@ mod app;
 mod archive;
 mod assets;
 mod bulk_rename;
+mod dbus;
 mod defaults;
 mod file_kind;
 mod fs;
@@ -18,6 +19,7 @@ mod thumbs;
 mod uca;
 mod ui;
 mod watch;
+mod xdnd;
 mod zoom;
 
 use gpui::App;
