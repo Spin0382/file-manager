@@ -84,16 +84,20 @@ fn main() {
         }
     }
     tune_memory();
-    application()
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
-            if portal_backend {
-                app::init_portal_service(cx, Some(pending.clone()));
-            } else {
-                app::init_with_path_and_pending(cx, initial.clone(), Some(pending.clone()));
-            }
-            schedule_heap_trim(cx);
-        });
+    let app_builder = application().with_assets(assets::Assets);
+    let app_builder = if portal_backend {
+        app_builder.with_quit_mode(gpui::QuitMode::Explicit)
+    } else {
+        app_builder
+    };
+    app_builder.run(move |cx: &mut App| {
+        if portal_backend {
+            app::init_portal_service(cx, Some(pending.clone()));
+        } else {
+            app::init_with_path_and_pending(cx, initial.clone(), Some(pending.clone()));
+        }
+        schedule_heap_trim(cx);
+    });
 }
 
 fn resolve_cli_path(arg: &str) -> PathBuf {

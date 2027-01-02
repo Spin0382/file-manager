@@ -1188,6 +1188,10 @@ def main():
             raise AssertionError(
                 f"portals.conf did not select filemanager: {portals_conf.read_text()!r}"
             )
+        if "--portal-backend" not in portal_service.read_text():
+            raise AssertionError(
+                f"portal service entry did not use --portal-backend: {portal_service.read_text()!r}"
+            )
         if "FileManager=file-manager" not in helpers_rc.read_text():
             raise AssertionError("helpers.rc did not select file-manager")
         query = run(["xdg-mime", "query", "default", "inode/directory"], env=env)
@@ -1400,6 +1404,126 @@ def main():
         focus_window(wid)
         copy_path_and_check(str(xfce_dir), "xfce4-mime-helper file URI")
         print("xfce4-mime-helper URI launch OK")
+
+        # Portal backend service mode: owns its bus name, shows no main window, serves a picker.
+        svc_home = Path(tempfile.mkdtemp(prefix="fm-portal-service-"))
+        svc_runtime = svc_home / "run"
+        svc_runtime.mkdir(mode=0o700)
+        svc_settings = svc_home / ".config" / "file-manager"
+        svc_settings.mkdir(parents=True)
+        (svc_settings / "settings.txt").write_text("default_explorer=true\nprevious_explorer=\n")
+        svc_env = make_env(svc_home, svc_runtime)
+        svc_bus = subprocess.Popen(
+            ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        svc_bus_address = svc_bus.stdout.readline().strip()
+        if not svc_bus_address:
+            svc_bus.terminate()
+            raise RuntimeError("service dbus-daemon did not print a session address")
+        svc_env["DBUS_SESSION_BUS_ADDRESS"] = svc_bus_address
+        svc_log_file = open(ART / "portal_service.log", "w")
+        svc_proc = subprocess.Popen(
+            [str(BIN), "--portal-backend"],
+            env=svc_env,
+            cwd=str(svc_home),
+            stdout=svc_log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        svc_call = None
+        try:
+            deadline = time.time() + 10.0
+            svc_owned = False
+            while time.time() < deadline:
+                if svc_proc.poll() is not None:
+                    raise AssertionError(
+                        f"portal backend service exited early: {svc_proc.returncode}"
+                    )
+                owned = run(
+                    [
+                        "dbus-send",
+                        "--session",
+                        "--print-reply",
+                        "--dest=org.freedesktop.DBus",
+                        "/org/freedesktop/DBus",
+                        "org.freedesktop.DBus.NameHasOwner",
+                        "string:org.freedesktop.impl.portal.desktop.filemanager",
+                    ],
+                    env=svc_env,
+                )
+                if "boolean true" in owned.stdout:
+                    svc_owned = True
+                    break
+                time.sleep(0.2)
+            if not svc_owned:
+                raise AssertionError("portal backend service did not own its bus name")
+            time.sleep(0.4)
+            main_windows = run(
+                ["xdotool", "search", "--onlyvisible", "--name", "Explorador de archivos"]
+            )
+            main_ids = [
+                line.strip() for line in main_windows.stdout.splitlines() if line.strip()
+            ]
+            if len(main_ids) != 1:
+                raise AssertionError(
+                    f"portal backend service opened an unexpected main window: {main_ids}"
+                )
+            svc_title = "Portal Service Picker Test"
+            svc_call = PortalCall(
+                svc_env,
+                "OpenFile",
+                "/org/freedesktop/portal/desktop/request/1_104/portalservice",
+                "org.localsend.localsend_app",
+                svc_title,
+                str(portal_dir),
+                "",
+                "open",
+            )
+            picker_wid = find_window_named(svc_title)
+            if not picker_wid:
+                raise AssertionError("portal service picker window did not appear")
+            focus_window(picker_wid)
+            time.sleep(0.3)
+            key("ctrl+a")
+            time.sleep(0.25)
+            key("Return")
+            svc_result = svc_call.wait()
+            if svc_result["response"] != 0 or svc_result["uris"] != [
+                portal_file_selected.as_uri()
+            ]:
+                raise AssertionError(f"portal service result mismatch: {svc_result!r}")
+            if not wait_window_gone(svc_title):
+                raise AssertionError("portal service picker window did not close")
+            try:
+                svc_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("portal backend service did not exit after picker closed")
+            print("portal backend service mode OK")
+        finally:
+            if svc_call is not None:
+                svc_call.close()
+            if svc_proc.poll() is None:
+                try:
+                    os.killpg(svc_proc.pid, signal.SIGTERM)
+                    svc_proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        os.killpg(svc_proc.pid, signal.SIGKILL)
+                    except Exception:
+                        pass
+            try:
+                svc_bus.terminate()
+                svc_bus.wait(timeout=3)
+            except Exception:
+                try:
+                    svc_bus.kill()
+                except Exception:
+                    pass
+            svc_log_file.close()
+            shutil.rmtree(svc_home, ignore_errors=True)
 
         if proc.poll() is not None:
             raise RuntimeError(f"app exited during tests: {proc.returncode}")

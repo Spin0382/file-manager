@@ -2787,8 +2787,10 @@ fn spawn_runtime_poller(
     portal_requests: Arc<Mutex<Vec<PickerRequest>>>,
     portal_cancels: Arc<Mutex<Vec<String>>>,
     main_window: MainWindowSlot,
+    idle_quit: bool,
 ) {
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut idle_ticks = 0u32;
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(250))
@@ -2809,8 +2811,21 @@ fn spawn_runtime_poller(
                 .map(|mut guard| std::mem::take(&mut *guard))
                 .unwrap_or_default();
             if paths.is_empty() && requests.is_empty() && picker_requests.is_empty() {
+                if idle_quit {
+                    let no_windows = cx.update(|cx| cx.windows().is_empty());
+                    if no_windows {
+                        idle_ticks += 1;
+                        if idle_ticks >= 12 {
+                            cx.update(|cx| cx.quit());
+                            break;
+                        }
+                    } else {
+                        idle_ticks = 0;
+                    }
+                }
                 continue;
             }
+            idle_ticks = 0;
             let cancels = portal_cancels.clone();
             let main_window = main_window.clone();
             cx.update(move |cx| {
@@ -2919,6 +2934,7 @@ fn init_runtime(
         portal_requests,
         portal_cancels,
         main_window.clone(),
+        !open_initial_window,
     );
     if open_initial_window {
         open_main_window(cx, initial, Vec::new(), Vec::new(), main_window);
